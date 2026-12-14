@@ -92,11 +92,14 @@ def _line_index(text: str) -> tuple[list[int], list[str]]:
     return starts, lines
 
 
-def _match_glob(path: str, pattern: str) -> bool:
+def _compile_glob_parts(pattern: str) -> tuple[str, ...]:
     clean = pattern.strip()
     if not clean:
-        return True
-    parts = [p.strip() for p in clean.split(",") if p.strip()]
+        return ()
+    return tuple(p.strip() for p in clean.split(",") if p.strip())
+
+
+def _match_glob(path: str, parts: tuple[str, ...]) -> bool:
     if not parts:
         return True
     name = Path(path).name
@@ -129,19 +132,25 @@ def search_project(
     scanned = 0
     truncated = False
 
+    glob_parts = _compile_glob_parts(include_glob)
+    need_revision = replacement is not None
     for relative in project.paths(ignore_directory=ignored.git_ignored):
-        if ignored.match_file(relative) or not _match_glob(relative, include_glob):
+        if ignored.match_file(relative) or not _match_glob(relative, glob_parts):
             continue
         scanned += 1
         if scanned > _MAX_FILES:
             truncated = True
             break
-        try:
-            disk = project.read(relative)
-        except DbtError:
-            continue
         is_dirty = relative in dirty_set
-        search_text = draft_map[relative] if (is_dirty and relative in draft_map) else disk.text
+        if is_dirty and relative in draft_map and not need_revision:
+            disk = DbtFile(draft_map[relative], "")
+            search_text = disk.text
+        else:
+            try:
+                disk = project.read(relative, compute_revision=need_revision)
+            except DbtError:
+                continue
+            search_text = draft_map[relative] if (is_dirty and relative in draft_map) else disk.text
         total_bytes += len(search_text.encode("utf-8", errors="ignore"))
         if total_bytes > _MAX_SCAN_BYTES:
             truncated = True

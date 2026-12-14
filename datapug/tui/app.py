@@ -1311,8 +1311,11 @@ class DataPugApp(App):
         if search:
             pages = [page for page in pages if any(search in text.casefold() for text in (
                 page["title"], page.get("description", ""), page["document"], page.get("dbt_file", {}).get("path", "")))]
-        rows = tuple((page["id"], page["title"], page.get("description", ""),
-                      page["document"], page["source"], page.get("dbt_file")) for page in pages)
+        rows = tuple(
+            (page["id"], page_title(page), page["source"],
+             page["dbt_file"]["path"] if page.get("dbt_file") else "")
+            for page in pages
+        )
         # Keep each page in one row, without wrapping the next page off screen.
         # A hidden tab has no layout of its own: build with a floor and rebuild
         # for real when the tab activates (`_explorer_tab_changed`).
@@ -1350,7 +1353,7 @@ class DataPugApp(App):
     @on(Input.Changed, "#page-search")
     def _search_pages(self) -> None:
         if self._workspace_ready:
-            self._flush_workspace()
+            self._refresh_pages()
 
     @on(Button.Pressed, ".pinned-page")
     def _open_pinned_page(self, event: Button.Pressed) -> None:
@@ -6272,14 +6275,17 @@ class DataPugApp(App):
             if Path(path).suffix.lower() in {".yml", ".yaml"} and (not ai_only or is_ai_candidate_path(path))
         )
 
-    def _apply_ai_file(self, proposal: AIProposal, target: AITarget) -> tuple[str, DbtFile]:
+    def _apply_ai_file(self, proposal: AIProposal, target: AITarget, *,
+                       enter_ai_review: bool = False, chat=None) -> tuple[str, DbtFile]:
         written: dict[str, DbtFile] = {}
-        status = self._apply_dbt_drafts(proposal, target, written=written)
+        status = self._apply_dbt_drafts(proposal, target, written=written,
+                                        enter_ai_review=enter_ai_review, chat=chat)
         return status, written[proposal.dbt_drafts[0].path]
 
     def _apply_dbt_drafts(self, proposal: AIProposal, target: AITarget | None = None, *,
-                          written: dict[str, DbtFile] | None = None) -> str:
-        chat = self.ai_panel.chat
+                          written: dict[str, DbtFile] | None = None,
+                          enter_ai_review: bool = False, chat=None) -> str:
+        chat = chat if chat is not None else self.ai_panel.chat
         target = target or (chat.target if chat and chat.target and proposal.dbt_document is None else self.ai_panel.snapshot())
         if (not target.dbt_home or target.dbt_home != self._dbt_home or target.source_id != self.session.active_id
                 or target.unavailable) or proposal.dbt_document is not None and (
@@ -6305,11 +6311,14 @@ class DataPugApp(App):
         if chat is not None:
             user_msgs = [m.get("content", "") for m in chat.messages if m.get("role") == "user" and isinstance(m.get("content"), str)]
             ai_prompt = user_msgs[-1] if user_msgs else chat.title
-        if target_paths:
+        if target_paths and enter_ai_review:
             self.diff_controller.capture_before_ai(home, target_paths, prompt=ai_prompt)
         status = self._publish_dbt_edits(project, proposal.dbt_drafts, proposal.dbt_document, written=receipts)
-        if target_paths:
+        if target_paths and enter_ai_review:
             self.diff_controller.finish_ai_write(home, target_paths)
+        elif target_paths:
+            self.diff_controller.schedule_draft_refresh(immediate=True)
+            self.diff_controller.sync_editor(check_external=False)
         # Inline Apply records the receipt against its originating chat in AIChats.apply.
         if written is None and isinstance(context, OverlayReviewContext) and receipts:
             for path, contents in receipts.items():
@@ -6909,6 +6918,12 @@ class DataPugApp(App):
                 expression = project.relation_call_at(document, offset, **self._dbt_conversion_target())
                 call = reference_at(expression, 0) if expression else None
             if call is not None:
+                cached = self.dbt_authoring._index
+                if cached is not None and str(cached.project.root) == home:
+                    resolved = cached.resolve(*call)
+                    if resolved is not None and resolved.path:
+                        self.open_dbt_file(home, resolved.path, row=resolved.row)
+                        return
                 path, row = DbtFiles(home).definition(*call, drafts=self._dbt_yaml_drafts(home))
                 self.open_dbt_file(home, path, row=row)
         except (DbtError, OSError) as exc:
@@ -6948,7 +6963,7 @@ class DataPugApp(App):
         if not self._closing:
             self.git_badge.request_status()
             self._sync_dbt_controls()
-            self.dbt_authoring.invalidate()
+            self.dbt_authoring.saved(link["project_dir"], link["path"], saved.text, new=new)
             self.ai_panel.target_changed()
             if new or link["path"] == "dbt_project.yml":
                 self.query_one(DbtExplorer).refresh_project(force=True)

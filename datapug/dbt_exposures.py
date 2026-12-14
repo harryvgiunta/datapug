@@ -8,7 +8,7 @@ from typing import Literal
 
 import yaml
 
-from datapug.dbt import DbtError, _yaml
+from datapug.dbt import DbtError, _SAFE_LOADER, _yaml
 from datapug.dbt_edits import DbtDraft, save_dbt_drafts
 from datapug.dbt_files import DbtFile, DbtFiles
 from datapug.dbt_git import file_diff
@@ -235,7 +235,7 @@ def _selector_references(project: DbtFiles, exposure_name: str) -> tuple[str, ..
         return ()
     pattern = re.compile(rf"(?<![A-Za-z0-9_])exposure:{re.escape(exposure_name)}(?![A-Za-z0-9_])")
     try:
-        root = yaml.compose(doc.text, Loader=yaml.SafeLoader)
+        root = yaml.compose(doc.text, Loader=_SAFE_LOADER)
     except yaml.YAMLError:
         hits = [
             f"selectors.yml:{lineno}"
@@ -398,7 +398,7 @@ def _patch_exposure_entry(
 
     # Map existing top-level keys of this exposure to their exact (key_start, line_start, span_end, parsed_val).
     existing_keys: list[tuple[str, int, int, int, object, yaml.Node]] = []
-    loader = yaml.SafeLoader(text)
+    loader = _SAFE_LOADER(text)
     try:
         pairs = list(item_node.value)
         for i, (k_node, v_node) in enumerate(pairs):
@@ -549,7 +549,7 @@ def plan_create_or_edit_exposure(
         after_text = f"version: 2{newline}{newline}exposures:{newline}{rendered}"
     else:
         data = _yaml(before.text, project.root / target_path)
-        root = yaml.compose(before.text, Loader=yaml.SafeLoader)
+        root = yaml.compose(before.text, Loader=_SAFE_LOADER)
         seq, idx, _ = _find_exposure_node(root, existing.name if existing is not None else spec.name.strip())
         if existing is not None and idx < 0:
             raise DbtError(f"Exposure {existing.name!r} was not found in {target_path}. Refresh and try again.")

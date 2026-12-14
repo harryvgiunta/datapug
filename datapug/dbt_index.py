@@ -980,6 +980,7 @@ class _IndexBuilder:
         self.calls: dict[str, tuple[DbtCall, ...]] = {}
         self.properties_paths: tuple[str, ...] = ()
         self.total_text = self.total_calls = 0
+        self._verified_paths: set[str] = set()
         self.config: dict = {}
         if (text := self.read("dbt_project.yml")) is not None:
             try:
@@ -1011,8 +1012,19 @@ class _IndexBuilder:
             self.warn("dbt index text limit exceeded; some files were omitted.")
             return None
         try:
-            self.project.editable_path(path)
-            text = self.drafts[path] if path in self.drafts else self.project.read(path).text
+            if path in self._verified_paths:
+                text = (
+                    self.drafts[path]
+                    if path in self.drafts
+                    else self.project._read_file(self.project.root / path, path, compute_revision=False).text
+                )
+            else:
+                self.project.editable_path(path)
+                text = (
+                    self.drafts[path]
+                    if path in self.drafts
+                    else self.project.read(path, compute_revision=False).text
+                )
             if len(text) > _MAX_TEXT:
                 raise DbtError(f"{path} exceeds the dbt index file limit.")
         except (DbtError, OSError) as exc:
@@ -1246,10 +1258,12 @@ class _IndexBuilder:
                       set(root_kinds) | set(self.roots('function-paths', 'functions')))
         ignored = DbtIgnore(self.project, self.drafts, warn=self.warn)
         try:
-            paths = set(self.project.ai_paths(ignore_directory=ignored.git_ignored))
+            disk_paths = set(self.project.ai_paths(ignore_directory=ignored.git_ignored))
         except DbtError as exc:
             self.warn(str(exc))
-            paths = set()
+            disk_paths = set()
+        self._verified_paths = disk_paths
+        paths = set(disk_paths)
         if len(self.drafts) > _MAX_RESOURCES:
             self.warn("Too many dbt drafts; new draft-only files were omitted.")
         else:
@@ -1274,12 +1288,13 @@ class _IndexBuilder:
                 continue
             if any(parent in nested for parent in path.parents):
                 continue
-            try:
-                if value != self.project.editable_path(value).relative_to(self.project.root).as_posix():
-                    raise DbtError(f"Use the canonical project-relative path: {value}")
-            except (DbtError, OSError) as exc:
-                self.warn(str(exc))
-                continue
+            if value not in disk_paths:
+                try:
+                    if value != self.project.editable_path(value).relative_to(self.project.root).as_posix():
+                        raise DbtError(f"Use the canonical project-relative path: {value}")
+                except (DbtError, OSError) as exc:
+                    self.warn(str(exc))
+                    continue
             if ignored.match_file(value):
                 continue
             if suffix in {".yml", ".yaml"}:

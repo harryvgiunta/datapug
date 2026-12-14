@@ -11,7 +11,7 @@ import subprocess
 import sys
 import tempfile
 import unicodedata
-from collections.abc import Iterator
+from collections.abc import Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
 from difflib import unified_diff
@@ -181,6 +181,42 @@ def format_fetch_freshness(timestamp: float | None, *, now: float | None = None)
     return f"fetched {age // 86400}d ago"
 
 
+_NETWORK_GIT_COMMANDS = frozenset({"fetch", "pull", "push", "clone", "ls-remote", "submodule"})
+_PREPARE_STATUS_CACHE: dict[str, tuple[tuple[bytes, bytes, tuple[str, ...]], tuple[str, ...]]] = {}
+_PREPARE_STATUS_CACHE_LIMIT = 32
+
+
+def _repo_status_cache_key(root: Path) -> tuple[bytes, bytes, tuple[str, ...]] | None:
+    """Return a cryptographic stamp of .git/config + .git/index when safe to cache prepare_status."""
+    git_dir = root / ".git"
+    try:
+        if not git_dir.is_dir() or _linked(git_dir):
+            return None
+        cfg = git_dir / "config"
+        if not cfg.is_file() or _linked(cfg) or cfg.stat().st_size > 65_536:
+            return None
+        cfg_bytes = cfg.read_bytes()
+        if b"[include" in cfg_bytes.lower():
+            return None
+        idx = git_dir / "index"
+        if idx.is_file() and not _linked(idx):
+            size = idx.stat().st_size
+            if size < 20:
+                return None
+            with idx.open("rb") as fh:
+                fh.seek(-20, os.SEEK_END)
+                idx_sig = fh.read(20)
+        else:
+            idx_sig = b""
+        env_sig = tuple(
+            f"{k}={os.environ.get(k, '')}"
+            for k in ("GIT_CONFIG_GLOBAL", "GIT_CONFIG_SYSTEM", "GIT_CONFIG_NOSYSTEM", "HOME", "USERPROFILE", "XDG_CONFIG_HOME")
+        )
+        return (cfg_bytes, idx_sig, env_sig)
+    except OSError:
+        return None
+
+
 class _UserGit:
     """User-initiated Git/host-CLI runner preserving real hooks, auth, credential helpers, and signing."""
 
@@ -205,7 +241,9 @@ class _UserGit:
         env = dict(self.env)
         # Preserve a repository/user-configured core.sshCommand instead of overriding it
         # with our default BatchMode wrapper (Git gives GIT_SSH_COMMAND higher precedence).
-        if git_prefix and "GIT_SSH_COMMAND" not in os.environ and env.get("GIT_SSH_COMMAND") == "ssh -o BatchMode=yes":
+        # Skip this probe for strictly local Git subcommands that never invoke SSH.
+        needs_ssh = bool(args) and args[0] in _NETWORK_GIT_COMMANDS
+        if git_prefix and needs_ssh and "GIT_SSH_COMMAND" not in os.environ and env.get("GIT_SSH_COMMAND") == "ssh -o BatchMode=yes":
             try:
                 probe = subprocess.run(
                     [self.executable, "--no-pager", "config", "--get", "core.sshCommand"],
@@ -353,6 +391,93 @@ class _Git:
         except UnicodeError as exc:
             raise DbtError("The Git baseline is not UTF-8 text.") from exc
 
+    def blobs_batch(self, directory: Path, revisions: Sequence[str], limit: int) -> dict[str, str | None]:
+        """Read multiple blob objects in a single git cat-file --batch subprocess."""
+        unique = list(dict.fromkeys(r for r in revisions if r))
+        if not unique:
+            return {}
+        if len(unique) == 1:
+            return {unique[0]: self.blob(directory, unique[0], limit)}
+        payload = ("\n".join(unique) + "\n").encode("utf-8")
+        job = _WindowsJob() if os.name == "nt" else None
+        results: dict[str, str | None] = {}
+        try:
+            with subprocess.Popen(
+                [*self.args, "cat-file", "--batch"],
+                cwd=directory,
+                env=self.env,
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL,
+                start_new_session=job is None,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            ) as process:
+                if job is not None:
+                    try:
+                        job.assign(process.pid)
+                    except OSError:
+                        job.close()
+                        job = None
+
+                def _terminate() -> None:
+                    try:
+                        if job is not None and job.assigned:
+                            job.terminate()
+                        elif sys.platform != "win32":
+                            os.killpg(process.pid, signal.SIGKILL)
+                        elif process.poll() is None:
+                            process.kill()
+                    except OSError:
+                        pass
+
+                deadline = monotonic() + 5
+                timer = Timer(5, _terminate)
+                timer.start()
+                try:
+                    assert process.stdin is not None and process.stdout is not None
+                    process.stdin.write(payload)
+                    process.stdin.close()
+                    for rev in unique:
+                        header = process.stdout.readline()
+                        if not header:
+                            results[rev] = None
+                            continue
+                        parts = header.rstrip(b"\r\n").split(b" ")
+                        if len(parts) >= 2 and parts[-1] == b"missing":
+                            results[rev] = None
+                            continue
+                        if len(parts) != 3 or parts[1] != b"blob":
+                            results[rev] = None
+                            continue
+                        size = int(parts[2])
+                        if size > limit:
+                            _terminate()
+                            raise DbtError("Git baseline exceeds the 2 MiB editor limit." if limit == _FILE_LIMIT else
+                                           "This file exceeds the Git preview limit.")
+                        data = process.stdout.read(size)
+                        process.stdout.read(1)  # trailing LF
+                        if len(data) != size:
+                            results[rev] = None
+                            continue
+                        try:
+                            results[rev] = data.decode("utf-8-sig")
+                        except UnicodeError as exc:
+                            _terminate()
+                            raise DbtError("The Git baseline is not UTF-8 text.") from exc
+                    process.wait()
+                    if monotonic() >= deadline:
+                        raise DbtError("Git timed out while reading or updating this repository.")
+                finally:
+                    timer.cancel()
+        except DbtError:
+            raise
+        except (OSError, ValueError) as exc:
+            raise DbtError("Could not run Git for the active project.") from exc
+        finally:
+            if job is not None:
+                job.close()
+        return results
+
     def disable_filters(self, root: Path) -> None:
         # Even ordinary status can call a repository-defined clean/process filter.
         # A required driver with no command fails closed if a file actually needs it.
@@ -372,8 +497,20 @@ class _Git:
     def prepare_status(self, root: Path) -> None:
         # Git delegates dirty checks to each populated gitlink. Discover those from the
         # index (not just .gitmodules, which can be missing) and disable their drivers too.
+        root_key = str(root)
+        cache_stamp = _repo_status_cache_key(root)
+        if cache_stamp is not None:
+            cached = _PREPARE_STATUS_CACHE.get(root_key)
+            if cached is not None and cached[0] == cache_stamp:
+                for driver in cached[1]:
+                    if driver not in self._drivers:
+                        self._drivers.add(driver)
+                        for suffix in ("clean=", "smudge=", "process=", "required=true"):
+                            self.args.extend(("-c", driver + "." + suffix))
+                return
         pending = [root]
         visited: set[Path] = set()
+        has_gitlinks = False
         deadline = monotonic() + 5
         while pending:
             directory = pending.pop()
@@ -388,6 +525,7 @@ class _Git:
                 raise DbtError("Git could not read the index; its status is unknown.")
             if not (index.startswith(b"160000 ") or b"\x00160000 " in index):
                 continue
+            has_gitlinks = True
             for entry in index.split(b"\0"):
                 if not entry.startswith(b"160000 "):
                     continue
@@ -398,6 +536,10 @@ class _Git:
                         pending.append(_safe_root(child))
                 except (DbtError, OSError, ValueError) as exc:
                     raise DbtError("Git could not safely inspect a submodule path.") from exc
+        if cache_stamp is not None and not has_gitlinks:
+            if len(_PREPARE_STATUS_CACHE) >= _PREPARE_STATUS_CACHE_LIMIT:
+                _PREPARE_STATUS_CACHE.pop(next(iter(_PREPARE_STATUS_CACHE)))
+            _PREPARE_STATUS_CACHE[root_key] = (cache_stamp, tuple(sorted(self._drivers)))
 
 
 def _repository(home: str | Path) -> tuple[_Git, Path, Path] | None:
@@ -1138,7 +1280,8 @@ def _patch_path(path: str) -> str:
     return path if path.isprintable() and '"' not in path and "\\" not in path else json.dumps(path)
 
 
-def _staged_file_diff(git: _Git, root: Path, item: GitChange) -> str:
+def _staged_file_diff(git: _Git, root: Path, item: GitChange, *,
+                      blobs: Mapping[str, str | None] | None = None) -> str:
     """Format the captured blobs, without asking Git to diff a live index or run diff drivers."""
     kind = item.xy[0]
     new = item.original if item.xy[1] in "RC" else item.path
@@ -1161,8 +1304,8 @@ def _staged_file_diff(git: _Git, root: Path, item: GitChange) -> str:
         return "\n".join(header) + "\n"
 
     limit = _PATCH_LIMIT // 4
-    before = "" if kind == "A" else git.blob(root, item.head_oid, limit)
-    after = "" if kind == "D" else git.blob(root, item.index_oid, limit)
+    before = "" if kind == "A" else (blobs.get(item.head_oid) if blobs is not None else git.blob(root, item.head_oid, limit))
+    after = "" if kind == "D" else (blobs.get(item.index_oid) if blobs is not None else git.blob(root, item.index_oid, limit))
     if before is None or after is None:
         raise DbtError("Git could not read the captured file revision. Refresh the status.")
     if not (_displayable(before) and _displayable(after)):
@@ -1192,7 +1335,8 @@ def git_staged_diff(home: str | Path, status: GitStatus, path: str | None = None
         project = DbtFiles(directory) if os.path.lexists(directory / "dbt_project.yml") else None
     except DbtError:
         project = None
-    sections: list[str] = []
+    classified: list[tuple[GitChange, str | None]] = []
+    oids_needed: list[str] = []
     for item in staged:
         paths = (item.path, item.original) if item.original else (item.path,)
         if item.submodule:
@@ -1202,9 +1346,21 @@ def git_staged_diff(home: str | Path, status: GitStatus, path: str | None = None
         elif item.conflict:
             note = "Unmerged file."
         else:
-            sections.append(_staged_file_diff(git, root, item))
-            continue
-        sections.append(f"Staged · {_patch_path(item.path)}\n{note}\n")
+            note = None
+            if item.head_oid != item.index_oid:
+                kind = item.xy[0]
+                if kind != "A":
+                    oids_needed.append(item.head_oid)
+                if kind != "D":
+                    oids_needed.append(item.index_oid)
+        classified.append((item, note))
+    blobs = git.blobs_batch(root, oids_needed, _PATCH_LIMIT // 4) if oids_needed else {}
+    sections: list[str] = []
+    for item, note in classified:
+        if note is None:
+            sections.append(_staged_file_diff(git, root, item, blobs=blobs))
+        else:
+            sections.append(f"Staged · {_patch_path(item.path)}\n{note}\n")
     return "".join(sections)
 
 

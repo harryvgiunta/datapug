@@ -373,21 +373,24 @@ def test_one_resume_click_survives_saved_source_reconnect(tmp_path, sources, mon
 
     async def scenario():
         saved = Session(sources)
-        saved.update_settings(entry_screen=opening, ai_auto_accept=False)
+        saved.update_settings(entry_screen=opening, ai_auto_accept=True)
         install_omp(saved, script_steps([
             ("write_file", {"path": model, "content": updated}),
-            ("write_file", {"path": yaml, "content": proposed_yaml}),
         ]))
         previous = DataPugApp(saved)
         async with previous.run_test(size=(158, 55)) as pilot:
             assert previous.set_dbt_enabled(True)
             assert previous.set_dbt_project_dir(str(repo))
             previous.open_dbt_file(str(repo), model)
-            await send_chat(previous, pilot, "Update orders and its source")
-            assert await pilot.click("#proposal-group")
-            assert await pilot.click("#apply-file")
+            await send_chat(previous, pilot, "Update orders")
             await pilot.pause()
+            saved.update_settings(ai_auto_accept=False)
+            install_omp(saved, script_steps([
+                ("write_file", {"path": yaml, "content": proposed_yaml}),
+            ]))
+            previous.ai_chats.providers_changed()
             previous.open_dbt_file(str(repo), yaml)
+            await send_chat(previous, pilot, "Update source yaml")
             await pilot.pause()
             assert previous.editor.pending_patch and (repo / model).read_text() == updated
 
@@ -1214,5 +1217,82 @@ def test_queued_revert_never_follows_a_different_locked_file(tmp_path):
             assert controller.active_manager().is_locked(second)
             assert app.query_one("#diff-external-warning").is_on_screen
             assert (repo / second).read_bytes() == b"select 99 as order_id\n"
+
+    asyncio.run(scenario())
+
+
+def test_keep_and_stage_and_click_away_auto_accept_streamlined_flow(tmp_path):
+    """Auto-accept works even when clicked away + Keep & Stage stages in one click; manual Apply unlocks straight to GIT_DIFF."""
+    repo = _make_dbt_repo(tmp_path / "shop")
+    orders = "models/staging/stg_orders.sql"
+    rollup = "models/marts/dim_rollup.sql"
+    updated_orders = (repo / orders).read_text(encoding="utf-8") + "-- auto-applied while away\n"
+    updated_rollup = (repo / rollup).read_text(encoding="utf-8") + "-- manually applied 1-step\n"
+
+    async def scenario():
+        started = asyncio.Event()
+        proceed = asyncio.Event()
+
+        async def delayed_turn(transport, frame):
+            pid = str(frame.get("id") or "")
+            started.set()
+            await proceed.wait()
+            await transport.call_host_tool("write_file", {"path": orders, "content": updated_orders})
+            await transport.emit_text("Updated orders.")
+            await transport.finish_turn(pid, status="completed", settled=True)
+
+        app = _app_for_project(tmp_path, repo)
+        app.session.update_settings(ai_auto_accept=True)
+        install_omp(app.session, delayed_turn)
+        async with app.run_test(size=(155, 52)) as pilot:
+            app.open_dbt_file(str(repo), orders)
+            app.action_ai()
+            await pilot.pause()
+            app.ai_panel.query_one("#ai-input", TextArea).load_text("Annotate orders")
+            app.ai_panel.action_send()
+            await asyncio.wait_for(started.wait(), 3)
+            # User clicks away to a different file and hides the AI panel while AI is running!
+            app.open_dbt_file(str(repo), rollup)
+            app.ai_panel.action_close()
+            await pilot.pause()
+            proceed.set()
+            await finish_chat(app, pilot)
+            await pilot.pause(0.15)
+            # Auto-accept STILL applied the file and entered AI_REVIEW!
+            assert (repo / orders).read_text(encoding="utf-8") == updated_orders
+            mgr = app.diff_controller.active_manager()
+            assert mgr is not None and mgr.mode == DiffMode.AI_REVIEW and mgr.is_locked(orders)
+
+            # Open edited file -> one-click Keep & Stage resolves review AND stages in Git!
+            app.open_dbt_file(str(repo), orders)
+            await pilot.pause(0.15)
+            assert app.query_one("#diff-accept-stage", Button).is_on_screen
+            assert await pilot.click("#diff-accept-stage")
+            await pilot.pause(0.2)
+            assert mgr.mode == DiffMode.GIT_DIFF and not mgr.is_locked(orders)
+            assert not app.editor.diff_lock_reason
+            staged = _git(repo, "diff", "--cached", "--name-only").splitlines()
+            assert orders in staged
+
+            # Manual Apply (auto_accept=False) writes directly unlocked into GIT_DIFF (no redundant AI_REVIEW lock)
+            # and offers 1-click Stage file right in UnifiedDiffBar!
+            app.session.update_settings(ai_auto_accept=False)
+            install_omp(app.session, script_steps([("write_file", {"path": rollup, "content": updated_rollup})]))
+            app.ai_chats.providers_changed()
+            app.open_dbt_file(str(repo), rollup)
+            await send_chat(app, pilot, "Annotate rollup")
+            assert await pilot.click("#ai-apply")
+            await pilot.pause(0.2)
+            await app.workers.wait_for_complete()
+            await pilot.pause(0.1)
+            assert (repo / rollup).read_text(encoding="utf-8") == updated_rollup
+            assert mgr.mode == DiffMode.GIT_DIFF and not mgr.is_locked(rollup)
+            assert not app.editor.diff_lock_reason
+            assert app.query_one("#diff-stage-file", Button).is_on_screen
+            assert await pilot.click("#diff-stage-file")
+            await pilot.pause(0.2)
+            await app.workers.wait_for_complete()
+            staged = _git(repo, "diff", "--cached", "--name-only").splitlines()
+            assert rollup in staged
 
     asyncio.run(scenario())

@@ -72,7 +72,7 @@ _REPLY_COMPLETE = "Response complete. Reply below to continue."
 _EXECUTION_BADGE: dict[str, str] = {
     "overlay": "Confined",
     "sandbox": "Container sandbox",
-    "trusted_host": "Trusted host · UNCONTAINED",
+    "trusted_host": "Trusted host · Host shell",
 }
 
 # Only these local labels (never RPC tool names, arguments or results) reach the activity line.
@@ -606,7 +606,7 @@ class AIChat:
     ui_other: str = ""
     stage: str = ""
     settled: bool = True
-    execution_mode: ExecutionMode = "overlay"
+    execution_mode: ExecutionMode = "trusted_host"
     placeholder: bool = False
     _patch_proposal: AIProposal | None = field(default=None, init=False, repr=False)
     _patches: dict[str | None, LinePatch] = field(default_factory=dict, init=False, repr=False)
@@ -1378,7 +1378,11 @@ class AIChats:
             return await self._prompt_ui(chat, generation, req)
 
         dbt_action = (
-            ChatDbtAction(self, chat, target, generation, ask_approval=ask_ui_request)
+            ChatDbtAction(
+                self, chat, target, generation,
+                ask_approval=ask_ui_request,
+                preapproved=(exec_mode == "trusted_host"),
+            )
             if dbt_home and not advice_only
             else None
         )
@@ -2086,10 +2090,22 @@ class AIChats:
                     and chat.validation_error is None
                     and self.session.ai_auto_accept
                 ):
+                    background_dbt_files = (
+                        chat.proposal.kind == "dbt"
+                        and chat.proposal.dbt_document is None
+                        and chat.source_key == self.session.source_key()
+                        and not self.closing
+                        and not self.app._closing
+                    )
+                    applied_auto = False
                     for panel in self.panels():
                         if self._foreground(chat, panel) and panel.snapshot() == chat.target:
-                            self.apply(chat, panel, automatic=True)
+                            applied_auto = self.apply(chat, panel, automatic=True)
                             break
+                    if not applied_auto and background_dbt_files:
+                        panel = self.app.ai_panel
+                        if panel is not None:
+                            self.apply(chat, panel, automatic=True)
                 self._checkpoint_review(chat)
                 if context.saved_functions:
                     chat.status_text += "\nSaved functions: " + ", ".join(context.saved_functions)
@@ -2146,11 +2162,19 @@ class AIChats:
         lineage_key: str | None = None,
         entry: EntryKey | None = None,
     ) -> bool:
+        background_dbt_auto = (
+            automatic
+            and patch is None
+            and chat.proposal is not None
+            and chat.proposal.kind == "dbt"
+            and chat.proposal.dbt_document is None
+            and chat.source_key == self.session.source_key()
+        )
         if (
             self.closing
             or self.chats.get(chat.id) is not chat
-            or panel.chat is not chat
-            or chat.closed
+            or (panel.chat is not chat and not background_dbt_auto)
+            or (chat.closed and not background_dbt_auto)
             or chat.worker is not None
             or chat.validation_error is not None
             or chat.proposal is None
@@ -2185,7 +2209,7 @@ class AIChats:
             if (chat.source_key != self.session.source_key()
                     or not panel.inline_review_current(chat, path, patch, lineage_key=lineage_key, entry=entry)):
                 return False
-        elif not self._foreground(chat, panel):
+        elif not background_dbt_auto and not self._foreground(chat, panel):
             return False
         live = panel.snapshot()
         if not self.target_applicable(chat, live, path=path):
@@ -2253,7 +2277,7 @@ class AIChats:
                 if error:
                     raise DbtError(error)
             if path is not None:
-                result, written = panel.apply_file(publication, target)
+                result, written = panel.apply_file(publication, target, enter_ai_review=automatic, chat=chat)
                 context.record_publication(path, written)
                 if target.dbt_file and target.dbt_file[1] == path:
                     chat.target = replace(
@@ -2262,8 +2286,22 @@ class AIChats:
                         dbt_file=(*target.dbt_file[:2], written.revision),
                     )
             else:
-                result = panel.apply_document(publication)
-                chat.target = replace(target, document=text) if (patch is not None and text is not None) else panel.snapshot()
+                if dbt:
+                    result = self.app._apply_dbt_drafts(
+                        publication,
+                        target=target if publication.dbt_document is None else None,
+                        enter_ai_review=automatic,
+                        chat=chat,
+                    )
+                else:
+                    result = panel.apply_document(publication)
+                chat.target = (
+                    replace(target, document=text)
+                    if (patch is not None and text is not None)
+                    else target
+                    if background_dbt_auto
+                    else panel.snapshot()
+                )
         except DbtError as exc:
             chat.status = "error"
             chat.status_text = str(exc)
@@ -3412,8 +3450,8 @@ class AIPanel(Vertical):
             return bool(path and self.review and self.app.lineage.can_apply_direct(lineage_key, path, patch, entry))
         return self.review is not None and self.review.displayed(chat, path, patch)
 
-    def apply_file(self, proposal: AIProposal, target: AITarget):
-        return self.app._apply_ai_file(proposal, target)
+    def apply_file(self, proposal: AIProposal, target: AITarget, *, enter_ai_review: bool = False, chat: AIChat | None = None):
+        return self.app._apply_ai_file(proposal, target, enter_ai_review=enter_ai_review, chat=chat)
 
     def _draw_proposal(self, chat: AIChat | None, inline: bool, *, enabled: bool) -> None:
         proposal = chat.proposal if chat and not chat.worker else None
@@ -3753,14 +3791,12 @@ class AIPanel(Vertical):
             badge = "Evidence only · No page, history or tools" if chat and chat.attachment else "Advice only · No tools"
         else:
             badge = _EXECUTION_BADGE.get(mode, mode)
-            if mode == "trusted_host":
-                badge += "\nMay write outside Apply"
             if auto:
                 badge += " · Auto-apply on"
             elif mode != "trusted_host":
                 badge += " · Review before writing"
         tier.set_class(auto and not restricted, "caution")
-        tier.set_class(mode == "trusted_host" and not restricted, "uncontained")
+        tier.set_class(False, "uncontained")
         if tier.content != badge:
             tier.update(badge)
 

@@ -66,7 +66,7 @@ class TaskEnvelope:
     file_path: str = ""
     model_folder: str = ""
     function_name: str = ""
-    execution_mode: ExecutionMode = "overlay"
+    execution_mode: ExecutionMode = "trusted_host"
     dbt_preferences: DbtPreferences = DbtPreferences()
     repo_style_note: str = ""
     naming_preamble: str = ""

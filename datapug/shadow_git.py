@@ -2946,12 +2946,15 @@ class ShadowGit:
             index_file=self.read_index,
         )
         refs: list[str] = []
+        seen: set[str] = set()
         if self.head_commit() is not None:
             refs.append("HEAD")
+            seen.add("HEAD")
         if code == 0 and out:
             for line in out.decode("utf-8", errors="replace").splitlines():
                 name = line.strip()
-                if name and not name.endswith("/HEAD") and name not in refs:
+                if name and not name.endswith("/HEAD") and name not in seen:
+                    seen.add(name)
                     refs.append(name)
         return tuple(refs)
 

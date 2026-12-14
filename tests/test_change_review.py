@@ -181,25 +181,21 @@ async def test_pending_and_published_ai_changes_are_independent_of_git_and_chat_
         assert await pilot.click("#apply-file")
         await _settle(app, pilot)
         manager = app.diff_controller.active_manager()
-        assert manager and manager.is_locked(orders) and str(ai.label) == "AI Edits (2)"
+        # Manual Apply writes directly unlocked into GIT_DIFF (single-step approval) — no redundant AI_REVIEW lock!
+        assert manager and manager.mode == DiffMode.GIT_DIFF and not manager.is_locked(orders)
+        assert str(ai.label) == "AI Edits (1)"
         assert not app.query_one(FileReviewBar).display and app.query_one(UnifiedDiffBar).display
-        assert "1 file" in str(app.query_one("#diff-bulk", Button).label)
+        assert not app.editor.diff_lock_reason and (repo / orders).read_text(encoding="utf-8") == updated
+        assert not _git(repo, "diff", "--cached", "--name-only")
         assert await pilot.click("#sidebar-git")
         await _settle(app, pilot)
         assert await pilot.click("#review-selector")
         assert isinstance(app.screen, DbtBuildSelectorScreen)
         assert set(app.screen.plan.selectors) == {"stg_orders", "dim_rollup"}
         await pilot.press("escape")
-        assert manager.mode == DiffMode.AI_REVIEW and manager.is_locked(orders)
         assert await pilot.click(ai)
         await _open_item(app, pilot, schema)
         assert app.editor.pending_patch is owner.file_patches()[schema]
-        await _open_item(app, pilot, orders)
-        assert app.editor.diff_lock_reason and (repo / orders).read_text(encoding="utf-8") == updated
-        assert await pilot.click("#diff-accept-hunk")
-        await _settle(app, pilot)
-        assert not manager.is_locked(orders) and str(ai.label) == "AI Edits (1)"
-        assert not _git(repo, "diff", "--cached", "--name-only")
         assert await pilot.click("#review-selector")
         assert isinstance(app.screen, DbtBuildSelectorScreen)
         assert set(app.screen.plan.selectors) == {"stg_legacy"}
@@ -299,12 +295,12 @@ async def test_partial_apply_switches_comparison_and_stale_companion_cannot_run_
         assert await pilot.click("#proposal-apply")
         await _settle(app, pilot)
         assert (repo / orders).read_text() == partial
-        assert app.editor.diff_lock_reason and app.editor.pending_patch is chat.file_patches()[orders]
+        assert not app.editor.diff_lock_reason and app.editor.pending_patch is chat.file_patches()[orders]
         assert app.query_one(FileReviewBar).display and not app.query_one(UnifiedDiffBar).display
         app.editor.focus()
         await pilot.press("escape")
         assert not app.query_one(FileReviewBar).display and app.query_one(UnifiedDiffBar).display
-        assert app.editor.diff_lock_reason and (repo / orders).read_text() == partial
+        assert not app.editor.diff_lock_reason and (repo / orders).read_text() == partial
         app.pending_edits.open(chat, orders)
         await pilot.pause()
         assert not app.query_one(UnifiedDiffBar).display

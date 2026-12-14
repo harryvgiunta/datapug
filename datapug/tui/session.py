@@ -65,7 +65,8 @@ from datapug.sql import (
     relation_parts, statement_ranges, statement_spans, validate_function,
 )
 from datapug.storage import (
-    AI_EXECUTION_MODES, AI_TOKEN_FIELDS, DEFAULT_QUERY_TIMEOUT, MemoryStore, SettingsStore, WorkspaceStore,
+    AI_EXECUTION_MODES, AI_TOKEN_FIELDS, DEFAULT_AI_EXECUTION_MODE, DEFAULT_QUERY_TIMEOUT,
+    MemoryStore, SettingsStore, WorkspaceStore,
     empty_ai_usage, no_saved_state, validate_query_timeout,
 )
 from datapug.schema_cache import SchemaCacheStore, SchemaSnapshot, capture_schema, physical_target
@@ -1310,8 +1311,8 @@ class Session:
     def ai_execution_mode(self, source_key: str | None = None) -> str:
         key = self.source_key() if source_key is None else source_key
         with self._workspace_lock:
-            mode = self.workspace["source_workspaces"].get(key, {}).get("ai_execution_mode", "overlay")
-            return mode if mode in AI_EXECUTION_MODES else "overlay"
+            mode = self.workspace["source_workspaces"].get(key, {}).get("ai_execution_mode", DEFAULT_AI_EXECUTION_MODE)
+            return mode if mode in AI_EXECUTION_MODES else DEFAULT_AI_EXECUTION_MODE
 
     def set_ai_execution_mode(self, mode: str, source_key: str | None = None) -> None:
         if mode not in AI_EXECUTION_MODES:
@@ -1321,7 +1322,7 @@ class Session:
             states = dict(self.workspace["source_workspaces"])
             prev = deepcopy(states.get(key))
             state = dict(states.get(key, {"document_id": "", "function_draft": None, "active_view": "workspace"}))
-            if mode == "overlay":
+            if mode == DEFAULT_AI_EXECUTION_MODE:
                 state.pop("ai_execution_mode", None)
             else:
                 state["ai_execution_mode"] = mode

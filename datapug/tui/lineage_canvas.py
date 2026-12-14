@@ -949,7 +949,17 @@ class DagView(ScrollView, can_focus=True):
         self._scroll(event, 1, 0)
 
     def render_line(self, y: int) -> Strip:
-        styles = tuple(self.get_component_rich_style(name) for name in sorted(self.COMPONENT_CLASSES))
+        theme_key = getattr(self.app, "theme", "")
+        styles_cache = getattr(self, "_cached_component_styles", None)
+        if styles_cache is None or styles_cache[0] != theme_key:
+            names = getattr(self, "_sorted_component_classes", None)
+            if names is None:
+                names = tuple(sorted(self.COMPONENT_CLASSES))
+                self._sorted_component_classes = names
+            styles = tuple(self.get_component_rich_style(name) for name in names)
+            self._cached_component_styles = (theme_key, styles)
+        else:
+            styles = styles_cache[1]
         size = self.scrollable_content_region.size
         frame_key = (size, self.camera_x, self.camera_y, self.zoom, styles,
                      self.canvas.focused_key, self.canvas.selected_column, self.canvas.trace,

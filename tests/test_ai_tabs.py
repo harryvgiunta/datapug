@@ -395,7 +395,7 @@ async def test_narrow_chat_keeps_tier_controls_and_selection_accessible(session)
         app.panel.open()
         panel = app.panel
         tier = panel.query_one("#ai-tier", Static)
-        assert "UNCONTAINED" in str(tier.content) and "Auto-apply" in str(tier.content)
+        assert "Trusted host" in str(tier.content) and "Auto-apply" in str(tier.content)
         assert "Review before writing" not in str(tier.content)
         assert not panel.query_one("#ai-apply").display and not panel.query_one("#ai-cancel").display
         composer = panel.query_one("#ai-input", TextArea)

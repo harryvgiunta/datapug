@@ -64,6 +64,8 @@ async def test_tier1_zero_docker_authors_20_tests_incrementally_in_overlay(tmp_p
 
     sess = Session(data_dir=tmp_path / "tier1-20", dbt_root=home)
     sess.update_settings(ai=DEFAULT_TEST_AI, remember_ai_key=False, ai_auto_accept=False)
+    assert sess.ai_execution_mode() == "trusted_host"
+    sess.set_ai_execution_mode("overlay")
     assert sess.ai_execution_mode() == "overlay"
     install_omp(sess, script_steps(steps, reply="Created 20 singular tests in overlay."), config=None)
     app = DataPugApp(sess)
@@ -258,7 +260,9 @@ async def test_5_section_ai_settings_and_setup_guide_routing(tmp_path):
         guide = app.screen
         assert isinstance(guide, SetupGuide)
         state = guide._ai_state()
-        assert "overlay" in state.lower() or "Confined" in state
+        assert "trusted host" in state.lower()
+        sess.set_ai_execution_mode("overlay")
+        assert "confined" in guide._ai_state().lower() or "overlay" in guide._ai_state().lower()
         guide.open_step_action("ai-permissions")
         await pilot.pause()
         assert isinstance(app.screen, SettingsScreen)

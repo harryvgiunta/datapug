@@ -10,11 +10,19 @@ def model_overlay(index: DbtIndex, previous: dict[str, str], drafts: dict[str, s
     """None means discovery is needed; no partial update escapes on failure."""
     if previous == drafts:
         return index
-    if index.warnings or previous.keys() - drafts.keys():
-        # A removed draft needs a new disk baseline. Existing limits/warnings
-        # may also have affected which resources were admitted to this index.
+    if previous.keys() - drafts.keys():
+        # A removed draft needs a new disk baseline.
         return None
     changed = {p: text for p, text in drafts.items() if previous.get(p) != text}
+    if any(
+        'limit exceeded' in note.message
+        or note.message == 'Additional dbt index warnings omitted.'
+        or note.path in changed
+        for note in index.warning_notes
+    ):
+        # Capacity limits may have omitted resources, and editing a file that already
+        # has a discovery warning needs full discovery to clear or update that note.
+        return None
     replacements = {}
     chars, calls = index._indexed_text_chars, index._indexed_calls
     for path, text in changed.items():

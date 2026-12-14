@@ -12,7 +12,7 @@ from pathlib import Path
 
 import yaml
 
-from datapug.dbt import DbtError, _call, _expression_end, _linked, _relative, _safe_root, _yaml
+from datapug.dbt import DbtError, _SAFE_LOADER, _UniqueLoader, _call, _expression_end, _linked, _relative, _safe_root, _yaml
 
 _FILE_LIMIT = 2 * 1024 * 1024
 _TREE_LIMIT = 20_000
@@ -35,6 +35,7 @@ _SECRET_COMPANION_RE = re.compile(
 _EXCLUDED = {"profiles.yml", "profiles.yaml", ".npmrc", ".pypirc", ".netrc", ".env"}
 _ENV_EXAMPLE_FILES = {".env.example", ".env.sample", ".env.template"}
 _REFERENCE = re.compile(r"\{\{(-)?\s*(?:ref|source)\s*\(")
+_CONTROL_CHARS_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f]")
 
 
 def _is_github_workflow(relative: Path) -> bool:
@@ -99,7 +100,7 @@ def _save_bytes(text: str, bom: bool) -> bytes:
         data = text.encode("utf-8-sig" if bom else "utf-8")
     except UnicodeError as exc:
         raise DbtError("Save requires valid UTF-8 text.") from exc
-    if len(data) > _FILE_LIMIT or any(ord(char) < 32 and char not in "\r\n\t" for char in text):
+    if len(data) > _FILE_LIMIT or _CONTROL_CHARS_RE.search(text):
         raise DbtError("Save requires UTF-8 text of at most 2 MiB without control characters.")
     return data
 
@@ -434,17 +435,33 @@ class DbtFiles(_FilePublisher):
                 folders[:] = kept_folders
                 if folders_out is not None:
                     folders_out.update(parent / name for name in folders if name != ".github")
+                in_workflows = parent == Path(".github/workflows")
                 for name in files:
+                    rel = parent / name
+                    if in_workflows:
+                        if not include_companions or name.startswith(".") or rel.suffix.lower() not in {".yml", ".yaml"}:
+                            continue
+                        if _is_secret_file(rel, companion=True):
+                            continue
+                    else:
+                        companion = _is_companion_name(rel)
+                        if not include_companions and companion:
+                            continue
+                        if _is_secret_file(rel, companion=companion):
+                            continue
+                        if not companion and (name.startswith(".") or rel.suffix.lower() not in _EDITABLE):
+                            continue
                     path = directory / name
-                    relative = path.relative_to(self.root).as_posix()
                     try:
-                        self.editable_path(relative)
-                    except DbtError:
+                        info = path.lstat()
+                    except OSError:
                         continue
-                    if not include_companions and not self.is_ai_readable(relative):
+                    if not stat.S_ISREG(info.st_mode) or _linked(path):
                         continue
-                    if path.is_file():
-                        paths.append(relative)
+                    relative = rel.as_posix()
+                    if relative != "dbt_project.yml" and not self._visible(path):
+                        continue
+                    paths.append(relative)
         except OSError as exc:
             raise DbtError("Cannot list files in the dbt project.") from exc
         return tuple(sorted(paths, key=str.casefold))
@@ -453,11 +470,11 @@ class DbtFiles(_FilePublisher):
         """List only core dbt-authoring files eligible for AI context (excludes companion configs/scripts)."""
         return self.paths(ignore_directory=ignore_directory, include_companions=False)
 
-    def read(self, relative: str, *, missing: bool = False) -> DbtFile:
-        return self._read_file(self.editable_path(relative), relative, missing=missing)
+    def read(self, relative: str, *, missing: bool = False, compute_revision: bool = True) -> DbtFile:
+        return self._read_file(self.editable_path(relative), relative, missing=missing, compute_revision=compute_revision)
 
     @staticmethod
-    def _read_file(path: Path, relative: str, *, missing: bool = False) -> DbtFile:
+    def _read_file(path: Path, relative: str, *, missing: bool = False, compute_revision: bool = True) -> DbtFile:
         try:
             if not stat.S_ISREG(path.stat().st_mode):
                 raise DbtError(f"Not a regular file: {relative}")
@@ -472,9 +489,10 @@ class DbtFiles(_FilePublisher):
             raise DbtError(f"File not found: {relative}") from exc
         except (OSError, UnicodeError) as exc:
             raise DbtError(f"Cannot read {relative} as UTF-8 text.") from exc
-        if "\0" in text or any(ord(char) < 32 and char not in "\r\n\t" for char in text):
+        if _CONTROL_CHARS_RE.search(text):
             raise DbtError(f"Not an editable text file: {relative}")
-        return DbtFile(text, file_revision(text), data.startswith(b"\xef\xbb\xbf"))
+        rev = file_revision(text) if compute_revision else ""
+        return DbtFile(text, rev, data.startswith(b"\xef\xbb\xbf"))
 
     def save(self, relative: str, text: str, expected: str) -> DbtFile:
         """Publish a draft without overwriting an external editor's intervening save."""
@@ -525,10 +543,16 @@ class DbtFiles(_FilePublisher):
             if Path(path).suffix.lower() not in {".yml", ".yaml"} or not self.is_ai_readable(path):
                 continue
             try:
-                text = drafts[path] if path in drafts else self.read(path).text
-                data = _yaml(text, Path(path))
-                node = yaml.compose(text, Loader=yaml.SafeLoader)
-            except (DbtError, yaml.YAMLError, RecursionError):
+                text = drafts[path] if path in drafts else self.read(path, compute_revision=False).text
+                loader = _UniqueLoader(text)
+                try:
+                    node = loader.get_single_node()
+                    data = loader.construct_document(node) if node is not None else None
+                finally:
+                    loader.dispose()
+                if not isinstance(data, dict):
+                    continue
+            except (DbtError, yaml.YAMLError, RecursionError, TypeError, ValueError, OverflowError, LookupError, AttributeError):
                 # A malformed neighbor must not block navigation in the rest of the project.
                 continue
             yield path, data, node

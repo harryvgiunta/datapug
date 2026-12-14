@@ -797,19 +797,33 @@ class GitStatusScreen(DbtDialog):
             status = await asyncio.to_thread(git_status, self.home)
             if status is None or status.root != self._root:
                 raise DbtError("The original Git repository is no longer available here.")
-            try:
-                branches = await asyncio.to_thread(list_git_branches, self.home, status)
-            except DbtError:
-                branches = ()
-            try:
-                remote_urls = await asyncio.to_thread(git_remote_urls, self.home, status)
-            except DbtError:
-                remote_urls = {}
-            try:
-                host = await asyncio.to_thread(detect_pr_host_cli, self.home, status)
-                host_kind = host.kind if host is not None else ""
-            except DbtError:
-                host_kind = ""
+
+            current_status = status
+
+            def _safe_branches() -> tuple[GitBranch, ...]:
+                try:
+                    return list_git_branches(self.home, current_status)
+                except DbtError:
+                    return ()
+
+            def _safe_remotes() -> dict[str, str]:
+                try:
+                    return git_remote_urls(self.home, current_status)
+                except DbtError:
+                    return {}
+
+            def _safe_host() -> str:
+                try:
+                    host = detect_pr_host_cli(self.home, current_status)
+                    return host.kind if host is not None else ""
+                except DbtError:
+                    return ""
+
+            branches, remote_urls, host_kind = await asyncio.gather(
+                asyncio.to_thread(_safe_branches),
+                asyncio.to_thread(_safe_remotes),
+                asyncio.to_thread(_safe_host),
+            )
         except (DbtError, OSError) as exc:
             status = None
             error = str(exc) if isinstance(exc, DbtError) else "Git could not access the repository."

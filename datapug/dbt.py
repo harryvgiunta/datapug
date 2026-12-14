@@ -87,7 +87,11 @@ def has_query_jinja(document: str, *, dialect: str = "postgres", dbt_file: bool 
     return any(token.kind == "symbol" and _JINJA_OPEN.match(document, token.start) for token in tokens)
 
 
-class _UniqueLoader(yaml.SafeLoader):
+_SAFE_LOADER: type[yaml.SafeLoader] = getattr(yaml, "CSafeLoader", yaml.SafeLoader)
+_BASE_LOADER: type[yaml.BaseLoader] = getattr(yaml, "CBaseLoader", yaml.BaseLoader)
+
+
+class _UniqueLoader(_SAFE_LOADER):  # type: ignore[valid-type, misc]
     def construct_object(self, node, deep=False):
         try:
             return super().construct_object(node, deep=deep)
@@ -130,7 +134,7 @@ def _mapping(loader: _UniqueLoader, node: yaml.MappingNode, deep: bool = False) 
     except TypeError as exc:
         raise DbtError("YAML mapping keys must be scalar values.") from exc
     loader.flatten_mapping(node)
-    return yaml.SafeLoader.construct_mapping(loader, node, deep=deep)
+    return _SAFE_LOADER.construct_mapping(loader, node, deep=deep)
 
 
 _UniqueLoader.add_constructor("tag:yaml.org,2002:map", _mapping)
@@ -245,7 +249,23 @@ def _read_bytes(path: Path, limit: int) -> bytes:
     return content
 
 
+_ARTIFACT_CACHE: dict[str, tuple[tuple[int, int, int, int], dict]] = {}
+_ARTIFACT_CACHE_LIMIT = 8
+
+
 def _read_artifact(path: Path) -> dict:
+    try:
+        info = path.lstat()
+    except FileNotFoundError:
+        raise
+    except OSError:
+        info = None
+    cache_key = str(path)
+    stamp = (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns) if info is not None and stat.S_ISREG(info.st_mode) else None
+    if stamp is not None and not _linked(path):
+        cached = _ARTIFACT_CACHE.get(cache_key)
+        if cached is not None and cached[0] == stamp:
+            return cached[1]
     content = _read_bytes(path, _MAX_ARTIFACT)
     try:
         value = json.loads(content.decode("utf-8-sig"))
@@ -253,6 +273,10 @@ def _read_artifact(path: Path) -> dict:
         raise DbtError(f"Invalid {path.name}; regenerate it with dbt.") from None
     if not isinstance(value, dict):
         raise DbtError(f"{path.name} must contain an object.")
+    if stamp is not None:
+        if len(_ARTIFACT_CACHE) >= _ARTIFACT_CACHE_LIMIT:
+            _ARTIFACT_CACHE.pop(next(iter(_ARTIFACT_CACHE)))
+        _ARTIFACT_CACHE[cache_key] = (stamp, value)
     return value
 
 

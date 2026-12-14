@@ -70,9 +70,9 @@ MENUS: dict[str, str] = {
 }
 
 _EXECUTION_MODE_LABELS: dict[str, str] = {
-    "overlay": "Confined overlay (no shell · default)",
+    "trusted_host": "Trusted host (default · host shell & direct commands)",
+    "overlay": "Confined overlay (no shell · approval prompts)",
     "sandbox": "Container sandbox (Docker/Podman)",
-    "trusted_host": "Trusted host (uncontained · host shell)",
 }
 
 _UPDATE_CHOICES = (
@@ -1928,13 +1928,13 @@ class ExecutionModeScreen(ModalScreen[None]):
         with VerticalScroll(id="exec-mode-box"):
             yield Static(f"Workspace execution mode · {self.ide.session.source.display}", markup=False)
             yield Static(
-                "• Confined overlay (default): multi-file read/search/edit in isolated host overlay, no shell, zero Docker.\n"
-                "• Container sandbox: isolated Docker/Podman worker over staged overlay (--cap-drop=ALL, --network none). Never falls back to host.\n"
-                "• Trusted host: host shell execution with local-account access; provider keys stay scrubbed via loopback proxy.",
+                "• Trusted host (default): host shell and dbt commands run without mid-turn approval prompts; provider keys stay scrubbed via loopback proxy.\n"
+                "• Confined overlay: multi-file read/search/edit in isolated host overlay, no shell, explicit dbt command approval.\n"
+                "• Container sandbox: isolated Docker/Podman worker over staged overlay (--cap-drop=ALL, --network none). Never falls back to host.",
                 markup=False,
             )
             yield Select(
-                [(_EXECUTION_MODE_LABELS[mode], mode) for mode in AI_EXECUTION_MODES],
+                [(_EXECUTION_MODE_LABELS[mode], mode) for mode in ("trusted_host", "overlay", "sandbox")],
                 value=current,
                 allow_blank=False,
                 id="exec-mode-select",
