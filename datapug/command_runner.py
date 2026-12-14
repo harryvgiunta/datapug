@@ -88,6 +88,7 @@ class CommandSpec:
     pause_on_exit: bool = False
     timeout_seconds: float = 300.0
     env_overrides: Mapping[str, str] | None = None
+    env_unset: tuple[str, ...] = ()
 
     @property
     def display_label(self) -> str:
@@ -491,8 +492,21 @@ def _get_env_path(env: Mapping[str, str]) -> str:
     return env.get("PATH", os.defpath)
 
 
-def _merged_env(overrides: Mapping[str, str] | None = None, *, base_env: Mapping[str, str] | None = None) -> dict[str, str]:
+def _merged_env(
+    overrides: Mapping[str, str] | None = None,
+    *,
+    base_env: Mapping[str, str] | None = None,
+    unset: tuple[str, ...] = (),
+) -> dict[str, str]:
     env = dict(os.environ if base_env is None else base_env)
+    if unset:
+        if os.name == "nt":
+            drop = {k.upper() for k in unset}
+            for existing in [k for k in env if k.upper() in drop]:
+                env.pop(existing, None)
+        else:
+            for key in unset:
+                env.pop(key, None)
     if overrides:
         if os.name == "nt":
             existing_by_upper = {k.upper(): k for k in env}
@@ -521,6 +535,8 @@ class ResolvedCommandContext:
     runtime_error: str = ""
     project_root: Path | None = None
     target: DbtTarget | None = None
+    dbt_env: tuple[tuple[str, str], ...] = ()
+    dbt_env_unset: tuple[str, ...] = ()
 
     def overrides_dict(self) -> dict[str, str]:
         return dict(self.env_overrides)
@@ -614,6 +630,7 @@ def resolve_dbt_command_context(
     runtime_argv: tuple[str, ...] = ()
     runtime_env_path = runtime_override.strip()
     runtime_error = ""
+    runtime = None
 
     if project_root is not None and project_root.is_dir():
         project: DbtFiles | None = None
@@ -668,6 +685,13 @@ def resolve_dbt_command_context(
             if not warning:
                 warning = runtime_error
 
+    dbt_env = {}
+    dbt_env_unset: tuple[str, ...] = ()
+    if runtime is not None and runtime.uv_run:
+        # uv's bin directory isn't a venv. Only change uv settings for managed dbt commands.
+        runtime_env_path = ""
+        dbt_env = runtime.uv_env(_get_env_path(os.environ if base_env is None else base_env), project_root or Path.cwd())
+        dbt_env_unset = ("VIRTUAL_ENV", "CONDA_PREFIX", "UV_ENV_FILE", "UV_PROJECT", "UV_PROJECT_ENVIRONMENT")
     overrides = build_command_env(
         runtime_path=runtime_env_path,
         profiles_dir=profiles_dir,
@@ -675,6 +699,8 @@ def resolve_dbt_command_context(
         base_env=base_env,
     )
     return ResolvedCommandContext(
+        dbt_env=tuple(dbt_env.items()),
+        dbt_env_unset=dbt_env_unset,
         runtime_label=runtime_label,
         runtime_argv=runtime_argv,
         runtime_env_path=runtime_env_path,
@@ -773,6 +799,7 @@ def apply_dbt_runtime_to_spec(
             merged_overrides = _merged_env(spec.env_overrides, base_env=merged_overrides)
         else:
             merged_overrides.update(spec.env_overrides)
+    merged_unset = spec.env_unset
     argv = tuple(spec.argv)
     if argv:
         exe = argv[0]
@@ -784,6 +811,11 @@ def apply_dbt_runtime_to_spec(
         if is_bare_dbt:
             if ctx.runtime_error:
                 raise CommandRunnerError(ctx.runtime_error)
+            if ctx.dbt_env:
+                merged_overrides.update(ctx.dbt_env)
+                merged_overrides["UV_WORKING_DIR"] = str(spec.cwd)
+            if ctx.dbt_env_unset:
+                merged_unset = tuple(dict.fromkeys((*merged_unset, *ctx.dbt_env_unset)))
             # A task may override only one spelling. Guard and launch the same
             # destination for both older Core and DBT_ENGINE_* aware versions.
             for name in ("TARGET", "PROFILES_DIR", "PROFILE", "PROJECT_DIR"):
@@ -808,7 +840,7 @@ def apply_dbt_runtime_to_spec(
                     raise CommandRunnerError(str(exc)) from None
             if ctx.runtime_argv:
                 argv = (*ctx.runtime_argv, *argv[1:])
-    if argv == tuple(spec.argv) and merged_overrides == dict(spec.env_overrides or {}):
+    if argv == tuple(spec.argv) and merged_overrides == dict(spec.env_overrides or {}) and merged_unset == spec.env_unset:
         return spec
     return CommandSpec(
         argv=argv,
@@ -821,6 +853,7 @@ def apply_dbt_runtime_to_spec(
         pause_on_exit=spec.pause_on_exit,
         timeout_seconds=spec.timeout_seconds,
         env_overrides=merged_overrides or None,
+        env_unset=merged_unset,
     )
 
 
@@ -1032,7 +1065,7 @@ async def run_command_streaming(
 ) -> CommandResult:
     """Run a non-interactive command, streaming sanitized output with full process-tree cancellation."""
     _check_trust(spec, trusted)
-    env = _merged_env(spec.env_overrides)
+    env = _merged_env(spec.env_overrides, unset=spec.env_unset)
     env.setdefault("PYTHONIOENCODING", "utf-8")
     env.setdefault("NO_COLOR", "1")
     argv = _resolve_argv(tuple(spec.argv), env=env, cwd=spec.cwd)
@@ -1175,7 +1208,7 @@ def run_command_interactive(
             if runner is not None:
                 exit_code = int(runner(spec))
             else:
-                env = _merged_env(spec.env_overrides)
+                env = _merged_env(spec.env_overrides, unset=spec.env_unset)
                 resolved = _resolve_argv(tuple(spec.argv), env=env, cwd=spec.cwd)
                 print(f"\n[DataPug] Running interactive command in {spec.cwd}: {spec.display_label}", flush=True)
                 completed = subprocess.run(list(resolved), cwd=spec.cwd, env=env)

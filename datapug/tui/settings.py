@@ -28,11 +28,14 @@ from datapug.ai.omp_rpc import check_omp_runtime
 from datapug.ai.sandbox import detect_sandbox_backend
 from datapug.ai.tasks import list_skills
 from datapug.credentials import CredentialError
+from datapug.dbt import DbtError
 from datapug.dbt_preferences import POST_AI_HOOKS
+from datapug.dbt_run import UV_RUN_DBT_RUNTIME, find_dbt_runtime
 from datapug.keybindings import (
     DEFAULT_COMPLETION_KEYS, KEYBINDING_SCOPES, SCOPE_LABELS,
     key_identities, key_identity, key_label, validate_binding_key,
 )
+from datapug.omp_bundle import OMP_VERSION
 from datapug.storage import AI_EXECUTION_MODES, MAX_QUERY_TIMEOUT
 from datapug.themes import THEMES, theme_label
 
@@ -575,12 +578,19 @@ class SettingsScreen(ModalScreen[None]):
                 if is_postgres
                 else "switch to a PostgreSQL workspace first"
             )
+            using_uv_run = self.session.dbt_runtime_path.strip() == UV_RUN_DBT_RUNTIME
+            runtime_detail = (
+                "uv run dbt (Use uv run dbt is on)"
+                if using_uv_run
+                else self.session.dbt_runtime_path or "Auto-detect dbt Core"
+            )
             existing = [
                 Row("Open & Save Project Home", self.session.dbt_project_dir or "not configured", "dbt"),
                 Row("Path to dbt Profiles", options.profiles_path or "dbt profile discovery", "dbt", "dbt-profiles-path"),
                 Row("Create dbt profile / add output…", profile_detail, "dbt-manage-profile"),
                 Row("dbt target for this workspace", options.override or "follow dbt default", "dbt", "dbt-target-override"),
-                Row("dbt Runtime Override", self.session.dbt_runtime_path or "auto-detect dbt Core", "dbt", "dbt-runtime-path"),
+                Row("Use uv run dbt", "on · runs dbt via uv in Project Home" if using_uv_run else "off", "dbt-use-uv-run"),
+                Row("dbt Runtime Override", runtime_detail, "dbt", "dbt-runtime-path"),
                 Row("Default sources YAML", self.session.dbt_sources_path or "sources.yml in the first model path",
                     "dbt", "dbt-sources-path"),
             ] if self.session.dbt_enabled else []
@@ -629,7 +639,7 @@ class SettingsScreen(ModalScreen[None]):
             roots = self.session.ai_additional_roots()
             return [
                 Row("Check OMP runtime", self._omp_check_status, "ai-check-omp"),
-                Row("OMP binary override", self.session.omp_bin or "auto-detect (DATAPUG_OMP_BIN or PATH)", "ai-omp-bin"),
+                Row("OMP binary override", self.session.omp_bin or f"Managed OMP {OMP_VERSION} (bundled / auto-download)", "ai-omp-bin"),
                 Row("Workspace execution mode", _EXECUTION_MODE_LABELS.get(mode, mode), "ai-execution-mode"),
                 Row("Container sandbox backend", self._sandbox_check_status, "ai-recreate-sandbox"),
                 Row(
@@ -820,7 +830,7 @@ class SettingsScreen(ModalScreen[None]):
             self.app.push_screen(SampleRowsScreen(self.ide), lambda _: self._draw(event.option_index))
             return
         elif row.action == "ai-check-omp":
-            self._omp_check_status = "Checking local OMP runtime…"
+            self._omp_check_status = f"Checking / syncing OMP {OMP_VERSION} runtime…"
             self._draw(event.option_index)
             self.run_worker(self._check_omp_runtime_worker(event.option_index), exit_on_error=False)
             return
@@ -942,6 +952,30 @@ class SettingsScreen(ModalScreen[None]):
                 managed_opened,
             )
             return
+        elif row.action == "dbt-use-uv-run":
+            home = self.session.dbt_project_dir
+            if not home:
+                self.ide.notify("Configure Project Home first, then enable Use uv run dbt.", severity="warning")
+                self.app.push_screen(DBTScreen(self.ide, focus_field="dbt-project-dir"), lambda _: self._draw(event.option_index))
+                return
+            turning_on = self.session.dbt_runtime_path.strip() != UV_RUN_DBT_RUNTIME
+            new_runtime = UV_RUN_DBT_RUNTIME if turning_on else ""
+            try:
+                if turning_on:
+                    from pathlib import Path
+                    find_dbt_runtime(Path(home), UV_RUN_DBT_RUNTIME)
+                saved = self.ide.set_dbt_project_dir(
+                    home,
+                    target_settings=self.session.dbt_target_settings(home),
+                    runtime_path=new_runtime,
+                    sources_path=self.session.dbt_sources_path,
+                )
+            except (DbtError, OSError) as exc:
+                self.ide.notify(str(exc), severity="error", markup=False)
+                return
+            if not saved:
+                self.ide.notify("Could not save dbt runtime setting. Check workspace storage permissions.", severity="error")
+                return
         elif row.action == "dbt":
             def project_opened(path) -> None:
                 self._draw(event.option_index)
@@ -971,15 +1005,40 @@ class SettingsScreen(ModalScreen[None]):
             self.action_sidebar()
 
     async def _check_omp_runtime_worker(self, highlight: int) -> None:
-        info = await asyncio.to_thread(check_omp_runtime, self.session.omp_bin)
+        last_pct = -1
+
+        def on_progress(pct: int) -> None:
+            nonlocal last_pct
+            clamped = max(0, min(100, int(pct)))
+            if clamped == last_pct or not self.is_mounted:
+                return
+            last_pct = clamped
+
+            def update_status() -> None:
+                if not self.is_mounted:
+                    return
+                self._omp_check_status = f"Downloading OMP {OMP_VERSION} ({clamped}%)…"
+                if self.menu == "ai_runtime":
+                    self._draw(highlight)
+
+            self.app.call_from_thread(update_status)
+
+        info = await asyncio.to_thread(
+            check_omp_runtime,
+            self.session.omp_bin,
+            data_dir=self.session.storage_path.parent,
+            download=True,
+            progress=on_progress,
+        )
         if not self.is_mounted:
             return
         if info.available and info.compatible:
-            self._omp_check_status = f"Ready · omp {info.version} · {info.path}"
+            origin = f" ({info.source})" if info.source else ""
+            self._omp_check_status = f"Ready · omp {info.version}{origin} · {info.path}"
         elif info.available:
             self._omp_check_status = f"Incompatible · {info.error}"
         else:
-            self._omp_check_status = info.error or "Not found on PATH"
+            self._omp_check_status = info.error or f"Managed OMP {OMP_VERSION} unavailable"
         if self.menu == "ai_runtime":
             self._draw(highlight)
 
@@ -1821,8 +1880,10 @@ class OmpBinScreen(ModalScreen[None]):
     def compose(self) -> ComposeResult:
         with VerticalScroll(id="omp-bin-box"):
             yield Static("OMP binary override")
-            yield Static("Leave blank to auto-detect DATAPUG_OMP_BIN or omp on PATH. Local check only; never installs binaries.")
-            yield Input(self.ide.session.omp_bin, placeholder="Auto-detect (blank) or absolute path to omp", id="omp-bin-input")
+            yield Static(
+                f"Leave blank to use DataPug's managed OMP {OMP_VERSION} (bundled in release wheels or auto-downloaded and SHA-256 verified)."
+            )
+            yield Input(self.ide.session.omp_bin, placeholder=f"Managed OMP {OMP_VERSION} (blank) or absolute path to omp", id="omp-bin-input")
             yield Static("", id="omp-bin-error", markup=False)
             with Horizontal():
                 yield Button("Save", id="omp-bin-save", variant="primary")

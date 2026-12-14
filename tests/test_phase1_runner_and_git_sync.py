@@ -581,6 +581,30 @@ def test_command_runner_resolves_bare_executable_from_env_overrides_and_venv_dir
     assert dbt_spec.argv[-1] == "--version"
 
 
+def test_terminal_dbt_uses_project_uv_without_treating_uv_as_a_venv(tmp_path, monkeypatch):
+    from datapug import dbt_run
+    from datapug.command_runner import apply_dbt_runtime_to_spec, resolve_dbt_command_context
+
+    root = project(tmp_path)
+    put(root, ".datapug.toml", '[dbt]\nruntime = ["uv", "run", "dbt"]\n')
+    uv = tmp_path / "tools" / "bin" / ("uv.exe" if os.name == "nt" else "uv")
+    uv.parent.mkdir(parents=True)
+    uv.touch()
+    monkeypatch.setattr(os, "get_exec_path", lambda: [str(uv.parent)])
+    monkeypatch.setattr(dbt_run, "_native_dbt", lambda path: path == uv)
+    ctx = resolve_dbt_command_context(root)
+    assert "VIRTUAL_ENV" not in ctx.overrides_dict()
+    spec = apply_dbt_runtime_to_spec(CommandSpec(argv=("dbt", "run", "--select", "tag:daily"), cwd=root), ctx)
+    assert spec.argv == (str(uv), "run", "dbt", "run", "--select", "tag:daily")
+    assert spec.env_overrides is not None
+    assert spec.env_overrides["UV_NO_ENV_FILE"] == "1"
+    assert spec.env_overrides["UV_WORKING_DIR"] == str(root)
+    assert "VIRTUAL_ENV" in spec.env_unset and "UV_PROJECT" in spec.env_unset
+    other = apply_dbt_runtime_to_spec(CommandSpec(argv=("uv", "run", "lint"), cwd=root), ctx)
+    assert "UV_WORKING_DIR" not in (other.env_overrides or {})
+    assert not other.env_unset
+
+
 @async_test
 async def test_tui_command_runner_displays_resolved_dbt_runtime_and_target(tmp_path):
     from datapug.tui.command_runner import CommandRunnerScreen

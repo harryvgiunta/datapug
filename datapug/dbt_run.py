@@ -13,6 +13,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+import tomllib
 from collections import Counter, OrderedDict
 from collections.abc import AsyncIterator, Callable
 from dataclasses import dataclass, field, replace
@@ -27,6 +28,7 @@ import yaml
 from datapug.dbt import (DbtError, DbtProject, _ARTIFACT_SCHEMA, _MAX_ARTIFACT, _artifact_directory, _linked,
                      _literal, _read_artifact, _safe_root, _yaml)
 from datapug.dbt_files import DbtFile, DbtFiles
+from datapug.dbt_ignore import DbtIgnore
 from datapug.dbt_index import DbtIndex
 from datapug.dbt_investigation import FailureEvidence, failure_evidence
 from datapug.dbt_preferences import POST_AI_HOOKS
@@ -50,6 +52,10 @@ MODEL_RUN_SCOPES: dict[DbtRunScope, str] = {
     "run-with-both": "Model + ancestors and descendants",
 }
 _CLI_ARGS = ("-I", "-c", "from dbt.cli.main import cli; cli(windows_expand_args=False)")
+_UV_DBT = ("uv", "run", "dbt")
+UV_RUN_DBT_RUNTIME = " ".join(_UV_DBT)
+_UV_RUNTIME = UV_RUN_DBT_RUNTIME
+_UV_UNSET_ENV = ("VIRTUAL_ENV", "CONDA_PREFIX", "UV_ENV_FILE", "UV_PROJECT", "UV_PROJECT_ENVIRONMENT")
 _SELECTOR_NAME = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_.-]{0,255}")
 _MACRO_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]{0,127}(?:\.[A-Za-z_][A-Za-z0-9_]{0,127})?")
 _NODE_ID = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_.-]{0,511}")
@@ -79,6 +85,16 @@ class DbtRuntime:
     label: str
     argv: tuple[str, ...]
     environment: Path | None = None
+    uv_run: bool = False
+
+    def uv_env(self, path: str, cwd: Path) -> dict[str, str]:
+        # A uv tool installation keeps its bundled dbt off PATH. Make it available
+        # last, after uv's project environment and the user's own executables.
+        bundled = Path(sys.executable).parent / ("dbt.exe" if os.name == "nt" else "dbt")
+        if _native_dbt(bundled):
+            path = os.pathsep.join((path, str(bundled.parent))) if path else str(bundled.parent)
+        # Neither a dotenv file nor UV_WORKING_DIR may retarget a reviewed command.
+        return {"PATH": path, "UV_NO_ENV_FILE": "1", "UV_WORKING_DIR": str(cwd)}
 
 
 def discover_dbt_project(path: str | Path) -> Path:
@@ -135,30 +151,61 @@ def _environment_of(executable: Path) -> Path | None:
     return None
 
 
+def _uv_on_path() -> Path | None:
+    # Never search the working directory or accept a launcher supplied by project config.
+    filename = "uv.exe" if os.name == "nt" else "uv"
+    for entry in os.get_exec_path():
+        directory = Path(entry.strip('"') if os.name == "nt" else entry)
+        if directory.is_absolute() and _native_dbt(executable := directory / filename):
+            return executable
+    return None
+
+
+def _project_runtime(root: Path) -> str:
+    path = root / ".datapug.toml"
+    if not path.is_file():
+        return ""
+    if _linked(path):
+        raise DbtError(".datapug.toml cannot be a symlink or junction.")
+    try:
+        config = tomllib.loads(DbtFiles._read_file(path, path.name).text).get("dbt", {})
+    except (tomllib.TOMLDecodeError, RecursionError):
+        raise DbtError("Cannot read the dbt runtime. Fix the TOML in .datapug.toml.") from None
+    # Project tasks require trust. A runtime declaration must never become arbitrary argv.
+    if not isinstance(config, dict) or "runtime" not in config:
+        return ""
+    if config["runtime"] != list(_UV_DBT):
+        raise DbtError('In .datapug.toml use [dbt] runtime = ["uv", "run", "dbt"] or choose a local override in Project Home.')
+    return _UV_RUNTIME
+
+
 def find_dbt_runtime(root: Path, override: str = "", *, target: DbtTarget | None = None) -> DbtRuntime:
     """Resolve a dbt command with filesystem lookups only (no version or activation probes)."""
-    if override == SQLITE_UV_RUNTIME or not override and target is not None and target.adapter == "sqlite":
-        # Use installed uv, not a launcher or package list supplied by an untrusted dbt project.
-        filename = "uv.exe" if os.name == "nt" else "uv"
-        for entry in os.get_exec_path():
-            directory = Path(entry.strip('"') if os.name == "nt" else entry)
-            if directory.is_absolute() and _native_dbt(executable := directory / filename):
-                # Click otherwise expands selectors like '*' into project filenames on Windows,
-                # and substitutes environment variables even inside the reviewed inline SQL.
-                args = ((*SQLITE_UV_ARGS[:-1], "python", *_CLI_ARGS) if os.name == "nt" else SQLITE_UV_ARGS)
-                return DbtRuntime("SQLite · isolated dbt-sqlite via uv", (str(executable), *args))
+    explicit = override.strip()
+    effective = explicit or _project_runtime(root)
+    if effective == SQLITE_UV_RUNTIME or not effective and target is not None and target.adapter == "sqlite":
+        if executable := _uv_on_path():
+            # Click otherwise expands selectors like '*' into project filenames on Windows,
+            # and substitutes environment variables even inside the reviewed inline SQL.
+            args = ((*SQLITE_UV_ARGS[:-1], "python", *_CLI_ARGS) if os.name == "nt" else SQLITE_UV_ARGS)
+            return DbtRuntime("SQLite · isolated dbt-sqlite via uv", (str(executable), *args))
         raise DbtError("Install uv on PATH for this SQLite target, or select an environment with dbt-sqlite "
                        "in Workspace Settings → dbt Runtime Override.")
-    if override:
+    if effective == _UV_RUNTIME:
+        if executable := _uv_on_path():
+            return DbtRuntime(_UV_RUNTIME, (str(executable), *_UV_DBT[1:]), uv_run=True)
+        raise DbtError("'uv run dbt' requires uv on PATH. Install uv or turn off 'Use uv run dbt' in Project Home.")
+    if effective:
         try:
-            path = _absolute(root, override)
-            environment = path if path.is_dir() else None
-            executable = _dbt_in(path) if environment else path if _native_dbt(path) else None
+            path = _absolute(root, effective)
+            is_dir = path.is_dir()
+            executable = _dbt_in(path) if is_dir else (path if _native_dbt(path) else _dbt_in(path))
             if executable:
-                return DbtRuntime(str(executable), (str(executable),), environment or _environment_of(executable))
+                environment = path if (is_dir or executable != path) else _environment_of(executable)
+                return DbtRuntime(str(executable), (str(executable),), environment)
         except (OSError, RuntimeError, ValueError):
             pass
-        raise DbtError("Invalid dbt runtime override. Choose an environment containing dbt or a dbt executable"
+        raise DbtError("Invalid dbt runtime override. Enter 'uv run dbt', an environment containing dbt or a dbt executable"
                        + (" (.exe on Windows)." if os.name == "nt" else "."))
 
     directories = [root / ".venv", root / "venv"]
@@ -401,7 +448,7 @@ class DbtRun:
         if not complete:
             events.list_limit = _LIST_PREVIEW_LIMIT
         with tempfile.TemporaryDirectory(prefix="datapug-dbt-list-") as directory:
-            temp = Path(directory)
+            temp = Path(directory).resolve()
             if self.state_path:
                 await asyncio.to_thread(_prepare_list_target, self, temp / "target")
             code = await _execute(self, self._args(temp / "target", temp / "logs", list_nodes=True), events)
@@ -433,6 +480,16 @@ class DbtRun:
         env["DBT_SEND_ANONYMOUS_USAGE_STATS"] = "false"
         # Older Core ignores this env var; unlike a CLI option it cannot break startup.
         env["DBT_UPLOAD_TO_ARTIFACTS_INGEST_API"] = "false"
+        if self.runtime.uv_run:
+            # Strip DataPug's own virtualenv/uv project vars so `uv run dbt` resolves the dbt project cleanly.
+            if os.name == "nt":
+                unset = {name.upper() for name in _UV_UNSET_ENV}
+                for key in [k for k in env if k.upper() in unset]:
+                    env.pop(key, None)
+            else:
+                for name in _UV_UNSET_ENV:
+                    env.pop(name, None)
+            env.update(self.runtime.uv_env(env.get("PATH", os.defpath), self.root))
         if directory := self.runtime.environment:
             bins = ((directory / "Scripts", directory / "Library" / "bin", directory / "Library" / "mingw-w64" / "bin",
                      directory / "Library" / "usr" / "bin", directory) if os.name == "nt" else (directory / "bin",))
@@ -455,7 +512,7 @@ class DbtRun:
             # from the model artifacts (older versions also differ on write-json).
             try:
                 with tempfile.TemporaryDirectory(prefix="datapug-dbt-") as directory:
-                    temp = Path(directory)
+                    temp = Path(directory).resolve()
                     code = await _execute(self, self._args(temp / "target", temp / "logs"), events)
             except OSError:
                 raise DbtError("Cannot use a temporary directory for dbt preview. Check its permissions.") from None
@@ -466,7 +523,7 @@ class DbtRun:
             # Even `deps` reads legacy config from profiles.yml while resolving flags.
             # An unrelated broken user profile must not prevent installing dependencies.
             with tempfile.TemporaryDirectory(prefix="datapug-dbt-profiles-") as directory:
-                code = await _execute(self, (*self.args, "--profiles-dir", directory), events)
+                code = await _execute(self, (*self.args, "--profiles-dir", str(Path(directory).resolve())), events)
             message = (events.failure() if code else "No dbt packages were declared." if events.no_packages else
                        "dbt deps completed. Project packages are ready.")
             return DbtRunResult(code, message=message)
@@ -485,7 +542,7 @@ class DbtRun:
             # Core applies '+' before intersecting selectors, so adding it to a
             # package/path intersection could also select another package's relatives.
             with tempfile.TemporaryDirectory(prefix="datapug-dbt-graph-") as directory:
-                temp = Path(directory)
+                temp = Path(directory).resolve()
                 parse = replace(self, verb="parse", artifact_dir=temp / "target", log_dir=temp / "logs")
                 parsed = _Events("parse", self.limit, progress)
                 code = await _execute(parse, parse.args, parsed)
@@ -647,13 +704,15 @@ def prepare_dbt_test_preview(home: str, path: str, query: str, settings: DbtTarg
 
 def _chat_runtime(run: DbtRun) -> DbtRuntime:
     runtime = run.runtime
-    if os.name != "nt" or len(runtime.argv) != 1:
+    if os.name != "nt" or (len(runtime.argv) != 1 and not runtime.uv_run):
         return runtime  # POSIX exec, bundled Python, and the pinned uv runtime already preserve argv.
     # Click's Windows console entry point can replace a reviewed selector with local filenames,
     # even without a shell. A method-qualified glob (e.g. fqn:*) cannot be a Windows filename.
     if not any("$" in arg or "%" in arg or arg.startswith("~") or
                (":" not in arg or arg[1:2] == ":") and any(ch in arg for ch in "*?[") for arg in run.args):
         return runtime
+    if runtime.uv_run:
+        return replace(runtime, argv=(*runtime.argv[:-1], "python", *_CLI_ARGS))
     directory = runtime.environment
     if directory and Path(runtime.argv[0]).name.lower() == "dbt.exe":
         for python in (directory / "Scripts/python.exe", directory / "python.exe"):
@@ -864,26 +923,110 @@ def _selector_literal(value: str) -> bool:
     return bool(value) and not any(ch.isspace() or ch in ",*?[]" for ch in value) and not value.endswith("+")
 
 
+def _model_fqn_index(nodes: dict[str, Any]) -> tuple[Counter[tuple[str, str]], set[tuple[str, str]]]:
+    fqns: Counter[tuple[str, str]] = Counter()
+    prefixes: set[tuple[str, str]] = set()
+    for node in nodes.values():
+        if not isinstance(node, dict) or node.get("resource_type") != "model":
+            continue
+        fqn, package = node.get("fqn"), node.get("package_name")
+        if isinstance(package, str) and isinstance(fqn, list) and fqn and all(isinstance(part, str) for part in fqn):
+            name = ".".join(fqn)
+            fqns[package, name] += 1
+            pieces = name.split(".")
+            prefixes.update((package, ".".join(pieces[:end])) for end in range(1, len(pieces)))
+            if len(fqn) > 1:
+                unscoped = ".".join(fqn[1:]).split(".")
+                prefixes.add((package, fqn[-1]))
+                prefixes.update((package, ".".join(unscoped[:end])) for end in range(1, len(unscoped) + 1))
+    return fqns, prefixes
+
+
+def _unique_model_fqn(
+    node: dict[str, Any],
+    package: str,
+    fqns: Counter[tuple[str, str]],
+    prefixes: set[tuple[str, str]],
+) -> str:
+    fqn = node.get("fqn")
+    if (not isinstance(fqn, list) or not fqn
+            or any(not isinstance(part, str) or not _SELECTOR_NAME.fullmatch(part) for part in fqn)):
+        return ""
+    name = ".".join(fqn)
+    if fqns[package, name] != 1 or (package, name) in prefixes:
+        return ""
+    return name
+
+
+def _disabled_matches(manifest: dict[str, Any], package: str, model_path: str, root_type: str) -> bool:
+    disabled = manifest.get("disabled")
+    if not isinstance(disabled, dict):
+        return False
+    norm_target = os.path.normcase(model_path)
+    for entries in disabled.values():
+        items = entries if isinstance(entries, list) else (entries,)
+        for node in items:
+            if not isinstance(node, dict):
+                continue
+            if node.get("package_name") != package or node.get("resource_type") != root_type:
+                continue
+            path = _original_path(node)
+            if path == model_path or (os.name == "nt" and os.path.normcase(path) == norm_target):
+                return True
+    return False
+
+
+def _dbt_ignored(project_root: Path, relative: str) -> bool:
+    try:
+        ignored = DbtIgnore(DbtFiles(project_root), warn=lambda _: None)
+        path = PurePosixPath(relative)
+        return (ignored._dbt.match_file(relative)
+                or any(ignored._dbt.match_file(parent.as_posix() + "/") for parent in path.parents if parent.parts))
+    except (DbtError, OSError, ValueError):
+        return False
+
+
 def _model_graph_selection(run: DbtRun, directory: Path, events: _Events) -> tuple[str, ...]:
     try:
-        artifact = _read_current(directory / "manifest.json", parse=True)
-        if not artifact or not (manifest := artifact[1]) or not events.invocation or events.conflict:
-            raise ValueError
-        header = _metadata(manifest, _MANIFEST_SCHEMA, events.invocation)
-        if header.get("project_name") != run.package:
-            raise ValueError
-        nodes = manifest["nodes"]
+        if not events.invocation or events.conflict:
+            raise DbtError("dbt parse did not report a verifiable invocation ID; nothing was run.")
+        manifest_path = directory / "manifest.json"
+        artifact = _read_current(manifest_path, parse=True)
+        if not artifact or not (manifest := artifact[1]):
+            if not manifest_path.exists():
+                raise DbtError("dbt parse did not produce a fresh manifest.json; nothing was run.")
+            raise DbtError("Cannot read the fresh manifest.json produced by dbt parse; nothing was run.")
+        try:
+            header = _metadata(manifest, _MANIFEST_SCHEMA, events.invocation)
+        except ValueError:
+            raise DbtError("The fresh dbt manifest did not match this dbt parse invocation or schema version; nothing was run.") from None
+        actual_project = header.get("project_name")
+        if actual_project != run.package:
+            raise DbtError(
+                f"Fresh dbt manifest project {actual_project!r} does not match dbt_project.yml name {run.package!r}; nothing was run."
+            )
+        nodes = manifest.get("nodes")
         if not isinstance(nodes, dict):
-            raise ValueError
+            raise DbtError("Fresh dbt manifest is missing its nodes map; nothing was run.")
         # Core's path selector globs against the *active* project's filesystem, even
         # for dependencies. For package models verify a unique literal file selector.
         matches: Counter[tuple[str, str]] = Counter()
-        roots = []
+        roots: list[str] = []
+        folded_roots: list[str] = []
+        norm_model_path = os.path.normcase(run.model_path)
         root_type = "test" if run.singular_test else "model"
         for key, node in nodes.items():
-            kind, package, path = node["resource_type"], node["package_name"], _original_path(node)
-            if package == run.package and path == run.model_path and kind == root_type:
-                roots.append(key)
+            if not isinstance(key, str) or not isinstance(node, dict):
+                continue
+            kind, package = node.get("resource_type"), node.get("package_name")
+            if not isinstance(kind, str) or not isinstance(package, str):
+                continue
+            path = _original_path(node)
+            if package == run.package and kind == root_type:
+                if path == run.model_path:
+                    roots.append(key)
+                elif os.name == "nt" and os.path.normcase(path) == norm_model_path:
+                    folded_roots.append(key)
             if kind != "model":
                 continue
             if package == run.package:
@@ -893,49 +1036,101 @@ def _model_graph_selection(run: DbtRun, directory: Path, events: _Events) -> tup
                 file = Path(path)
                 for name in (file.name, file.stem):
                     matches[(os.path.normcase(package), os.path.normcase(name))] += 1
-        if len(roots) != 1 or run.version_id and roots[0] != run.version_id:
-            raise ValueError
+        if not roots and os.name == "nt":
+            roots = folded_roots
+        if not roots:
+            if _disabled_matches(manifest, run.package, run.model_path, root_type):
+                raise DbtError(
+                    f"Cannot run {run.model_path}: this {root_type} is disabled in dbt's manifest (enabled: false); nothing was run."
+                )
+            if _dbt_ignored(run.root, run.model_path):
+                raise DbtError(
+                    f"Cannot run {run.model_path}: it is excluded by .dbtignore; nothing was run."
+                )
+            raise DbtError(
+                f"dbt parse did not include {run.model_path} in the fresh manifest "
+                "(check model-paths, .dbtignore, and dbt_project.yml); nothing was run."
+            )
+        if len(roots) > 1:
+            raise DbtError(
+                f"Multiple manifest {root_type}s matched {run.model_path} ({', '.join(roots[:4])}); nothing was run."
+            )
+        if run.version_id and roots[0] != run.version_id:
+            raise DbtError(
+                f"Manifest version mismatch for {run.model_path}: expected {run.version_id}, found {roots[0]}; nothing was run."
+            )
         selected = [run.selector]
         relatives: dict[str, None] = {}
         directions = (("parent_map", "child_map") if run.model_scope == "run-with-both" else
                       ("parent_map",) if run.model_scope == "run-with-deps" or run.singular_test else ("child_map",))
         # Walk each direction independently: a shared ancestor must not pull in siblings.
         for direction in directions:
-            graph = manifest[direction]
+            graph = manifest.get(direction)
             if not isinstance(graph, dict):
-                raise ValueError
+                raise DbtError(f"Fresh dbt manifest is missing {direction}; nothing was run.")
+            if roots[0] not in graph or not isinstance(graph[roots[0]], list):
+                raise DbtError(f"Fresh dbt manifest {direction} is missing {roots[0]}; nothing was run.")
             visited = {roots[0]}
             pending = [roots[0]]
             while pending:
-                adjacent = graph[pending.pop()]
+                current = pending.pop()
+                if current not in graph:
+                    # dbt-core's build_node_edges may reference non-graph/disabled/external IDs.
+                    continue
+                adjacent = graph[current]
                 if not isinstance(adjacent, list):
-                    raise ValueError
+                    raise DbtError(f"Fresh dbt manifest {direction} entry for {current} is invalid; nothing was run.")
                 for key in adjacent:
-                    if key not in visited:
+                    if isinstance(key, str) and key not in visited:
                         visited.add(key)
                         pending.append(key)
                         relatives[key] = None
+        fqn_index: tuple[Counter[tuple[str, str]], set[tuple[str, str]]] | None = None
         for key in relatives:
             node = nodes.get(key)
-            if node is None or node["resource_type"] != "model":
+            if not isinstance(node, dict) or node.get("resource_type") != "model":
                 continue  # Traverse all edges, but dbt run only materializes models.
-            package, path = node["package_name"], _original_path(node)
+            package, path = node.get("package_name"), _original_path(node)
+            if not isinstance(package, str) or not _SELECTOR_NAME.fullmatch(package):
+                raise DbtError(f"Cannot select related model {key}: invalid package name {package!r}; nothing was run.")
             if Path(path).suffix.lower() not in {".sql", ".py"}:
-                raise ValueError
+                raise DbtError(f"Cannot select related model {key}: unsupported source path {path!r}; nothing was run.")
+            needs_type = run.singular_test
             if package == run.package:
-                if run.singular_test and matches[(package, os.path.normcase(path))] != 1:
-                    raise ValueError
                 criterion = f"path:{path}"
+                if (run.singular_test and matches[(package, os.path.normcase(path))] != 1) or not _selector_literal(criterion):
+                    if fqn_index is None:
+                        fqn_index = _model_fqn_index(nodes)
+                    fqn_name = _unique_model_fqn(node, package, *fqn_index)
+                    if fqn_name and _selector_literal(f"fqn:{fqn_name}"):
+                        criterion = f"fqn:{fqn_name}"
+                        needs_type = True
+                    else:
+                        raise DbtError(
+                            f"Cannot select related model {path!r} literally because its path contains whitespace "
+                            "or dbt selector characters; nothing was run."
+                        )
             else:
+                if package == "this":
+                    raise DbtError(f"Cannot select related model {key} from package 'this'; nothing was run.")
                 name = Path(path).name
-                if package == "this" or matches[(os.path.normcase(package), os.path.normcase(name))] != 1:
-                    raise ValueError
                 criterion = f"file:{name}"
-            if not _SELECTOR_NAME.fullmatch(package) or not _selector_literal(criterion):
-                raise ValueError
+                if matches[(os.path.normcase(package), os.path.normcase(name))] != 1 or not _selector_literal(criterion):
+                    if fqn_index is None:
+                        fqn_index = _model_fqn_index(nodes)
+                    fqn_name = _unique_model_fqn(node, package, *fqn_index)
+                    if fqn_name and _selector_literal(f"fqn:{fqn_name}"):
+                        criterion = f"fqn:{fqn_name}"
+                        needs_type = True
+                    else:
+                        raise DbtError(
+                            f"Cannot select related package model {key} ({path!r}) unambiguously; nothing was run."
+                        )
             selector = f"package:{package},{criterion}"
-            selected.append(f"{selector},resource_type:model" if run.singular_test else selector)
+            selected.append(f"{selector},resource_type:model" if needs_type else selector)
         return tuple(selected)
+    except DbtError:
+        raise
     except (KeyError, TypeError, ValueError):
         raise DbtError("Cannot identify the exact selection in this project's fresh dbt manifest; nothing was run.") from None
 
@@ -1929,17 +2124,33 @@ def _result_rows(results: dict, manifest: dict) -> dict[str, dict]:
 
 def _original_path(node: dict) -> str:
     path = node.get("original_file_path")
-    return path.replace("\\", "/") if isinstance(path, str) and path.isprintable() else ""
+    if not isinstance(path, str) or not path or not path.isprintable():
+        return ""
+    cleaned = path.replace("\\", "/")
+    if cleaned.startswith("/") or ":" in cleaned:
+        return cleaned
+    parts = PurePosixPath(cleaned).parts
+    if not parts or any(part == ".." for part in parts):
+        return cleaned
+    return "/".join(parts)
 
 
 def _compiled_sql(run: DbtRun, project: DbtFiles, nodes: dict, rows: dict[str, dict]) -> str:
     document = _check_source(project, run.model_path, run.source_revision)
     matches = []
+    folded_matches = []
+    norm_model_path = os.path.normcase(run.model_path)
     for key, row in rows.items():
         node = _object(nodes.get(key))
         if (row["status"] == "success" and node.get("resource_type") == "model"
-                and node.get("package_name") == project.name and _original_path(node) == run.model_path):
-            matches.append((node, row))
+                and node.get("package_name") == project.name):
+            orig = _original_path(node)
+            if orig == run.model_path:
+                matches.append((node, row))
+            elif os.name == "nt" and os.path.normcase(orig) == norm_model_path:
+                folded_matches.append((node, row))
+    if not matches and os.name == "nt":
+        matches = folded_matches
     if len(matches) != 1:
         raise ValueError
     node, row = matches[0]
@@ -2284,7 +2495,16 @@ def select_dbt_models(run: DbtRun, parsed: DbtRunResult, *, downstream: bool = F
         for path, revision in run.model_inputs:
             matches = [uid for uid, node in nodes.items() if node.get("package_name") == run.package
                        and node.get("resource_type") == "model" and _original_path(node) == path]
+            if not matches and os.name == "nt":
+                norm_path = os.path.normcase(path)
+                matches = [uid for uid, node in nodes.items() if node.get("package_name") == run.package
+                           and node.get("resource_type") == "model"
+                           and os.path.normcase(_original_path(node)) == norm_path]
             if len(matches) != 1:
+                if not matches and _disabled_matches(manifest, run.package, path, "model"):
+                    raise DbtError(f"Cannot run scoped hook for {path}: the model is disabled in dbt's manifest; nothing was executed.")
+                if not matches and _dbt_ignored(run.root, path):
+                    raise DbtError(f"Cannot run scoped hook for {path}: the model is excluded by .dbtignore; nothing was executed.")
                 raise ValueError
             node = nodes[matches[0]]
             raw = node.get("raw_code")
@@ -2295,13 +2515,18 @@ def select_dbt_models(run: DbtRun, parsed: DbtRunResult, *, downstream: bool = F
         if downstream:
             pending = list(selected)
             visited = set(pending)
-            graph = manifest["child_map"]
+            graph = manifest.get("child_map")
+            if not isinstance(graph, dict) or any(uid not in graph or not isinstance(graph[uid], list) for uid in pending):
+                raise ValueError
             while pending:
-                children = graph[pending.pop()]
+                current = pending.pop()
+                if current not in graph:
+                    continue
+                children = graph[current]
                 if not isinstance(children, list):
                     raise ValueError
                 for uid in children:
-                    if uid not in visited:
+                    if isinstance(uid, str) and uid not in visited:
                         visited.add(uid)
                         pending.append(uid)
                         if nodes.get(uid, {}).get("resource_type") == "model":
@@ -2360,6 +2585,8 @@ def select_dbt_models(run: DbtRun, parsed: DbtRunResult, *, downstream: bool = F
                 criterion = f"path:{path},"
             selectors.append(f"package:{package},{criterion}fqn:{name},resource_type:{kind}")
         return replace(run, verb=command, selector=" ".join(selectors), selected_ids=tuple(selected))
+    except DbtError:
+        raise
     except (KeyError, TypeError, ValueError):
         raise DbtError("Cannot identify every exact model in the fresh parse manifest; nothing was executed.") from None
 

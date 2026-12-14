@@ -917,8 +917,23 @@ class DbtProject:
         return relation
 
     def _node_for_path(self, path: str) -> dict | None:
+        def _norm(raw: object) -> str:
+            if not isinstance(raw, str) or not raw:
+                return ""
+            cleaned = raw.replace("\\", "/")
+            if cleaned.startswith("/") or ":" in cleaned:
+                return cleaned
+            parts = PurePosixPath(cleaned).parts
+            if not parts or any(part == ".." for part in parts):
+                return cleaned
+            return "/".join(parts)
+
         nodes = [node for node in self.nodes if node.get("package_name") == self.name
-                 and str(node.get("original_file_path", "")).replace("\\", "/") == path]
+                 and _norm(node.get("original_file_path", "")) == path]
+        if not nodes and os.name == "nt":
+            norm_path = os.path.normcase(path)
+            nodes = [node for node in self.nodes if node.get("package_name") == self.name
+                     and os.path.normcase(_norm(node.get("original_file_path", ""))) == norm_path]
         if len(nodes) > 1:
             raise DbtError("Multiple manifest nodes use this file; select an unambiguous dbt query.")
         return nodes[0] if nodes else None

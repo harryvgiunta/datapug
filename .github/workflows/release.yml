@@ -19,7 +19,7 @@ jobs:
     runs-on: ubuntu-24.04
     permissions:
       contents: write
-    timeout-minutes: 15
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
@@ -33,7 +33,51 @@ jobs:
           test "$(git rev-parse HEAD)" = "$TESTED_SHA"
           test "$GITHUB_REF_NAME" = "v$(uv version --short)"
           uv lock --check
-          uv build --no-sources
+          uv build --no-sources --sdist
+      - name: Build and verify platform wheels from the release sdist
+        run: |
+          uv run --no-project --python 3.13 python -I - <<'PY'
+          import hashlib
+          import os
+          import runpy
+          import subprocess
+          import tomllib
+          from email import message_from_bytes
+          from pathlib import Path
+          from zipfile import ZipFile
+
+          bundle = runpy.run_path("datapug/omp_bundle.py")
+          host = bundle["platform_target"]()
+          project = tomllib.loads(Path("pyproject.toml").read_text(encoding="utf-8"))
+          platforms = project["tool"]["hatch"]["build"]["targets"]["wheel"]["hooks"]["custom"]["platforms"]
+          dist = Path("dist").resolve()
+          sdist, = dist.glob("*.tar.gz")
+          stem = sdist.name.removesuffix(".tar.gz")
+          wheels = {}
+          for target, platform in platforms.items():
+              subprocess.run(
+                  ["uv", "build", "--no-sources", "--python", "3.13", "--wheel", "--out-dir", dist, sdist],
+                  env={**os.environ, "DATAPUG_OMP_TARGET": target}, check=True,
+              )
+              tag = f"py3-none-{platform}"
+              wheel = wheels[target] = dist / f"{stem}-{tag}.whl"
+              binary = bundle["fetch_omp"](target)
+              member = f"datapug/_bin/{binary.name}"
+              with ZipFile(wheel) as archive:
+                  metadata = message_from_bytes(archive.read(f"{stem}.dist-info/WHEEL"))
+                  assert metadata["Root-Is-Purelib"] == "false"
+                  assert metadata.get_all("Tag") == [tag]
+                  assert archive.read("datapug/OMP-LICENSE.txt")
+                  assert [n for n in archive.namelist() if n.startswith("datapug/_bin/")] == [member]
+                  if not target.startswith("windows-"):
+                      assert (archive.getinfo(member).external_attr >> 16) & 0o100
+                  with archive.open(member) as packaged, binary.open("rb") as verified:
+                      expected = hashlib.file_digest(verified, "sha256").digest()
+                      assert hashlib.file_digest(packaged, "sha256").digest() == expected
+          assert len(set(wheels.values())) == 8 and set(dist.glob("*.whl")) == set(wheels.values())
+          with open(os.environ["GITHUB_ENV"], "a", encoding="utf-8") as env:
+              print(f"HOST_WHEEL={wheels[host]}", file=env)
+          PY
           (cd dist && sha256sum *.whl *.tar.gz > SHA256SUMS)
       - name: Install and launch outside the checkout
         run: |
@@ -41,16 +85,23 @@ jobs:
           cd "$work"
           export DATAPUG_DATA_DIR="$work/state" PYTHON_KEYRING_BACKEND=keyring.backends.null.Keyring
           uv venv --python 3.13 "$work/env"
-          uv pip install --python "$work/env/bin/python" "$GITHUB_WORKSPACE"/dist/*.whl
+          uv pip install --python "$work/env/bin/python" "$HOST_WHEEL"
           test "$(env/bin/datapug --version)" = "DataPug ${GITHUB_REF_NAME#v}"
           env/bin/datapug --help
           env/bin/python -I - <<'PY'
           import asyncio
+          import subprocess
           import sys
           from pathlib import Path
+          from datapug import omp_bundle
           from datapug.tui import app
           from datapug.tui.setup_guide import SetupGuide
           from datapug.tui.splash import PugSplash
+
+          omp = Path(omp_bundle.__file__).resolve().with_name("_bin") / "omp"
+          assert omp.resolve(strict=True).is_relative_to(Path(sys.prefix).resolve())
+          version = subprocess.check_output([omp, "--version"], text=True, timeout=30).strip()
+          assert version == f"omp/{omp_bundle.OMP_VERSION}", version
 
           async def mount():
               assert Path(app.__file__).resolve().is_relative_to(Path(sys.prefix).resolve())

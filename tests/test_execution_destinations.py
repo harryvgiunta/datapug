@@ -20,7 +20,7 @@ from datapug.engine import DataSource
 from datapug.source_keys import POSTGRES_FIELDS, profile_key
 from datapug.tui.add_source import AddSourceModal
 from datapug.tui.app import DataPugApp
-from datapug.tui.dbt import DbtRunOptionsForm, DbtRunScreen
+from datapug.tui.dbt import DBTScreen, DbtRunOptionsForm, DbtRunScreen
 from datapug.tui.query_toolbar import RunSplitButton
 from datapug.tui.results import ResultsTable
 from datapug.tui.session import Session
@@ -101,6 +101,67 @@ async def choose_project_database(app, pilot):
     picker.focus()
     await pilot.press("enter", "end", "enter")
     assert picker.value == profile_key(PROFILE)
+
+
+@async_test
+async def test_run_model_prefers_uv_and_repeat_respects_saved_runtime(tmp_path, monkeypatch, dispatches):
+    from textual.widgets import Checkbox
+
+    home = home_with_targets(tmp_path)
+    uv = tmp_path / "tool bin" / ("uv.exe" if os.name == "nt" else "uv")
+    dbt = home / ".venv" / ("Scripts/dbt.exe" if os.name == "nt" else "bin/dbt")
+    monkeypatch.setattr(os, "get_exec_path", lambda *args: [str(uv.parent)])
+    monkeypatch.setattr(dbt_run, "_native_dbt", lambda path: path in {uv, dbt})
+    monkeypatch.setenv("DBT_PROFILES_DIR", str(home))
+    monkeypatch.setenv("DBT_TARGET", "dev")
+    monkeypatch.delenv("VIRTUAL_ENV", raising=False)
+    monkeypatch.delenv("CONDA_PREFIX", raising=False)
+    app = DataPugApp(Session(dbt_root=home))
+    async with app.run_test(size=(132, 48)) as pilot:
+        app.open_dbt_file(str(home), "models/orders.sql")
+        await settle(app, pilot)
+        # Default auto-detect uses project's .venv rather than forcing uv run dbt.
+        await select_model_command(app, pilot, "run")
+        await settle(app, pilot)
+        assert dispatches[-1].runtime.argv == (str(dbt),)
+        assert dispatches[-1].selector == "package:demo,path:models/orders.sql"
+        # Toggle "Use uv run dbt" checkbox ON in Project Home.
+        form = DBTScreen(app)
+        app.push_screen(form)
+        await pilot.pause()
+        toggle = form.query_one("#dbt-use-uv-run", Checkbox)
+        assert toggle.value is False
+        toggle.value = True
+        await pilot.pause()
+        assert form.query_one("#dbt-runtime-path", Input).value == "uv run dbt"
+        assert "uv run dbt" in str(form.query_one("#dbt-runtime-status", Static).content)
+        assert await pilot.click("#dbt-open")
+        await settle(app, pilot)
+        assert app.session.dbt_runtime_path == "uv run dbt"
+        assert await pilot.click("#run-query")
+        await settle(app, pilot)
+        assert dispatches[-1].runtime.argv == (str(uv), "run", "dbt")
+        assert dispatches[-1].target.name == "dev" and dispatches[-1].verb == "run"
+        # Toggle OFF and verify explicit override input also syncs cleanly.
+        form2 = DBTScreen(app)
+        app.push_screen(form2)
+        await pilot.pause()
+        toggle2 = form2.query_one("#dbt-use-uv-run", Checkbox)
+        assert toggle2.value is True
+        toggle2.value = False
+        await pilot.pause()
+        assert form2.query_one("#dbt-runtime-path", Input).value == ""
+        form2.query_one("#dbt-runtime-path", Input).value = ".venv"
+        await pilot.pause()
+        assert toggle2.value is False
+        assert await pilot.click("#dbt-list-targets")
+        assert ".venv" in str(form2.query_one("#dbt-runtime-status", Static).content)
+        assert await pilot.click("#dbt-open")
+        await settle(app, pilot)
+        assert app.session.dbt_runtime_path == ".venv"
+        assert await pilot.click("#run-query")
+        await settle(app, pilot)
+        assert dispatches[-1].runtime.argv == (str(dbt),)
 
 
 @async_test
@@ -627,3 +688,70 @@ def test_protected_run_is_read_only_on_the_server_even_in_native_mode(postgres_s
     assert result.ok and result.rows == [["on"]]
     assert not session.run_all("select 1; create table no_write(n int)", paged_read=False)[0].ok
     assert not session.run_all("create temp table no_write(n int)", paged_read=False)[0].ok
+
+
+@async_test
+async def test_use_uv_run_dbt_checkbox_and_settings_toggle(tmp_path, monkeypatch):
+    from datapug.dbt_run import UV_RUN_DBT_RUNTIME
+    from datapug.tui.settings import SettingsScreen
+
+    home = home_with_targets(tmp_path)
+    fake_uv = tmp_path / ("uv.exe" if os.name == "nt" else "uv")
+    fake_uv.write_text("#!/bin/sh\n", encoding="utf-8")
+    fake_uv.chmod(0o755)
+    monkeypatch.setattr(dbt_run, "_uv_on_path", lambda: fake_uv)
+
+    session = Session(data_dir=tmp_path / "state")
+    app = DataPugApp(session)
+    async with app.run_test(size=(120, 44)) as pilot:
+        assert app.set_dbt_enabled(True) and app.set_dbt_project_dir(str(home))
+        await settle(app, pilot)
+        assert session.dbt_runtime_path == ""
+
+        # 1. Project Home checkbox toggles uv run dbt and remembers custom override text.
+        app.push_screen(DBTScreen(app))
+        await pilot.pause()
+        screen = app.screen
+        assert isinstance(screen, DBTScreen)
+        checkbox = screen.query_one("#dbt-use-uv-run", Checkbox)
+        runtime_input = screen.query_one("#dbt-runtime-path", Input)
+        assert checkbox.value is False and runtime_input.value == ""
+
+        runtime_input.value = str(tmp_path / "custom-venv")
+        await pilot.pause()
+        assert checkbox.value is False
+
+        checkbox.value = True
+        await pilot.pause()
+        assert runtime_input.value == UV_RUN_DBT_RUNTIME
+
+        checkbox.value = False
+        await pilot.pause()
+        assert runtime_input.value == str(tmp_path / "custom-venv")
+
+        checkbox.value = True
+        await pilot.pause()
+        assert runtime_input.value == UV_RUN_DBT_RUNTIME
+        assert await pilot.click("#dbt-open")
+        await settle(app, pilot)
+        assert session.dbt_runtime_path == UV_RUN_DBT_RUNTIME
+
+        # 2. Settings -> Workspace Settings row toggles Use uv run dbt off and back on.
+        settings = SettingsScreen(app, menu="workspace")
+        app.push_screen(settings)
+        await pilot.pause()
+        idx = next(i for i, row in enumerate(settings.rows) if row.action == "dbt-use-uv-run")
+        assert settings.rows[idx].detail.startswith("on")
+        menu = settings.query_one("#settings-menu", OptionList)
+        menu.focus()
+        menu.highlighted = idx
+        await pilot.press("enter")
+        await pilot.pause()
+        assert session.dbt_runtime_path == ""
+        assert settings.rows[idx].detail.startswith("off")
+
+        await pilot.press("enter")
+        await pilot.pause()
+        assert session.dbt_runtime_path == UV_RUN_DBT_RUNTIME
+        assert settings.rows[idx].detail.startswith("on")
+

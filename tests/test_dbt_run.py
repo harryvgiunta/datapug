@@ -110,9 +110,58 @@ def test_sqlite_runtime_follows_resolved_target_and_explicit_override(project, m
     assert preview(override=str(custom)).runtime.argv == (str(custom),)
     remote = preview("remote")
     assert remote.target.name == "remote" and remote.runtime.label == "Bundled dbt Core"
+    assert preview("remote", override=runtime.UV_RUN_DBT_RUNTIME).runtime.argv == (str(uv), "run", "dbt")
     monkeypatch.setattr(runtime, "_native_dbt", lambda path: False)
     with pytest.raises(DbtError, match="Install uv"):
         preview()
+
+
+@pytest.mark.parametrize("active", ["VIRTUAL_ENV", "CONDA_PREFIX"])
+def test_uv_automatic_and_explicit_environment_choices(project, monkeypatch, active):
+    uv = project / "my tools" / ("uv.exe" if os.name == "nt" else "uv")
+    dbt = "Scripts/dbt.exe" if os.name == "nt" else "bin/dbt"
+    local, chosen = project / ".venv", project / "chosen env"
+    available = {uv, local / dbt}
+    monkeypatch.setattr(os, "get_exec_path", lambda: ["", ".", str(uv.parent)])
+    monkeypatch.setattr(runtime, "_native_dbt", available.__contains__)
+    monkeypatch.delenv("VIRTUAL_ENV", raising=False)
+    monkeypatch.delenv("CONDA_PREFIX", raising=False)
+    monkeypatch.setenv(active, str(chosen))
+    prefix = (str(uv), "run", "dbt")
+    # Default auto-detection prefers the project's local .venv and does not hijack with uv run dbt.
+    assert _plan(project, "run").runtime.argv == (str(local / dbt),)
+    # Without local .venv, an active environment containing dbt is chosen.
+    available.remove(local / dbt)
+    available.add(chosen / dbt)
+    assert _plan(project, "run").runtime.argv == (str(chosen / dbt),)
+    available.add(local / dbt)
+    # Explicit "Use uv run dbt" option selects uv run dbt and scrubs ambient venv/uv project vars.
+    uv_plan = _plan(project, "run", runtime_path="uv run dbt")
+    assert uv_plan.runtime.argv == prefix and uv_plan.runtime.uv_run is True
+    monkeypatch.setenv("UV_PROJECT", "/other/project")
+    monkeypatch.setenv("UV_ENV_FILE", "/other/.env")
+    uv_env = uv_plan._env()
+    assert active not in uv_env and "UV_PROJECT" not in uv_env and "UV_ENV_FILE" not in uv_env
+    assert uv_env["UV_NO_ENV_FILE"] == "1" and uv_env["UV_WORKING_DIR"] == str(project)
+    # Project .datapug.toml opt-in also enables uv run dbt unless overridden.
+    config = project / ".datapug.toml"
+    config.write_text('[tasks]\nlint = ["ruff", "check"]\n[dbt]\nruntime = ["uv", "run", "dbt"]\n')
+    assert _plan(project, "build").runtime.argv == prefix
+    assert _plan(project, "run", runtime_path=".venv").runtime.argv == (str(local / dbt),)
+    available.remove(uv)
+    with pytest.raises(DbtError, match="uv on PATH"):
+        _plan(project, "run")
+    config.unlink()
+    monkeypatch.delenv(active)
+    assert _plan(project, "run").runtime.argv == (str(local / dbt),)
+
+
+@pytest.mark.parametrize("setting", ['["uv", "run", "dbt", "--target", "prod"]', '["./uv", "run", "dbt"]',
+                                      '"dbt; echo unsafe"', '['])
+def test_project_runtime_cannot_supply_code_or_flags(project, setting):
+    (project / ".datapug.toml").write_text(f"[dbt]\nruntime = {setting}\n")
+    with pytest.raises(DbtError, match=r"\.datapug\.toml"):
+        _plan(project, "run")
 
 
 @pytest.mark.parametrize("command", ["debug", "deps"])
@@ -1185,6 +1234,36 @@ def test_adhoc_real_dbt_list_without_warehouse(project):
     assert not plan.artifact_dir.exists() and not plan.log_dir.exists()
 
 
+def test_uv_run_model_without_dbt_on_path(project, monkeypatch):
+    uv = shutil.which("uv")
+    if not uv:
+        pytest.skip("uv is not installed")
+    # Simulate a uv tool installation with an unrelated ambient VIRTUAL_ENV.
+    # The disabled node exercises real `uv run dbt` and its CLI arguments without a database.
+    monkeypatch.setenv("VIRTUAL_ENV", str(project / "ambient-unrelated-venv"))
+    monkeypatch.delenv("CONDA_PREFIX", raising=False)
+    monkeypatch.setenv("PATH", str(Path(uv).parent))
+    monkeypatch.setenv("UV_OFFLINE", "1")
+    monkeypatch.setenv("UV_WORKING_DIR", str(project.parent))
+    monkeypatch.setenv("UV_ENV_FILE", str(project / "missing.env"))
+    (project / "profiles.yml").write_text(
+        "demo:\n  target: dev\n  outputs:\n    dev: {type: postgres, host: 127.0.0.1, port: 9, user: dev, "
+        "password: local, dbname: offline, schema: analytics, threads: 1}\n")
+    sql = "{{ config(enabled=false) }} select 1 as id"
+    (project / _MODEL).write_text(sql)
+    plan = runtime.prepare_dbt_run(
+        str(project), _MODEL, file_revision(sql), DbtTargetSettings(str(project)), "run",
+        runtime_path=runtime.UV_RUN_DBT_RUNTIME,
+    )
+    assert Path(plan.runtime.argv[0]) == Path(uv) and plan.runtime.argv[1:] == ("run", "dbt")
+    result = asyncio.run(plan.execute())
+    assert result.exit_code == 0, result.message
+    artifact = json.loads((plan.artifact_dir / "run_results.json").read_text(encoding="utf-8"))
+    assert artifact["args"]["which"] == "run"
+    assert artifact["args"]["select"] == ["package:demo,path:models/report.sql"]
+    assert artifact["args"]["target"] == "dev"
+
+
 def test_model_graph_both_real_dbt_parse_and_list_without_warehouse(project, monkeypatch):
     (project / "dbt_project.yml").write_text("name: demo\nprofile: demo\nversion: '1.0.0'\nconfig-version: 2\n")
     (project / "profiles.yml").write_text(
@@ -1271,3 +1350,164 @@ def test_deps_refuses_hardlinked_lockfile(project):
     with pytest.raises(DbtError, match="not links"):
         _plan(project, "deps", model=False)
     assert outside.read_text() == "untouched"
+
+
+@pytest.mark.parametrize("model_path_setting", ["./models", "Models"] if os.name == "nt" else ["./models"])
+def test_model_graph_handles_dot_slash_and_windows_case_model_paths_real_dbt(project, monkeypatch, model_path_setting):
+    (project / "dbt_project.yml").write_text(
+        f"name: demo\nprofile: demo\nversion: '1.0.0'\nconfig-version: 2\nmodel-paths: ['{model_path_setting}']\n",
+        encoding="utf-8",
+    )
+    (project / "profiles.yml").write_text(
+        "demo:\n  target: dev\n  outputs:\n    dev: {type: postgres, host: 127.0.0.1, port: 9, user: dev, "
+        "password: local, dbname: offline, schema: analytics, threads: 1}\n",
+        encoding="utf-8",
+    )
+    (project / "models/staging").mkdir(parents=True)
+    (project / "models/intermediate").mkdir(parents=True)
+    (project / "models/marts").mkdir(parents=True)
+    (project / "models/staging/stg_orders.sql").write_text("select 1 as id\n", encoding="utf-8")
+    (project / "models/intermediate/int_billing__orders.sql").write_text(
+        "select id from {{ ref('stg_orders') }}\n", encoding="utf-8"
+    )
+    (project / "models/marts/fct_orders.sql").write_text(
+        "select id from {{ ref('int_billing__orders') }}\n", encoding="utf-8"
+    )
+    rel = "models/intermediate/int_billing__orders.sql"
+    revision = DbtFiles(project).read(rel).revision
+    plan = runtime.prepare_dbt_run(str(project), rel, revision, DbtTargetSettings(), "run-with-both")
+    execute = runtime._execute
+    listed: list[str] = []
+
+    async def list_instead_of_materializing(run, args, events):
+        if "run" not in args:
+            return await execute(run, args, events)
+        selectors = args[args.index("--select") + 1:]
+        preview = replace(run, model_scope="run", selector=" ".join(selectors))
+        nodes, total = await preview.list_nodes()
+        assert total == len(nodes)
+        listed.extend(nodes)
+        return 0
+
+    monkeypatch.setattr(runtime, "_execute", list_instead_of_materializing)
+    asyncio.run(plan.execute())
+    assert set(listed) == {
+        "model.demo.stg_orders",
+        "model.demo.int_billing__orders",
+        "model.demo.fct_orders",
+    }
+
+
+def test_graph_selection_ignores_dangling_map_edges_and_falls_back_to_unique_package_fqn(project, monkeypatch):
+    run = _plan(project, "run-with-both")
+    root = "model.demo.report"
+    pkg_a, pkg_b = "model.other.util_a", "model.other.util_b"
+    dangling_parent = "source.demo.external.missing_from_map"
+    dangling_child = "exposure.demo.missing_from_map"
+    captured: list[tuple[str, ...]] = []
+
+    async def execute(plan, args, events):
+        if plan.verb == "parse":
+            plan.artifact_dir.mkdir()
+            nodes = {
+                root: {
+                    "package_name": "demo", "resource_type": "model",
+                    "original_file_path": "./" + _MODEL, "fqn": ["demo", "report"],
+                },
+                pkg_a: {
+                    "package_name": "other", "resource_type": "model",
+                    "original_file_path": "models/a/util.sql", "fqn": ["other", "a", "util"],
+                },
+                pkg_b: {
+                    "package_name": "other", "resource_type": "model",
+                    "original_file_path": "models/b/util.sql", "fqn": ["other", "b", "util"],
+                },
+            }
+            manifest = {
+                "metadata": {"invocation_id": _CURRENT, "dbt_schema_version": _MANIFEST_SCHEMA, "project_name": "demo"},
+                "nodes": nodes,
+                "parent_map": {root: [pkg_a, dangling_parent], pkg_a: [], pkg_b: []},
+                "child_map": {root: [dangling_child], pkg_a: [root], pkg_b: []},
+            }
+            (plan.artifact_dir / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
+            _event(events, "MainReportVersion", "A001")
+        else:
+            captured.append(args[args.index("--select") + 1:])
+        return 0
+
+    monkeypatch.setattr(runtime, "_execute", execute)
+    asyncio.run(run.execute())
+    assert captured == [(f"package:demo,path:{_MODEL}", "package:other,fqn:other.a.util,resource_type:model")]
+
+
+def test_graph_selection_reports_specific_disabled_ignored_and_nonliteral_diagnostics(project, monkeypatch):
+    # 1. Disabled model reports explicit disabled reason.
+    run = _plan(project, "run-with-deps")
+
+    async def parse_disabled(plan, args, events):
+        assert plan.verb == "parse"
+        plan.artifact_dir.mkdir()
+        manifest = {
+            "metadata": {"invocation_id": _CURRENT, "dbt_schema_version": _MANIFEST_SCHEMA, "project_name": "demo"},
+            "nodes": {},
+            "disabled": {
+                "model.demo.report": [
+                    {"package_name": "demo", "resource_type": "model", "original_file_path": _MODEL}
+                ]
+            },
+            "parent_map": {},
+        }
+        (plan.artifact_dir / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
+        _event(events, "MainReportVersion", "A001")
+        return 0
+
+    monkeypatch.setattr(runtime, "_execute", parse_disabled)
+    with pytest.raises(DbtError, match=r"disabled.*enabled: false"):
+        asyncio.run(run.execute())
+
+    # 2. .dbtignore-excluded model reports explicit .dbtignore reason.
+    (project / ".dbtignore").write_text(_MODEL + "\n", encoding="utf-8")
+
+    async def parse_empty(plan, args, events):
+        assert plan.verb == "parse"
+        plan.artifact_dir.mkdir()
+        manifest = {
+            "metadata": {"invocation_id": _CURRENT, "dbt_schema_version": _MANIFEST_SCHEMA, "project_name": "demo"},
+            "nodes": {},
+            "parent_map": {},
+        }
+        (plan.artifact_dir / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
+        _event(events, "MainReportVersion", "A001")
+        return 0
+
+    monkeypatch.setattr(runtime, "_execute", parse_empty)
+    with pytest.raises(DbtError, match=r"excluded by \.dbtignore"):
+        asyncio.run(run.execute())
+    (project / ".dbtignore").unlink()
+
+    # 3. Non-literal relative model path names the offending relative path.
+    async def parse_bad_relative(plan, args, events):
+        assert plan.verb == "parse"
+        plan.artifact_dir.mkdir()
+        bad_path = "models/my folder/upstream.sql"
+        manifest = {
+            "metadata": {"invocation_id": _CURRENT, "dbt_schema_version": _MANIFEST_SCHEMA, "project_name": "demo"},
+            "nodes": {
+                "model.demo.report": {
+                    "package_name": "demo", "resource_type": "model",
+                    "original_file_path": _MODEL, "fqn": ["demo", "report"],
+                },
+                "model.demo.upstream": {
+                    "package_name": "demo", "resource_type": "model",
+                    "original_file_path": bad_path, "fqn": ["demo", "my folder", "upstream"],
+                },
+            },
+            "parent_map": {"model.demo.report": ["model.demo.upstream"], "model.demo.upstream": []},
+        }
+        (plan.artifact_dir / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
+        _event(events, "MainReportVersion", "A001")
+        return 0
+
+    monkeypatch.setattr(runtime, "_execute", parse_bad_relative)
+    with pytest.raises(DbtError, match=r"models/my folder/upstream\.sql"):
+        asyncio.run(run.execute())

@@ -24,6 +24,7 @@ from uuid import uuid4
 import yaml
 
 from datapug.dbt_run import _WindowsJob
+from datapug.omp_bundle import OMP_VERSION, OMP_VERSION_TUPLE, OmpBundleError, is_bundled_omp, managed_omp
 
 MIN_OMP_VERSION = (19, 0, 0)
 DEFAULT_MAX_FRAME_BYTES = 4_194_304
@@ -61,6 +62,8 @@ class OmpRuntimeInfo:
     version_tuple: tuple[int, int, int] | None = None
     compatible: bool = False
     error: str = ""
+    managed: bool = False
+    source: str = ""
 
     @property
     def summary(self) -> str:
@@ -68,6 +71,10 @@ class OmpRuntimeInfo:
             return self.error or "OMP runtime not found"
         if not self.compatible:
             return self.error or f"OMP {self.version or 'unknown'} is incompatible (need >= {'.'.join(map(str, MIN_OMP_VERSION))})"
+        if self.managed and self.source == "bundled":
+            return f"OMP {self.version} (bundled)"
+        if self.managed:
+            return f"OMP {self.version} (managed · {self.path})"
         return f"OMP {self.version} ({self.path})"
 
 
@@ -146,22 +153,55 @@ class OmpTransport(Protocol):
     def read_stderr_tail(self) -> str: ...
 
 
-def discover_omp_binary(configured_path: str = "") -> str | None:
-    """Resolve OMP executable in deterministic order: DATAPUG_OMP_BIN -> setting -> PATH."""
-    candidates: list[str] = []
+def _resolve_omp_binary(
+    configured_path: str = "",
+    *,
+    data_dir: Path | None = None,
+    download: bool = False,
+    progress: Callable[[int], None] | None = None,
+) -> tuple[str | None, bool, str, str]:
+    """Resolve explicit override (DATAPUG_OMP_BIN / setting) or DataPug's pinned managed OMP."""
     env_bin = os.environ.get("DATAPUG_OMP_BIN", "").strip()
     if env_bin:
-        candidates.append(env_bin)
-    if configured_path.strip():
-        candidates.append(configured_path.strip())
-    for raw in candidates:
-        path = Path(raw).expanduser()
+        path = Path(env_bin).expanduser()
         if path.is_file():
-            return str(path.resolve())
-        found = shutil.which(raw)
-        if found:
-            return found
-    return shutil.which("omp")
+            return str(path.resolve()), False, "override", ""
+        if found := shutil.which(env_bin):
+            return found, False, "override", ""
+        return None, False, "override", f"Configured DATAPUG_OMP_BIN was not found: {env_bin}"
+
+    cfg_bin = configured_path.strip()
+    if cfg_bin:
+        path = Path(cfg_bin).expanduser()
+        if path.is_file():
+            return str(path.resolve()), False, "override", ""
+        if found := shutil.which(cfg_bin):
+            return found, False, "override", ""
+        return None, False, "override", f"Configured OMP binary override was not found: {cfg_bin}"
+
+    try:
+        managed = managed_omp(data_dir=data_dir, download=download, progress=progress)
+    except OmpBundleError as exc:
+        return None, True, "managed", str(exc)
+    source = "bundled" if is_bundled_omp(managed) else "managed"
+    return str(managed.resolve()), True, source, ""
+
+
+def discover_omp_binary(
+    configured_path: str = "",
+    *,
+    data_dir: Path | None = None,
+    download: bool = False,
+    progress: Callable[[int], None] | None = None,
+) -> str | None:
+    """Resolve OMP executable: DATAPUG_OMP_BIN -> setting override -> bundled/managed pinned OMP."""
+    binary, _, _, _ = _resolve_omp_binary(
+        configured_path,
+        data_dir=data_dir,
+        download=download,
+        progress=progress,
+    )
+    return binary
 
 
 def parse_omp_version(output: str) -> tuple[str, tuple[int, int, int] | None]:
@@ -172,13 +212,27 @@ def parse_omp_version(output: str) -> tuple[str, tuple[int, int, int] | None]:
     return f"{major}.{minor}.{patch}", (major, minor, patch)
 
 
-def check_omp_runtime(configured_path: str = "", *, timeout: float = 5.0) -> OmpRuntimeInfo:
-    """Local installation/version check only; never contacts a model provider."""
-    binary = discover_omp_binary(configured_path)
+def check_omp_runtime(
+    configured_path: str = "",
+    *,
+    data_dir: Path | None = None,
+    download: bool = False,
+    progress: Callable[[int], None] | None = None,
+    timeout: float = 15.0,
+) -> OmpRuntimeInfo:
+    """Verify explicit OMP override or DataPug's pinned bundled/managed OMP; never contacts a model provider."""
+    binary, managed, source, err = _resolve_omp_binary(
+        configured_path,
+        data_dir=data_dir,
+        download=download,
+        progress=progress,
+    )
     if not binary:
         return OmpRuntimeInfo(
             available=False,
-            error="OMP executable not found. Install omp (>= 19.0.0) or configure its path in Settings → Runtime & Sandbox.",
+            managed=managed,
+            source=source,
+            error=err or f"Managed OMP {OMP_VERSION} is unavailable. Run Check OMP runtime online or configure an override in Settings.",
         )
     try:
         env = {k: v for k, v in os.environ.items() if not _is_sensitive_env(k)}
@@ -197,7 +251,9 @@ def check_omp_runtime(configured_path: str = "", *, timeout: float = 5.0) -> Omp
         return OmpRuntimeInfo(
             available=False,
             path=binary,
-            error="Could not execute the configured OMP binary.",
+            managed=managed,
+            source=source,
+            error="Could not execute the OMP binary.",
         )
     text = (proc.stdout or "") + "\n" + (proc.stderr or "")
     version, parsed = parse_omp_version(text)
@@ -207,17 +263,29 @@ def check_omp_runtime(configured_path: str = "", *, timeout: float = 5.0) -> Omp
             path=binary,
             version=version,
             compatible=False,
+            managed=managed,
+            source=source,
             error="OMP did not report a recognized version.",
         )
-    compatible = parsed >= MIN_OMP_VERSION
-    min_str = ".".join(map(str, MIN_OMP_VERSION))
+    if managed:
+        compatible = parsed == OMP_VERSION_TUPLE
+        mismatch_error = (
+            f"Managed OMP {version} is out of sync with DataPug's pinned OMP {OMP_VERSION}. "
+            "Reinstall DataPug or re-run Check OMP runtime."
+        )
+    else:
+        compatible = parsed >= MIN_OMP_VERSION
+        min_str = ".".join(map(str, MIN_OMP_VERSION))
+        mismatch_error = f"OMP {version} is older than DataPug's required minimum ({min_str})."
     return OmpRuntimeInfo(
         available=True,
         path=binary,
         version=version,
         version_tuple=parsed,
         compatible=compatible,
-        error="" if compatible else f"OMP {version} is older than DataPug's required minimum ({min_str}).",
+        managed=managed,
+        source=source,
+        error="" if compatible else mismatch_error,
     )
 
 

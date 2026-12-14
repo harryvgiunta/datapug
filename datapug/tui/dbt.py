@@ -21,7 +21,9 @@ from textual.message import Message
 from textual.screen import ModalScreen
 from textual.strip import Strip
 from textual.suggester import SuggestFromList
-from textual.widgets import Button, Input, OptionList, Select, Static, Switch, TabbedContent, TabPane, TextArea, Tree
+from textual.widgets import (
+    Button, Checkbox, Input, OptionList, Select, Static, Switch, TabbedContent, TabPane, TextArea, Tree,
+)
 from textual.widgets.option_list import Option
 from textual.widgets.tree import TreeNode
 
@@ -56,8 +58,8 @@ from datapug.dbt_profiles import DbtTargetSettings, diagnose_postgres_route
 from datapug.dbt_references import DbtReferences
 from datapug.dbt_rename import DbtRenamePlan, apply_rename, plan_rename
 from datapug.dbt_run import (
-    INDIRECT_SELECTION_MODES, MODEL_RUN_SCOPES, DbtModelCommand, DbtNodeResult, DbtRun, DbtRunResult, DbtRuntime,
-    IndirectSelection, dbt_named_selectors, find_dbt_runtime, prepare_dbt_run,
+    INDIRECT_SELECTION_MODES, MODEL_RUN_SCOPES, UV_RUN_DBT_RUNTIME, DbtModelCommand, DbtNodeResult, DbtRun,
+    DbtRunResult, DbtRuntime, IndirectSelection, dbt_named_selectors, find_dbt_runtime, prepare_dbt_run,
 )
 from datapug.dbt_source_edits import validate_source_path
 from datapug.dbt_vars import VariableBaseline, read_project_vars, save_project_vars, validate_run_vars
@@ -716,6 +718,8 @@ class DBTScreen(DbtDialog):
         self.focus_field = focus_field
         self.open_profile_maker = open_profile_maker
         self.homes = {os.path.normcase(home): home for home in ide.session.dbt_project_homes()} if ide.session.dbt_enabled else {}
+        current_runtime = ide.session.dbt_runtime_path.strip()
+        self._custom_runtime_path = "" if current_runtime == UV_RUN_DBT_RUNTIME else current_runtime
 
     def compose(self) -> ComposeResult:
         session = self.ide.session
@@ -747,8 +751,14 @@ class DBTScreen(DbtDialog):
             yield Static("Check Setup to see the resolved target, profiles path, and native match.", id="dbt-profile-targets",
                          markup=False)
             yield Static("", id="dbt-route-status", markup=False)
-            yield Static("dbt runtime override (environment, executable or uv:dbt-sqlite)")
-            yield Input(self.ide.session.dbt_runtime_path, placeholder="Blank: choose a runtime for the resolved target",
+            yield Static("dbt runtime")
+            yield Checkbox(
+                "Use uv run dbt (run dbt through uv in this project)",
+                value=self.ide.session.dbt_runtime_path.strip() == UV_RUN_DBT_RUNTIME,
+                id="dbt-use-uv-run",
+                compact=True,
+            )
+            yield Input(self.ide.session.dbt_runtime_path, placeholder="Blank: auto-detect dbt Core (or enter environment / executable / uv:dbt-sqlite)",
                         id="dbt-runtime-path", compact=True)
             yield Static("", id="dbt-runtime-status", markup=False)
             yield Static("", id="dbt-message", markup=False)
@@ -762,6 +772,7 @@ class DBTScreen(DbtDialog):
         for button in self.query(Button):
             button.active_effect_duration = 0
         self.watch(self.query_one("#dbt-project-dir", Input), "value", self._home_changed, init=False)
+        self.watch(self.query_one("#dbt-runtime-path", Input), "value", self._runtime_input_changed, init=False)
         if self.ide.session.dbt_enabled and self.ide.session.dbt_project_dir:
             self._check_setup()
         self.query_one(f"#{self.focus_field}", Input).focus()
@@ -792,8 +803,15 @@ class DBTScreen(DbtDialog):
         except (OSError, RuntimeError, ValueError):
             home = None
         config = session.dbt_project_config(home) if home else None
+        runtime_val = config.runtime_path if config else ""
+        self._custom_runtime_path = "" if runtime_val.strip() == UV_RUN_DBT_RUNTIME else runtime_val.strip()
         self.query_one("#dbt-profiles-path", Input).value = config.profiles_path if config else ""
-        self.query_one("#dbt-runtime-path", Input).value = config.runtime_path if config else ""
+        runtime_input = self.query_one("#dbt-runtime-path", Input)
+        with self.prevent(Input.Changed):
+            runtime_input.value = runtime_val
+        use_uv = self.query_one("#dbt-use-uv-run", Checkbox)
+        with self.prevent(Checkbox.Changed):
+            use_uv.value = runtime_val.strip() == UV_RUN_DBT_RUNTIME
         self.query_one("#dbt-sources-path", Input).value = config.sources_path if config else ""
         target = self.query_one("#dbt-target-override", Input)
         target.suggester = None
@@ -844,6 +862,32 @@ class DBTScreen(DbtDialog):
 
     def _runtime_path(self) -> str:
         return self.query_one("#dbt-runtime-path", Input).value.strip()
+
+    @on(Checkbox.Changed, "#dbt-use-uv-run")
+    def _toggle_uv_run(self, event: Checkbox.Changed) -> None:
+        runtime_input = self.query_one("#dbt-runtime-path", Input)
+        current = runtime_input.value.strip()
+        if event.value:
+            if current and current != UV_RUN_DBT_RUNTIME:
+                self._custom_runtime_path = current
+            runtime_input.value = UV_RUN_DBT_RUNTIME
+        elif current == UV_RUN_DBT_RUNTIME:
+            runtime_input.value = self._custom_runtime_path
+        try:
+            project = self._project()
+        except (DbtError, OSError):
+            return
+        self._check_runtime(project)
+
+    def _runtime_input_changed(self, value: str) -> None:
+        stripped = value.strip()
+        is_uv = stripped == UV_RUN_DBT_RUNTIME
+        if not is_uv:
+            self._custom_runtime_path = stripped
+        use_uv = self.query_one("#dbt-use-uv-run", Checkbox)
+        if use_uv.value != is_uv:
+            with self.prevent(Checkbox.Changed):
+                use_uv.value = is_uv
 
     def _check_runtime(self, project: DbtFiles, target=None) -> DbtRuntime | None:
         status = self.query_one("#dbt-runtime-status", Static)
