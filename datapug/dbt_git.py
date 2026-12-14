@@ -33,6 +33,9 @@ class GitChange:
     submodule: bool = False
     index_oid: str = ""
     index_mode: str = ""
+    head_oid: str = ""
+    head_mode: str = ""
+    similarity: int = 0
 
     @property
     def conflict(self) -> bool:
@@ -525,11 +528,18 @@ def _snapshot(git: _Git, directory: Path, root: Path) -> GitStatus:
             elif row.startswith((b"1 ", b"2 ", b"u ")):
                 splits = {b"1": 8, b"2": 9, b"u": 10}[row[:1]]
                 fields = row.split(b" ", splits)
-                changes.append(GitChange(fields[1].decode("ascii").replace(".", " "), os.fsdecode(fields[splits]),
-                                         os.fsdecode(next(records)) if row.startswith(b"2 ") else "",
-                                         fields[2].startswith(b"S"),
-                                         fields[7].decode("ascii") if row[:1] != b"u" else "",
-                                         fields[4].decode("ascii") if row[:1] != b"u" else ""))
+                moved = row.startswith(b"2 ")
+                unmerged = row.startswith(b"u ")
+                changes.append(GitChange(
+                    fields[1].decode("ascii").replace(".", " "), os.fsdecode(fields[splits]),
+                    original=os.fsdecode(next(records)) if moved else "",
+                    submodule=fields[2].startswith(b"S"),
+                    index_oid="" if unmerged else fields[7].decode("ascii"),
+                    index_mode="" if unmerged else fields[4].decode("ascii"),
+                    head_oid="" if unmerged else fields[6].decode("ascii"),
+                    head_mode="" if unmerged else fields[3].decode("ascii"),
+                    similarity=int(fields[8][1:]) if moved else 0,
+                ))
             elif row and not row.startswith(b"# "):
                 raise ValueError
             if len(changes) > 5000:
@@ -1123,6 +1133,49 @@ def git_discard_path(home: str | Path, status: GitStatus, path: str, *, xy: str 
     return GitOpResult(True, f"Discarded working-tree changes to {clean}.", output=out)
 
 
+def _patch_path(path: str) -> str:
+    # A filename must never inject a second patch line or terminal controls.
+    return path if path.isprintable() and '"' not in path and "\\" not in path else json.dumps(path)
+
+
+def _staged_file_diff(git: _Git, root: Path, item: GitChange) -> str:
+    """Format the captured blobs, without asking Git to diff a live index or run diff drivers."""
+    kind = item.xy[0]
+    new = item.original if item.xy[1] in "RC" else item.path
+    old = item.original if kind in "RC" else new
+    left, right = _patch_path("a/" + old), _patch_path("b/" + new)
+    header = [f"diff --git {left} {right}"]
+    if kind == "A":
+        header.append(f"new file mode {item.index_mode}")
+        left = "/dev/null"
+    elif kind == "D":
+        header.append(f"deleted file mode {item.head_mode}")
+        right = "/dev/null"
+    elif item.head_mode != item.index_mode:
+        header.extend((f"old mode {item.head_mode}", f"new mode {item.index_mode}"))
+    if kind in "RC":
+        action = "rename" if kind == "R" else "copy"
+        header.extend((f"similarity index {item.similarity}%", f"{action} from {_patch_path(old)}",
+                       f"{action} to {_patch_path(new)}"))
+    if item.head_oid == item.index_oid:
+        return "\n".join(header) + "\n"
+
+    limit = _PATCH_LIMIT // 4
+    before = "" if kind == "A" else git.blob(root, item.head_oid, limit)
+    after = "" if kind == "D" else git.blob(root, item.index_oid, limit)
+    if before is None or after is None:
+        raise DbtError("Git could not read the captured file revision. Refresh the status.")
+    if not (_displayable(before) and _displayable(after)):
+        header.append("Metadata only: non-displayable text.\n")
+    elif max(len(before.splitlines()), len(after.splitlines())) > 2000:
+        header.append("Exceeds the Git preview line limit.\n")
+    else:
+        mode = f" {item.index_mode}" if item.head_mode == item.index_mode else ""
+        header.append(f"index {item.head_oid[:7]}..{item.index_oid[:7]}{mode}")
+        header.append(file_diff(before, after, left, right))
+    return "\n".join(header)
+
+
 def git_staged_diff(home: str | Path, status: GitStatus, path: str | None = None) -> str:
     """Preview staged changes safely, respecting project exclusions and display bounds."""
     git, directory, root = _captured(home, status)
@@ -1139,32 +1192,20 @@ def git_staged_diff(home: str | Path, status: GitStatus, path: str | None = None
         project = DbtFiles(directory) if os.path.lexists(directory / "dbt_project.yml") else None
     except DbtError:
         project = None
-    limit = _PATCH_LIMIT // 4
     sections: list[str] = []
     for item in staged:
-        if item.submodule:
-            sections.append(f"Staged · {item.path}\nMetadata only: submodule.")
-            continue
         paths = (item.path, item.original) if item.original else (item.path,)
-        if (project is not None and project.config_error) or not all(_preview_path(directory, root, p, project) for p in paths):
-            sections.append(f"Staged · {item.path}\nMetadata only: path is protected or outside editable project files.")
+        if item.submodule:
+            note = "Metadata only: submodule."
+        elif (project is not None and project.config_error) or not all(_preview_path(directory, root, p, project) for p in paths):
+            note = "Metadata only: path is protected or outside editable project files."
+        elif item.conflict:
+            note = "Unmerged file."
+        else:
+            sections.append(_staged_file_diff(git, root, item))
             continue
-        if "U" in item.xy or item.xy in {"DD", "AA"}:
-            sections.append(f"Staged · {item.path}\nUnmerged file.")
-            continue
-        index_path = item.original if item.xy[1] in "RC" else item.path
-        head_path = item.original if item.xy[0] in "RC" else index_path
-        index_text = (git.blob(root, item.index_oid, limit) or "") if item.xy[0] != "D" and item.index_oid else ""
-        head_text = (git.blob(root, current.head + ":" + head_path, limit) or "") if item.xy[0] != "A" and current.head != "(initial)" else ""
-        if not (_displayable(head_text) and _displayable(index_text)):
-            sections.append(f"Staged · {item.path}\nMetadata only: non-displayable text.")
-            continue
-        if max(len(head_text.splitlines()), len(index_text.splitlines())) > 2000:
-            sections.append(f"Staged · {item.path}\nExceeds the Git preview line limit.")
-            continue
-        patch = file_diff(head_text, index_text, "HEAD/" + head_path, "index/" + index_path)
-        sections.append(f"Staged · {item.path}\n" + (patch or "No text changes.\n"))
-    return "\n\n".join(sections)
+        sections.append(f"Staged · {_patch_path(item.path)}\n{note}\n")
+    return "".join(sections)
 
 
 def git_commit(home: str | Path, status: GitStatus, message: str) -> GitOpResult:

@@ -249,6 +249,43 @@ def _sync_summary_suffix(status: GitStatus) -> str:
     return " · ".join(parts)
 
 
+class StagedDiffText(DraftTextArea):
+    """Style visible patch lines without putting markup or ANSI escapes in copied text."""
+
+    COMPONENT_CLASSES = {"patch--file", "patch--meta", "patch--hunk", "patch--added", "patch--removed"}
+    DEFAULT_CSS = """
+    StagedDiffText {
+        & .patch--file { text-style: bold; }
+        & .patch--meta { color: $text-muted; }
+        & .patch--hunk { color: $text-primary; text-style: bold; background: $primary 12%; }
+        & .patch--added { color: $text-success; background: $success 12%; }
+        & .patch--removed { color: $text-error; background: $error 12%; }
+    }
+    """
+
+    def get_line(self, line_index: int) -> Text:
+        line = super().get_line(line_index)
+        text = line.plain
+        if not text or text.startswith(" "):
+            return line
+        if text.startswith(("diff --git ", "Staged · ")):
+            kind = "file"
+        elif text.startswith("@@ "):
+            kind = "hunk"
+        elif text.startswith(("+", "-")):
+            kind = "added" if text[0] == "+" else "removed"
+            # A removed SQL comment also begins with '--- '. Only the pair
+            # immediately after Git's index line names the old and new files.
+            if text.startswith(("--- ", "+++ ")):
+                index = line_index - (1 if text[0] == "-" else 2)
+                if index >= 0 and self.document[index].startswith("index "):
+                    kind = "file"
+        else:
+            kind = "meta"
+        line.stylize(self.get_component_rich_style(f"patch--{kind}"))
+        return line
+
+
 class StagedReview(DbtDialog):
     """Read-only HEAD → index. Return the captured file, never a mutable selection."""
 
@@ -280,7 +317,8 @@ class StagedReview(DbtDialog):
             yield Static(f"Next local commit · {self.count} file{'s' if self.count != 1 else ''}. "
                          "Newer working edits stay out." if self.can_commit else
                          "Commit blocked. Return to Git to review restrictions.")
-            yield DraftTextArea(self.patch, read_only=True, soft_wrap=False, id="dbt-diff-text")
+            yield StagedDiffText(self.patch, read_only=True, soft_wrap=False, highlight_cursor_line=False,
+                                 id="dbt-diff-text")
             if not single and self.eligible:
                 yield Select([(Text(_display(path)), path) for path in self.eligible],
                              prompt="Choose a file to unstage…", id="staged-file", compact=True)
