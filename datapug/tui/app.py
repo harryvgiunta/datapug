@@ -69,6 +69,7 @@ from datapug.completion.models import CompletionStyle
 from datapug.cte_selection import SelectedCte, selected_cte_query
 from datapug.dbt import DbtCompileRequired, DbtError, has_query_jinja
 from datapug.dbt_create import ArtifactFolder, create_project_file
+from datapug.dbt_delete import can_delete_file_path
 from datapug.dbt_edits import DbtDraft, add_description, save_dbt_drafts
 from datapug.dbt_exposures import exposure_upstream_selector
 from datapug.dbt_files import DbtFile, DbtFiles, file_revision, is_ai_candidate_path, reference_at
@@ -4536,6 +4537,9 @@ class DataPugApp(App):
                 yield "dbt-rename-model", "Rename Model…", not busy, self.action_dbt_rename
                 yield "dbt-delete-model", "Delete Model…", not busy and not self.runs.busy, (
                     lambda: self.action_dbt_delete_model(link["path"]))
+            elif not self._opened_singular_test() and can_delete_file_path(link["path"]):
+                yield "dbt-delete-file", "Delete File…", not busy and not self.runs.busy, (
+                    lambda: self.action_dbt_delete_file(link["path"]))
             if sql:
                 yield "dbt-inspect", "Inspect", True, self.action_dbt_inspect
                 yield "dbt-lineage-graph", "Open Lineage", True, self.action_lineage_graph
@@ -6542,6 +6546,16 @@ class DataPugApp(App):
             return self._finish_dbt_paths(home, {Path(move.source): (move.destination, saved)},
                                           f"Moved {move.source} → {move.destination} · nothing executed")
 
+    def action_dbt_delete_file(self, path: str | None = None) -> None:
+        if not self._dbt_action_allowed("Delete file") or not self._finish_yaml_edit():
+            return
+        home = self.session.dbt_project_dir
+        if not home or self._dbt_home != home:
+            self._set_status("Open this workspace's dbt project first.")
+            return
+        self.palette.close()
+        self.push_screen(DbtDeleteFileScreen(self, home, path, kind="file"))
+
     def action_dbt_delete_model(self, path: str | None = None) -> None:
         if not self._dbt_action_allowed("Delete model") or not self._finish_yaml_edit():
             return
@@ -8480,6 +8494,7 @@ class DataPugApp(App):
             "dbt": self.action_dbt,
             "dbt-new-file": self.action_new_dbt_file,
             "dbt-new-model": lambda: self.action_new_dbt_file(model=True),
+            "dbt-delete-file": self.action_dbt_delete_file,
             "dbt-move-model": self.action_dbt_move_model,
             "dbt-run": lambda: self._run_dbt_model("run"),
             "dbt-run-with-deps": lambda: self._run_dbt_model("run-with-deps"),
