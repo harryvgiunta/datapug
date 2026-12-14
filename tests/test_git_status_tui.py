@@ -54,7 +54,10 @@ def test_git_overview_and_branch_preserve_every_layer(tmp_path, parquet_source, 
             files = app.screen.query_one("#git-changes", OptionList)
             labels = [str(files.get_option_at_index(i).prompt) for i in range(files.option_count)]
             assert any("Untracked" in label and "outside project.txt" in label for label in labels)
-            files.highlighted = next(i for i, label in enumerate(labels) if "models/current.sql" in label)
+            staged = app.screen.query_one("#git-staged", OptionList)
+            assert "Earlier version" in str(staged.options[0].prompt)
+            files.highlighted = next(i for i, label in enumerate(labels) if "current.sql" in label)
+            assert "Newer edits not staged" in labels[files.highlighted]
             files.focus()
             await pilot.press("enter")
             await app.workers.wait_for_complete()
@@ -62,6 +65,13 @@ def test_git_overview_and_branch_preserve_every_layer(tmp_path, parquet_source, 
             patch = app.screen.query_one("#dbt-diff-text", TextArea).text
             assert "-select 1" in patch and "+select 2" in patch
             assert "-select 2" in patch and "+select 3" in patch
+            await pilot.press("escape")
+            staged.focus()
+            await pilot.press("enter")
+            await app.workers.wait_for_complete()
+            await pilot.pause()
+            patch = app.screen.query_one("#dbt-diff-text", TextArea).text
+            assert "+select 2" in patch and "select 3" not in patch
             await pilot.press("escape")
 
             name = app.screen.query_one("#git-branch-name", Input)
@@ -163,7 +173,29 @@ def test_git_status_retargets_and_revokes_old_branch_form(tmp_path, git_project)
             await app.workers.wait_for_complete()
             changes = form.query_one("#git-changes", OptionList)
             assert "dirty" in str(badge.label)
-            assert [str(option.prompt) for option in changes.options] == ["Untracked  project/models/new.sql"]
+            assert "New" in str(changes.options[0].prompt) and "new.sql" in str(changes.options[0].prompt)
+            assert not form.query_one("#git-commit-message").is_on_screen
+            changes.focus()
+            await pilot.pause()
+            assert "project/models/new.sql" in str(form.query_one("#git-path", Static).content)
+            await pilot.press("space")
+            await app.workers.wait_for_complete()
+            await pilot.pause()
+            message = form.query_one("#git-commit-message", Input)
+            assert message.is_on_screen and "locally" in str(form.query_one("#git-commit", Button).label)
+            message.value = "partial text"
+            staged = form.query_one("#git-staged", OptionList)
+            staged.focus()
+            await pilot.press("space")
+            await app.workers.wait_for_complete()
+            await pilot.pause()
+            assert not message.is_on_screen and message.value == "partial text"
+            assert not git("diff", "--cached", "--name-only")
+            changes.focus()
+            await pilot.press("s")
+            await app.workers.wait_for_complete()
+            await pilot.pause()
+            assert message.is_on_screen and message.value == "partial text"
             assert app.set_dbt_project_dir(str(plain_project))
             await app.workers.wait_for_complete()
             assert not badge.display

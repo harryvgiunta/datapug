@@ -4,6 +4,7 @@ from __future__ import annotations
 import subprocess
 
 import pytest
+from textual import events
 from textual.widgets import Button, Checkbox, Input, OptionList, Static, Tab, TextArea
 
 from datapug.dbt import DbtError
@@ -37,6 +38,8 @@ async def click(app, pilot, action):
 
 
 async def row_action(app, pilot, listing, caption):
+    assert await pilot.hover(listing, offset=(1, 0))
+    await pilot.pause()
     line = listing.render_line(0).text
     assert caption in line
     assert await pilot.click(listing, offset=(line.index(caption) + 1, 0))
@@ -126,27 +129,40 @@ async def test_click_stage_and_unstage_commit_index_only_then_push_and_pull(tmp_
         commit = app.query_one("#git-sidebar-commit", Button)
         message = app.query_one("#git-sidebar-message", Input)
         assert commit.disabled and not ready.is_on_screen
-        await row_action(app, pilot, working, "+ Add")
+        assert not message.is_on_screen and not commit.is_on_screen
+        assert "Stage" not in working.render_line(0).text
+        assert not app.query_one("#git-sidebar-push").is_on_screen
+        await row_action(app, pilot, working, "Stage")
         assert _run_git(work, "show", ":project/models/orders.sql") == b"select 10 as id\n"
         assert ready.is_on_screen and not working.is_on_screen and commit.disabled
-        await row_action(app, pilot, ready, "− Unstage")
+        message.value = "orders "
+        await pilot.pause()
+        await row_action(app, pilot, ready, "Unstage")
+        assert not message.is_on_screen and message.value == "orders "
         assert not _run_git(work, "diff", "--cached", "--name-only")
         assert (home / path).read_text() == "select 10 as id\n"
         working.focus()
+        await pilot.pause()
+        assert "Stage" in working.render_line(0).text
+        assert path in str(app.query_one("#git-sidebar-path", Static).content)
         await pilot.press("space")
         await _settle(app, pilot)
         assert ready.is_on_screen and not working.is_on_screen
+        assert message.is_on_screen and message.value == "orders "
         put(home, path, "select 20 as id\n")
         await click(app, pilot, "refresh")
         assert "orders.sql" in str(ready.options[0].prompt) and "orders.sql" in str(working.options[0].prompt)
+        assert "Earlier version" in str(ready.options[0].prompt)
+        assert "Newer edits not staged" in str(working.options[0].prompt)
+        assert working.region.y < ready.region.y < message.region.y < commit.region.y
         assert app.query_one("#sidebar-git", Tab).label_text == "Git (1)"
         await click(app, pilot, "staged-diff")
         patch = app.screen.query_one("#dbt-diff-text", TextArea).text
         assert "+select 10" in patch and "select 20" not in patch
         await pilot.press("escape")
         message.focus()
-        await pilot.press(*"orders", "space", *"update")
-        assert not commit.disabled and "1 file" in str(commit.label)
+        await pilot.press("end", *"update")
+        assert not commit.disabled and "1 file locally" in str(commit.label)
         assert await pilot.click("#sidebar-runs")
         assert await pilot.click("#sidebar-git")
         assert message.value == "orders update"
@@ -155,8 +171,10 @@ async def test_click_stage_and_unstage_commit_index_only_then_push_and_pull(tmp_
         assert _run_git(work, "show", "HEAD:project/models/orders.sql") == b"select 10 as id\n"
         assert (home / path).read_text() == "select 20 as id\n" and _run_git(bare, "rev-parse", "main") == original
         assert not message.value and not ready.is_on_screen and working.is_on_screen
+        assert not commit.is_on_screen and not message.is_on_screen
         assert "(1)" in str(app.query_one("#git-sidebar-push", Button).label)
         await click(app, pilot, "push")
+        assert not app.query_one("#git-sidebar-push").is_on_screen
         assert _run_git(bare, "rev-parse", "main") == _run_git(work, "rev-parse", "HEAD")
         other = tmp_path / "other"
         _run_git(tmp_path, "clone", str(bare), str(other))
@@ -184,6 +202,7 @@ async def test_compact_add_all_skips_private_files_and_publish_is_separate(tmp_p
         await open_git(app, pilot)
         working = app.query_one("#review-files", OptionList)
         assert any("New" in str(o.prompt) and "new.sql" in str(o.prompt) for o in working.options)
+        assert any("Protected" in str(o.prompt) and "profiles.yml" in str(o.prompt) for o in working.options)
         await click(app, pilot, "add-all")
         assert _run_git(work, "diff", "--cached", "--name-only").strip() == b"project/models/new.sql"
         await click(app, pilot, "unstage-all")
@@ -252,6 +271,7 @@ async def test_conflicts_and_foreign_staged_paths_block_quick_commit(tmp_path):
         _run_git(work, "add", "outside.md")
         await click(app, pilot, "refresh")
         assert "outside" in str(hint.content).lower()
+        assert "outside.md" in str(app.query_one("#git-ready", OptionList).options[0].prompt)
         assert app.query_one("#git-sidebar-commit", Button).disabled
 
 
@@ -275,3 +295,85 @@ async def test_failed_hook_keeps_message_and_reloads_clean_editor(tmp_path):
         assert _run_git(work, "rev-parse", "HEAD") == before
         assert "select 77" in app.editor.text and field.value == "try again"
         assert "failed" in str(app.query_one("#git-sidebar-result", Static).content).lower()
+
+
+@async_test
+async def test_unique_suffixes_distinguish_staged_and_unstaged_paths(tmp_path):
+    _, work, home = _init_repo_with_remote(tmp_path)
+    put(home, "models/east/daily/orders.sql", "select 1\n")
+    put(home, "models/west/daily/orders.sql", "select 2\n")
+    put(home, "models/east/summary.sql", "select 3\n")
+    _run_git(work, "add", "project/models/east/daily/orders.sql")
+    app = project_app(tmp_path, home)
+    async with app.run_test(size=(80, 24)) as pilot:
+        await open_git(app, pilot)
+        working = app.query_one("#review-files", OptionList)
+        staged = app.query_one("#git-ready", OptionList)
+        assert "east/daily/orders.sql" in str(staged.options[0].prompt)
+        assert "models/" not in str(staged.options[0].prompt)
+        labels = [str(option.prompt) for option in working.options]
+        assert any("west/daily/orders.sql" in label for label in labels)
+        assert any("summary.sql" in label and "east/" not in label for label in labels)
+        staged.focus()
+        await pilot.pause()
+        assert "Unstage" in staged.render_line(0).text
+        assert "models/east/daily/orders.sql" in str(app.query_one("#git-sidebar-path", Static).content)
+        await pilot.press("space")
+        await _settle(app, pilot)
+        assert not _run_git(work, "diff", "--cached", "--name-only")
+
+
+@async_test
+async def test_row_action_requires_same_left_press_and_release_across_refresh(tmp_path):
+    _, work, home = _init_repo_with_remote(tmp_path)
+    put(home, "models/b.sql", "select 1\n")
+    put(home, "models/c.sql", "select 2\n")
+    app = project_app(tmp_path, home)
+    async with app.run_test(size=(120, 36)) as pilot:
+        await open_git(app, pilot)
+        listing = app.query_one("#review-files", OptionList)
+        listing.focus()
+        await pilot.pause()
+        x = listing.render_line(0).text.index("Stage")
+
+        async def release(row):
+            # Pilot.mouse_up doesn't synthesize a Click like the terminal driver does.
+            assert await pilot.hover(listing, offset=(x, row))
+            style = next(segment.style for segment in listing.render_line(row)
+                         if segment.style and "stage_file" in segment.style.meta)
+            listing.post_message(events.Click(listing, x, row, 0, 0, 1, False, False, False, style=style))
+            await _settle(app, pilot)
+            assert not _run_git(work, "diff", "--cached", "--name-only")
+
+        assert await pilot.mouse_down(listing, offset=(x, 0))
+        await release(1)
+        assert await pilot.mouse_down(listing, offset=(x, 0), button=3)
+        await release(0)
+        assert await pilot.mouse_down(listing, offset=(x, 0))
+        put(home, "models/a.sql", "select 3\n")
+        app.git_badge.request_status()
+        await _settle(app, pilot)
+        assert "a.sql" in str(listing.options[0].prompt)
+        await release(0)
+
+
+@async_test
+async def test_unsaved_row_cannot_stage_or_replace_earlier_index(tmp_path):
+    _, work, home = _init_repo_with_remote(tmp_path)
+    path = "models/orders.sql"
+    put(home, path, "select 2\n")
+    _run_git(work, "add", "project/" + path)
+    put(home, path, "select 3\n")
+    app = project_app(tmp_path, home)
+    async with app.run_test(size=(80, 24)) as pilot:
+        app.open_dbt_file(str(home), path)
+        await _settle(app, pilot)
+        app._dbt_file["revision"] = "0" * 64
+        await open_git(app, pilot)
+        listing = app.query_one("#review-files", OptionList)
+        assert "Unsaved" in str(listing.options[0].prompt)
+        assert app.query_one("#git-sidebar-add-all", Button).disabled
+        listing.focus()
+        await pilot.press("space")
+        await _settle(app, pilot)
+        assert _run_git(work, "show", ":project/" + path) == b"select 2\n"

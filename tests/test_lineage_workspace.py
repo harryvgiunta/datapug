@@ -182,7 +182,7 @@ async def test_canvas_tab_navigation_split_copy_and_hidden_sql_guard(tmp_path, d
         assert app.screen.styles.background.a == 0
         # Verify the rendered frame outside the menu still shows the Lineage graph & toolbar.
         rendered_screen = app.export_screenshot().replace('&#160;', ' ')
-        assert 'Fit View' in rendered_screen and 'orders' in rendered_screen
+        assert 'View ▾' in rendered_screen and 'orders' in rendered_screen
         menu = app.screen.query_one(OptionList)
         menu.highlighted = menu.get_option_index('group-open')
         await pilot.press('right')
@@ -668,7 +668,7 @@ async def test_lineage_node_menu_edit_show_and_in_graph_execution(tmp_path, d1_s
         assert app.screen.styles.background.a == 0
         # Verify the rendered frame outside the menu still shows the Lineage graph & toolbar.
         rendered_screen = app.export_screenshot().replace('&#160;', ' ')
-        assert 'Fit View' in rendered_screen and 'orders' in rendered_screen
+        assert 'View ▾' in rendered_screen and 'orders' in rendered_screen
         menu = app.screen.query_one(OptionList)
         root_ids = {option.id for option in menu.options}
         assert {'edit', 'show', 'ai-prompt', 'preview', 'compile-preview-draft'} <= root_ids

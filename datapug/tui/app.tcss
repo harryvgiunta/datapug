@@ -260,7 +260,9 @@ Tabs Tab:disabled {
 #document-header.single-line #workspace-brand { display: none; }
 #document-header.single-line #show-sidebar { margin-top: 0; }
 #document-header.single-line #page-pin-bar .document-tab { border: none; }
-#body.short-native-output #editor-context { display: none; }
+#body.short-native-output #editor-context #cursor-position { display: none; }
+#body.compact-workspace #editor-context Button { padding: 0; margin-right: 1; }
+#body.compact-workspace #editor-context.output-active #run-statement { visibility: hidden; width: 0; margin: 0; }
 
 #query-targets {
     width: 52%; max-width: 90; height: 1; padding: 0 1;
@@ -317,6 +319,12 @@ Tabs Tab:disabled {
 }
 
 #editor-context { height: 1; align-horizontal: right; background: $surface; }
+#editor-context Button {
+    display: none; height: 1; width: auto; min-width: 0; padding: 0 1; line-pad: initial;
+}
+#run-key-hint { display: none; width: 1fr; height: 1; color: $text-accent; text-wrap: nowrap; text-overflow: ellipsis; }
+#native-destination.quiet { height: 0; }
+#native-destination.quiet.context-only { height: 1; }
 #dbt-destination {
     width: 1fr; min-width: 0; height: 1; padding-left: 1;
     text-wrap: nowrap; text-overflow: ellipsis; color: $text-muted;
@@ -434,12 +442,11 @@ DbtExplorer { height: 1fr; }
 }
 
 #page-actions Button {
-    height: 1;
-    min-width: 0;
-    margin-right: 1;
+    height: 1; width: 3; min-width: 0; padding: 0;
 }
 
 #page-search {
+    width: 1fr;
     height: 1;
     border: none;
     padding: 0 1;
@@ -835,19 +842,15 @@ CommandPalette.open {
 }
 
 #output-controls Button {
-    max-width: 5;
+    width: auto;
     min-width: 0;
     line-pad: initial;
     padding: 0;
     margin: 0 1 0 0;
 }
 
-#output-controls #results-export {
-    max-width: 6;
-}
-
 #output-controls .pane-close {
-    width: 3;
+    width: 4;
     margin: 0;
 }
 
@@ -1161,15 +1164,10 @@ AIPanel {
 }
 
 AIPanel #ai-target {
-    height: auto;
-    max-height: 6;
+    height: 1;
+    text-wrap: nowrap;
+    text-overflow: ellipsis;
     color: $text-accent;
-}
-
-AIPanel .ai-notice {
-    height: auto;
-    max-height: 3;
-    color: $text-muted;
 }
 
 AIPanel #ai-review {
@@ -1179,7 +1177,6 @@ AIPanel #ai-review {
 AIPanel #ai-conversation {
     height: 1fr;
     min-height: 3;
-    margin-top: 1;
 }
 
 AIPanel #ai-transcript {
@@ -1188,7 +1185,6 @@ AIPanel #ai-transcript {
 
 AIPanel #ai-status {
     height: auto;
-    max-height: 4;
     color: $text-muted;
     margin: 0;
 }
@@ -1244,12 +1240,12 @@ AIPanel #ai-proposal {
 }
 
 AIPanel #ai-input {
-    height: 30%;
-    min-height: 6;
-    max-height: 12;
+    height: 20%;
+    min-height: 3;
+    max-height: 7;
     padding: 0 1;
     border: round $foreground 18%;
-    margin-top: 1;
+    margin-top: 0;
 }
 
 AIPanel .ai-buttons {
@@ -1263,7 +1259,7 @@ AIPanel Button {
 }
 
 AIPanel #ai-apply {
-    width: 2fr;
+    width: 100%;
 }
 
 AIPanel #ai-apply:enabled {
@@ -1368,10 +1364,6 @@ ConversationTab .conversation-select {
 ConversationTab .conversation-close {
     width: 3;
     padding: 0;
-}
-
-ConversationTabs #conversation-history {
-    width: 9;
 }
 
 ConversationTabs .conversation--busy {

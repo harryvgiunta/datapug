@@ -180,7 +180,7 @@ def test_page_details_close_with_escape_and_x_button(tmp_path):
     asyncio.run(scenario())
 
 
-def test_exposed_document_with_ai_button_runs_in_background_across_page_switch(tmp_path, monkeypatch):
+def test_document_with_ai_runs_in_background_across_page_switch(tmp_path, monkeypatch):
     started = asyncio.Event()
     release = asyncio.Event()
 
@@ -203,10 +203,7 @@ def test_exposed_document_with_ai_button_runs_in_background_across_page_switch(t
             app.editor.load_text("SELECT status, count(*) FROM orders GROUP BY status")
             first_id = app._document_identity
             assert not app.query_one("#page-details").display
-            assert app.query_one("#page-doc-ai").is_on_screen
-
-            # Click the exposed toolbar button while Page Details is closed, then switch to a new page.
-            assert await pilot.click("#page-doc-ai")
+            await choose_action(app, pilot, "page-doc-ai")
             await asyncio.wait_for(started.wait(), 3)
             await pilot.press("ctrl+n")
             app.editor.load_text("SELECT 2")

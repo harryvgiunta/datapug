@@ -40,7 +40,13 @@ New to DataPug? [Install it](docs/install.md) and [open setup](#first-run-setup)
 
 ## First-run setup
 
-Run `datapug` without a directory in an interactive terminal. After the opening screen, the setup guide starts at **Data source**. Use **Tab** or the arrows to move, **Enter** to choose, and **Space** for a checkbox.
+Run `datapug` without a directory in an interactive terminal. On first launch, use **Tab** or the arrows to move and **Enter** to choose:
+
+- **Try DataPug** opens the [local SQLite example](docs/examples.md#sqlite-dbt-example). Choose an empty or new folder, then **Create** to download Pagila. No Docker, login, AI provider or build is required. In the blank query, type `select count(*) as films from main.film` and press **Ctrl+Enter** to see 1,000 films. The first query needs `uv` on `PATH` and may download the SQLite adapter and Python.
+- **Open a dbt project…** opens a local checkout or subdirectory just like `datapug .`, without connecting to a database.
+- [Connect PostgreSQL, Cloudflare D1 or open local Parquet](docs/install.md#connect-a-source) to start working directly with your own data. **Esc** starts offline.
+
+Choose **Setup guide** for the full six steps below. Use **Space** for a checkbox. To try the sample later, run `datapug --setup` and choose **Try DataPug** on the first step.
 
 1. **Source:** Choose **Use existing data source** to continue setup in a workspace you already added. An open connection is reused; for a disconnected source, confirm **Connect** in the prefilled form. You can also stay offline, add a [new source](docs/install.md#connect-a-source), or [choose an example project](docs/examples.md).
 2. **Workspace:** Name the active query page without changing its SQL or any dbt

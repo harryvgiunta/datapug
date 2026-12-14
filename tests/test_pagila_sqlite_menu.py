@@ -70,10 +70,56 @@ async def completed_run(app, pilot, count):
     return app.runs.records[0]
 
 
+def test_trial_opens_blank_query_and_keeps_it_on_missing_runtime(tmp_path, monkeypatch, pagila_starter):
+    state = tmp_path / "state"
+    root = tmp_path / "Film count"
+    session = Session(data_dir=state)
+    app = DataPugApp(session, show_opening=True)
+    sql = "select count(*) as films from main.film"
+    monkeypatch.setattr(client, "create_client", lambda *_: pytest.fail("Trial contacted an AI provider"))
+
+    async def scenario():
+        async with app.run_test(size=(40, 16)) as pilot:
+            await pilot.press("escape", "enter")
+            screen = app.screen
+            assert isinstance(screen, dbt_setup.DbtSetupScreen) and screen.example == "sqlite"
+            assert not root.exists() and not session.dbt_enabled
+            await create_with_keyboard(app, screen, pilot, root)
+            assert app.screen is app.screen_stack[0] and app.editor.has_focus and app.editor.is_on_screen
+            assert not app.editor.text and app._document_identity and app._dbt_file is None
+            hint = app.query_one("#first-query-hint", Static)
+            assert hint.is_on_screen and sql in str(hint.content) and "Ctrl+Enter" in str(hint.content)
+            assert str(app.query_one("#run-query", Button).label) == "RUNSQL"
+            assert not session.history and not app.runs.records and not app._main_outcome
+            assert session.dbt_project_dir == str(root) and not session.source_connected()
+            assert not (root / "target").exists() and not session.ai_providers
+            scratch = app._document_identity
+            readme = next(p for p in session.workspace["pages"] if p.get("dbt_file", {}).get("path") == "README.md")
+            assert readme["id"] in app._open_pages
+            app.open_page(readme["id"])
+            await pilot.pause()
+            assert not hint.display and app.editor.text == (root / "README.md").read_text("utf-8")
+            app.open_page(scratch)
+            await pilot.pause()
+            assert hint.display and app.editor.has_focus and not app.editor.text
+            monkeypatch.setenv("PATH", "")
+            app.editor.insert(sql)
+            await pilot.press("ctrl+enter")
+            await app.workers.wait_for_complete()
+            await pilot.pause()
+            assert app._main_outcome and "uv" in app._main_outcome.error
+            assert app.editor.text == sql and app.screen is app.screen_stack[0]
+            assert not session.history and not app.runs.records and not session.source_connected()
+        restored = Session(data_dir=state)
+        assert restored.setup_guide == "completed" and restored.workspace["document"] == sql
+
+    asyncio.run(scenario())
+
+
 @pytest.mark.skipif(shutil.which("git") is None, reason="Requires local Git")
-@pytest.mark.parametrize("with_provider", [False, True])
+@pytest.mark.parametrize(("with_provider", "trial"), [(False, False), (True, False), (False, True)])
 def test_exercise_drafts_without_sending_and_branches_from_clean_starter(tmp_path, monkeypatch, with_provider,
-                                                                        pagila_starter):
+                                                                        trial, pagila_starter):
     monkeypatch.setenv("HOME", str(tmp_path))
     monkeypatch.setenv("USERPROFILE", str(tmp_path))
     root = tmp_path / "Pagila exercise"
@@ -85,7 +131,11 @@ def test_exercise_drafts_without_sending_and_branches_from_clean_starter(tmp_pat
 
     async def scenario():
         async with app.run_test(size=(132, 48)) as pilot:
-            screen = await open_example(app, pilot)
+            if trial:
+                assert await pilot.click("#guide-try")
+                screen = app.screen
+            else:
+                screen = await open_example(app, pilot)
             assert await pilot.click("#dbt-setup-git")
             assert await pilot.click("#dbt-setup-exercise")
             await create_with_keyboard(app, screen, pilot, root)
@@ -434,11 +484,12 @@ def test_pagila_run_model_and_compiled_preview_controls(tmp_path, monkeypatch, p
     asyncio.run(scenario())
 
 
-def test_download_is_explicit_and_truncation_keeps_workspace(tmp_path, monkeypatch):
+@pytest.mark.parametrize("trial", [False, True])
+def test_download_is_explicit_and_truncation_keeps_workspace(tmp_path, monkeypatch, trial):
     root = tmp_path / "downloaded project"
     session = Session(data_dir=tmp_path / "state")
     origin = session.source
-    app = DataPugApp(session, start_setup=True)
+    app = DataPugApp(session, start_setup=not trial, show_opening=trial)
     requests = []
 
     def truncated(request):
@@ -454,13 +505,26 @@ def test_download_is_explicit_and_truncation_keeps_workspace(tmp_path, monkeypat
 
     async def scenario():
         async with app.run_test(size=(72, 24)) as pilot:
+            if trial:
+                await pilot.press("escape")
             guide = app.screen
-            screen = await open_example(app, pilot)
+
+            async def choose():
+                if not trial:
+                    return await open_example(app, pilot)
+                assert await pilot.click("#guide-try")
+                assert isinstance(app.screen, dbt_setup.DbtSetupScreen)
+                return app.screen
+
+            screen = await choose()
             screen.query_one("#dbt-setup-directory", Input).value = str(root)
             assert any("GitHub" in str(item.content) for item in screen.query(Static))
+            if trial:
+                await pilot.press("enter")
+                assert screen.query_one("#dbt-setup-create", Button).has_focus and not requests
             await pilot.press("escape")
             assert not requests and not root.exists() and app.screen is guide
-            screen = await open_example(app, pilot)
+            screen = await choose()
             await create_with_keyboard(app, screen, pilot, root)
             assert len(requests) == 1 and requests[0].host == "github.com"
             assert requests[0].path.startswith("/harryvgiunta/pagila-analytics/releases/download/")

@@ -36,9 +36,11 @@ If a join has no column suggestions, press **Ctrl+Space** at the qualifier. Chec
 
 ## Jump to a problem
 
-1. Open `\problems` and click a finding, or press **Enter**. DataPug opens the affected text when the checker supplied a position; a file-level finding opens the file. Project-wide or stale findings offer recovery actions instead of guessing a location. **N** and **P** move between issues; **S** switches to explicitly checked project files.
-2. Click **FIX** beside the finding, or press **Shift+F**. The configured AI proposes a repair for that target. Review and **Apply** as in chat, unless you enabled automatic apply. For a skipped check or project-wide limitation, the AI gives guidance without editing a file. A clean file summary has no **FIX** action.
-3. **Quick fix** (**F**) still applies a known single edit locally without AI. The **Problems** button in **Lineage** opens file diagnostics and project index notes, with source navigation or recovery actions.
+1. Open `\problems`. Use **↑** and **↓** to highlight a finding and see its actions. Click the finding or press **Enter** to open the affected text, or the file if no position was reported. **P** and **N** jump between issues. **S** switches between the current file and explicitly checked project files.
+2. For an extra closing parenthesis, compare the **−** and **+** lines. Click **Remove extra )** or press **F** to delete just that character and return to the draft. This local edit runs no SQL and needs no AI provider. **Ctrl+Z** undoes it. If the draft changes, even after undo, wait for a fresh check before editing again.
+3. **Ask AI** (**Shift+F**) uses your configured provider. Review the proposed repair and choose **Apply** as in chat, unless you enabled automatic apply. A skipped check or project-wide limitation can get advice only, not a file edit. Clean summaries have neither action.
+
+For a skipped check, read the reason in the list. A stale result needs a fresh check before you can act on it. **Enter** opens recovery options when the reported location can no longer be verified. **Problems** in **Lineage** also opens file diagnostics and project index notes.
 
 The editor checks known columns, types, function arguments, joins, and grouping. PostgreSQL and DuckDB flag ungrouped fields; D1 can warn that SQLite may pick a value from any row in the group. Missing type information isn't a mismatch.
 

@@ -4,7 +4,7 @@ from __future__ import annotations
 import csv
 import io
 
-from textual.widgets import Button, Input, Select, Static, TabbedContent
+from textual.widgets import Button, Input, RadioButton, Static, TabbedContent
 
 from datapug.tui.app import DataPugApp
 from datapug.tui.results import MIN_COLUMN_WIDTH, PlanTree, ResultsTable
@@ -137,7 +137,7 @@ async def test_find_cancel_and_absent_match_keep_exact_range_and_never_query(d1_
 
 
 @async_test
-async def test_export_rectangle_uses_rows_and_scope_change_revokes_overwrite(tmp_path, parquet_source):
+async def test_export_rectangle_defaults_to_cells_and_scope_change_revokes_overwrite(tmp_path, parquet_source):
     app = DataPugApp(Session({parquet_source.id: parquet_source}))
     async with app.run_test(size=(135, 43)) as pilot:
         grid = await run(app, pilot, 'SELECT id, label FROM data ORDER BY id')
@@ -149,21 +149,29 @@ async def test_export_rectangle_uses_rows_and_scope_change_revokes_overwrite(tmp
         await pilot.click('#results-export')
         modal = app.screen
         destination = modal.query_one('#export-path', Input)
-        scope = modal.query_one('#export-scope', Select)
+        cells = modal.query_one('#export-cells', RadioButton)
+        rows = modal.query_one('#export-selected', RadioButton)
         overwrite = modal.query_one('#export-overwrite', Button)
         modal.query_one('#export-save', Button).active_effect_duration = 0
-        assert scope.value == 'selected'
+        assert cells.value and 'Selected rows · all 2 fields' in str(rows.label)
+        assert 'label' in str(modal.query_one('#export-summary', Static).content)
+        await pilot.resize_terminal(80, 24)
+        await pilot.pause()
+        assert [choice.id for choice in modal.query(RadioButton) if choice.is_on_screen] == [
+            'export-cells', 'export-selected', 'export-all', 'export-full',
+        ]
         destination.value = str(target)
         await pilot.click('#export-save')
         await app.workers.wait_for_complete()
         await pilot.pause()
         assert overwrite.is_on_screen and target.read_bytes() == b'original\n'
-        scope.value = 'all'
+        await pilot.click('#export-all')
         await pilot.pause()
         assert not overwrite.is_on_screen and target.read_bytes() == b'original\n'
-        scope.value = 'selected'
+        await pilot.click(rows)
         await pilot.pause()
-        assert not overwrite.is_on_screen
+        assert rows.value and not overwrite.is_on_screen
+        assert '2 rows × all 2 fields' in str(modal.query_one('#export-summary', Static).content)
         await pilot.click('#export-save')
         await app.workers.wait_for_complete()
         await pilot.pause()
@@ -180,10 +188,15 @@ async def test_non_row_output_tabs_hide_grid_controls_and_keep_pinned_rows(parqu
         tabs = app.query_one('#result-tabs', TabbedContent)
         controls = [app.query_one('#results-' + name, Button) for name in ('copy', 'export', 'pin', 'close')]
         assert all(button.is_on_screen for button in controls)
+        assert not app.query_one('#result-pager').is_on_screen
         await pilot.click('#results-pin')
         pinned = tabs.active
         grid = tabs.get_pane(pinned).query_one(ResultsTable)
         assert not app.query_one('#result-pager').is_on_screen
+        await pilot.click('#results-export')
+        assert app.screen.query_one('#export-all', RadioButton).value
+        assert not list(app.screen.query('#export-full'))
+        await pilot.press('escape')
         for name in ('tab-sql', 'tab-history', 'tab-problems'):
             await pilot.click(tabs.get_tab(name))
             assert tabs.active == name and not any(button.is_on_screen for button in controls)

@@ -13,7 +13,7 @@ This is a keyboard routing index, not a count of handlers. A link identifies a P
 | Alt+1, Alt+2 | [Drawer and editor/output transitions retain editor caret and result selection](../tests/test_responsive_workspace.py#L17); [pointer/source-menu interactions restore editor focus](../tests/test_native_tui.py#L148). |
 | Ctrl+Enter, F5 | [Read paged SQLite rows](../tests/test_native_tui.py#L384); [F5 reads Parquet after adding a source](../tests/test_native_tui.py#L544); [Ctrl+Enter sends only the chat draft with composer focus, rejects empty input](../tests/test_ai_modal_bindings.py#L18). |
 | Shift+Enter | [Preview a dbt singular test on its SQLite destination](../tests/test_execution_destinations.py#L316); [find input and protected target do not run preview](../tests/test_execution_destinations.py#L274). |
-| Ctrl+Shift+Enter | [Runs the caret statement without executing neighboring statements](../tests/test_query_toolbar.py#L32). |
+| Ctrl+Shift+Enter | [Invokes the selected model action](../tests/test_keyboard_execution.py). [Run statement at caret](../tests/test_query_toolbar.py) is separate. |
 | Shift+F5 | [Read the last ordered SQLite row](../tests/test_workspace_gesture_matrix.py#L266); [reject a write and leave table contents unchanged](../tests/test_native_tui.py#L384). |
 | Ctrl+Shift+F5 | [Native write affects one real row; history recall does not replay it](../tests/test_workspace_action_boundaries.py#L23). |
 | F8 | [Cancels a local-harness write without running remaining statements](../tests/test_query_grid_contracts.py); [pending connection cancellation](../tests/test_setup_guide_tui.py#L158). |

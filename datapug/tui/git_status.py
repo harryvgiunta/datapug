@@ -2,16 +2,23 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Awaitable, Callable
+from collections import Counter
+from collections.abc import Awaitable, Callable, Iterable
 from pathlib import Path
+from typing import ClassVar
 
-from textual import on
+from rich.segment import Segment
+from rich.style import Style
+from rich.text import Text
+from textual import events, on
 from textual.app import ComposeResult
 from textual.binding import Binding
 from textual.containers import Horizontal, Vertical
 from textual.content import Content
 from textual.message import Message
+from textual.strip import Strip
 from textual.widgets import Button, Input, OptionList, Select, Static, Switch
+from textual.widgets.option_list import Option
 
 from datapug.dbt import DbtError
 from datapug.dbt_git import (
@@ -43,6 +50,8 @@ from .dbt import DbtDialog, DbtDiffScreen
 
 
 _KINDS = {"A": "added", "M": "modified", "D": "deleted", "R": "renamed", "C": "copied", "T": "type changed"}
+_STAGED_TITLE = "GIT · STAGED · HEAD → index"
+_PATH_HINT = "Space: Stage / Unstage"
 
 
 def _display(path: str) -> str:
@@ -63,6 +72,157 @@ def _change_label(change: GitChange) -> str:
         state = " · ".join(f"{side}: {_KINDS.get(code, code)}" for side, code in zip(("Staged", "Working tree"), xy)
                            if code != " ")
     return f"{state}  {path}"
+
+
+def _short_paths(paths: Iterable[str]) -> dict[str, str]:
+    """Shortest unique suffix across both lists. A split file counts only once."""
+    distinct = set(paths)
+    counts: Counter[str] = Counter()
+    for path in distinct:
+        counts[path] += 1
+        for i, char in enumerate(path):
+            if char == "/":
+                counts[path[i + 1:]] += 1
+    names = {}
+    for path in distinct:
+        start = path.rfind("/") + 1
+        while start and counts[path[start:]] > 1:
+            start = path.rfind("/", 0, start - 1) + 1
+        names[path] = _display(path[start:])
+    return names
+
+
+class GitOption(Option):
+    """A displayed version, never a pathspec derived from the abbreviated label."""
+
+    def __init__(self, status: GitStatus, change: GitChange | None, names: dict[str, str], *,
+                 staged: bool, split: bool, draft: bool = False, draft_path: str = "", repository: bool = False) -> None:
+        self.change = change
+        path = change.path if change else draft_path
+        self.full_path = _display(path)
+        eligible = bool(change and status.project_file(change))
+        self.actionable = (eligible and (staged or not draft)) or (repository and staged)
+        name = names[path]
+        if change and change.original:
+            self.full_path = f"{_display(change.original)} → {self.full_path}"
+            name = f"{names[change.original]} → {name}"
+        if change and repository and not eligible and not split:
+            # Keep repository-only and protected paths explicit in the full dialog.
+            super().__init__(_change_label(change))
+            return
+        text = Text()
+        if change:
+            code = change.xy[0 if staged else 1]
+            kind = "Conflict" if change.conflict else "New" if code == "?" else code.strip()
+            if kind:
+                text.append(f"{kind} ", style="bold")
+        text.append(name)
+        if split:
+            text.append(" · Earlier version" if staged else " · Newer edits not staged", style="italic")
+        if draft and not staged:
+            text.append(" · Unsaved — save to stage", style="italic")
+        if change and not eligible and not change.conflict:
+            text.append(" · Protected" if status.project_path(path) else " · Outside project", style="dim")
+        super().__init__(text)
+
+
+class GitPathList(OptionList):
+    """Reserve a stable action gutter for mouse and keyboard, including wrapped rows."""
+
+    BINDINGS: ClassVar = [Binding("space", "change_stage", "Stage / unstage", show=False)]
+
+    class StageRequested(Message):
+        def __init__(self, listing: GitPathList, option: GitOption) -> None:
+            super().__init__()
+            self.listing, self.option = listing, option
+
+    def __init__(self, id: str, detail: Static, *, staged: bool) -> None:
+        super().__init__(id=id, compact=True, markup=False)
+        self.detail, self.staged = detail, staged
+        self.caption = "Unstage" if staged else "Stage"
+        self._pressed: GitOption | None = None
+        self.actionable = False
+
+    def populate(self, options: list[GitOption]) -> None:
+        selected = self.highlighted_option
+        index = self.highlighted or 0
+        if isinstance(selected, GitOption):
+            index = next((i for i, opt in enumerate(options) if opt.full_path == selected.full_path), index)
+        self._mouse_hovering_over = None
+        self.tooltip = None
+        self.actionable = any(opt.actionable for opt in options)
+        self.clear_options().add_options(options)
+        self.display = bool(options)
+        if options:
+            self.highlighted = min(index, len(options) - 1)
+
+    @on(OptionList.OptionHighlighted)
+    @on(events.Focus)
+    def _show_path(self) -> None:
+        option = self.highlighted_option
+        # Focus is delivered before Widget._on_focus updates has_focus.
+        if self.screen.focused is self and isinstance(option, GitOption):
+            self.detail.update(option.full_path)
+            self.detail.tooltip = Content(option.full_path)
+
+    def on_blur(self) -> None:
+        if not isinstance(self.screen.focused, GitPathList):
+            self.detail.update(_PATH_HINT)
+            self.detail.tooltip = None
+
+    def on_mouse_move(self, event: events.MouseMove) -> None:
+        index = event.style.meta.get("option")
+        if index != self._mouse_hovering_over:
+            option = self.options[index] if index is not None and 0 <= index < self.option_count else None
+            self.tooltip = Content(option.full_path) if isinstance(option, GitOption) else None
+
+    def _get_left_gutter_width(self) -> int:
+        # OptionList deducts this width before wrapping; draw the gutter on the right.
+        return len(self.caption) + 1
+
+    def render_line(self, y: int) -> Strip:
+        row = super().render_line(y)
+        line = self.scroll_offset.y + y
+        if line >= len(self._lines):
+            return row
+        index, offset = self._lines[line]
+        option = self.options[index]
+        reveal = self._mouse_hovering_over == index or (self.has_focus and self.highlighted == index)
+        if offset or not reveal or not isinstance(option, GitOption) or not option.actionable or self.is_disabled:
+            style = Style(meta={"option": index, "git_gutter": True})
+            return row.extend_cell_length(self.scrollable_content_region.width, style)
+        style = Style(bold=True, underline=True, color="yellow" if self.staged else "green",
+                      meta={"option": index, "stage_file": id(option)})
+        return row + Strip([Segment(" " + self.caption, style)])
+
+    def _action_at(self, event: events.MouseEvent) -> GitOption | None:
+        index = event.style.meta.get("option")
+        if not self.is_disabled and event.button == 1 and index is not None and 0 <= index < self.option_count:
+            option = self.options[index]
+            if isinstance(option, GitOption) and option.actionable and event.style.meta.get("stage_file") == id(option):
+                return option
+        return None
+
+    def on_mouse_down(self, event: events.MouseDown) -> None:
+        self._pressed = self._action_at(event)
+
+    def on_click(self, event: events.Click) -> None:
+        pressed, self._pressed = self._pressed, None
+        if pressed is not None or "stage_file" in event.style.meta or "git_gutter" in event.style.meta:
+            event.prevent_default()
+            event.stop()
+            # Keep the original option alive through refresh; never act on its replacement.
+            if pressed is not None and pressed is self._action_at(event):
+                self.post_message(self.StageRequested(self, pressed))
+
+    def action_change_stage(self) -> None:
+        option = self.highlighted_option
+        if not self.is_disabled and isinstance(option, GitOption) and option.actionable:
+            self.post_message(self.StageRequested(self, option))
+
+
+def _commit_label(count: int) -> str:
+    return f"Commit {count} file{'s' if count != 1 else ''} locally"
 
 
 def _sync_summary_suffix(status: GitStatus) -> str:
@@ -164,21 +324,22 @@ class GitStatusScreen(DbtDialog):
     AUTO_FOCUS = "#git-changes"
     DEFAULT_CSS = """
     GitStatusScreen {
-        .dbt-dialog { width: 104; max-width: 100%; height: 92%; padding: 0 1; }
-        #git-summary { text-style: bold; margin-bottom: 0; }
+        .dbt-dialog { width: 104; max-width: 100%; height: 92%; padding: 0 1; overflow-y: auto; }
+        #git-summary, .git-group { text-style: bold; margin-bottom: 0; }
+        .git-group { width: 1fr; text-wrap: nowrap; text-overflow: ellipsis; }
+        #git-path { height: auto; max-height: 3; overflow-y: auto; color: $text-muted; margin-bottom: 0; }
         #git-meta { color: $text-muted; margin-bottom: 0; }
         #git-draft-warning { color: $warning; display: none; margin-bottom: 0; }
         #git-remote-row { height: auto; display: none; margin-top: 0; }
         #git-remote-label { width: auto; padding: 0 1 0 0; color: $text-muted; }
         #git-remote-select { width: 28; }
-        #git-sync-row, #git-stage-row, #git-branch-row, #git-commit-row { height: auto; margin-top: 0; }
-        #git-changes { height: 1fr; min-height: 4; }
+        Horizontal { height: auto; margin-top: 0; overflow-x: auto; scrollbar-size-horizontal: 1; }
+        #git-stage-row, #git-staged-row { background: $panel; }
+        GitPathList { height: 1fr; min-height: 2; }
         #git-branch-select { width: 1fr; }
         #git-branch-name, #git-commit-message { width: 1fr; }
         #dbt-message { margin-bottom: 0; }
-        .dbt-buttons Button, #git-sync-row Button, #git-stage-row Button, #git-branch-row Button, #git-commit-row Button {
-            width: auto; min-width: 5; margin-right: 1;
-        }
+        Button { width: auto; min-width: 5; padding: 0; margin-right: 1; }
     }
     """
 
@@ -205,12 +366,34 @@ class GitStatusScreen(DbtDialog):
         self._host_kind: str = ""
         self._suggested_terminal_cmd: str = ""
         self._busy = self._creating = False
+        self._restricted = False
+        self._path = Static(_PATH_HINT, id="git-path", markup=False)
+        self._working = GitPathList("git-changes", self._path, staged=False)
+        self._staged = GitPathList("git-staged", self._path, staged=True)
 
     def compose(self) -> ComposeResult:
         with Vertical(classes="dbt-dialog"):
             yield Static(id="git-summary", markup=False)
-            yield Static(id="git-meta", markup=False)
+            with Horizontal(id="git-stage-row"):
+                yield Static(id="git-change-count", classes="git-group")
+                yield Button("Stage", id="git-stage", compact=True)
+                yield Button("Stage all", id="git-stage-all", compact=True,
+                             tooltip="Stage saved project files on disk, never editor drafts")
+                yield Button("Discard…", id="git-discard", variant="warning", compact=True)
+                yield Button("Refresh", id="git-refresh", compact=True)
+            yield self._working
+            with Horizontal(id="git-staged-row"):
+                yield Static(id="git-staged-count", classes="git-group")
+                yield Button("Review staged", id="git-staged-diff", compact=True)
+                yield Button("Unstage", id="git-unstage", compact=True)
+                yield Button("Unstage all", id="git-unstage-all", compact=True, tooltip="Repository-wide")
+            yield self._staged
+            yield self._path
             yield Static("", id="git-draft-warning", markup=False)
+            with Horizontal(id="git-commit-row"):
+                yield Input(placeholder="Commit message", id="git-commit-message", compact=True, select_on_focus=False)
+                yield Button("Commit locally", id="git-commit", variant="success", compact=True)
+            yield Static(id="git-meta", markup=False)
             with Horizontal(id="git-remote-row"):
                 yield Static("Remote:", id="git-remote-label", markup=False)
                 yield Select([], prompt="Select remote…", allow_blank=True, id="git-remote-select", compact=True)
@@ -218,31 +401,15 @@ class GitStatusScreen(DbtDialog):
                 yield Button("Fetch", id="git-fetch", compact=True)
                 yield Button("Pull (--ff-only)", id="git-pull", compact=True)
                 yield Button("Push", id="git-push", variant="primary", compact=True)
-                yield Button("Create PR…", id="git-pr-create", compact=True)
-                yield Button("PR Checks", id="git-pr-checks", compact=True)
-                yield Button("Terminal…", id="git-terminal", compact=True)
-            changes = OptionList(id="git-changes", markup=False)
-            changes.border_title = "Repository changes (Enter: diff · s: stage · u: unstage)"
-            changes.tooltip = _display(str(self._root))
-            yield changes
-            with Horizontal(id="git-stage-row"):
-                yield Button("Stage", id="git-stage", compact=True)
-                yield Button("Stage All", id="git-stage-all", compact=True,
-                             tooltip="Add saved project changes only; skip private and outside-project files")
-                yield Button("Unstage", id="git-unstage", compact=True)
-                yield Button("Unstage All", id="git-unstage-all", compact=True)
-                yield Button("Discard…", id="git-discard", variant="warning", compact=True)
-                yield Button("Staged Diff", id="git-staged-diff", compact=True)
-                yield Button("Refresh", id="git-refresh", compact=True)
-            with Horizontal(id="git-commit-row"):
-                yield Input(placeholder="Commit message (preserves real Git hooks & signing)", id="git-commit-message", compact=True)
-                yield Button("Commit", id="git-commit", variant="success", compact=True)
             with Horizontal(id="git-branch-row"):
                 yield Select([], prompt="Switch branch…", allow_blank=True, id="git-branch-select", compact=True)
                 yield Button("Switch", id="git-switch-branch", compact=True)
                 yield Input(placeholder="New branch name", id="git-branch-name", compact=True)
                 yield Button("Create and switch", id="git-create-branch", variant="primary", compact=True)
             with Horizontal(classes="dbt-buttons"):
+                yield Button("Create PR…", id="git-pr-create", compact=True)
+                yield Button("PR Checks", id="git-pr-checks", compact=True)
+                yield Button("Terminal…", id="git-terminal", compact=True)
                 yield Button("Close", id="git-close", compact=True)
             yield Static(id="dbt-message", markup=False)
 
@@ -299,27 +466,32 @@ class GitStatusScreen(DbtDialog):
         meta_widget.update(meta)
         meta_widget.tooltip = remote_url or _display(str(status.root))
 
-    def _update_draft_warning(self) -> None:
+    def _update_draft_warning(self, drafts: tuple[str, ...]) -> None:
         banner = self.query_one("#git-draft-warning", Static)
-        drafts = self._unsaved_drafts() if self._unsaved_drafts is not None else ()
-        if not drafts:
-            banner.display = False
-            banner.update("")
-            return
-        preview = ", ".join(_display(p) for p in drafts[:3])
-        extra = f" (+{len(drafts) - 3} more)" if len(drafts) > 3 else ""
-        banner.update(f"Unsaved editor draft(s) (Git stages saved files on disk): {preview}{extra}")
-        banner.display = True
+        notices = []
+        if drafts:
+            preview = ", ".join(_display(p) for p in drafts[:3])
+            extra = f" (+{len(drafts) - 3} more)" if len(drafts) > 3 else ""
+            notices.append(f"Unsaved drafts excluded. Stage all uses saved files on disk: {preview}{extra}")
+        if self._restricted:
+            notices.append("Protected or outside-project files staged. Review and unstage them before committing.")
+        if self.status and not self.status.ref:
+            notices.append("Detached HEAD. Switch to a branch before committing.")
+        banner.update("\n".join(notices))
+        banner.display = bool(notices)
 
     def _set_controls_enabled(self) -> None:
         status = self.status
         busy = self._busy
         unavailable = busy or status is None
         changes = status.changes if status else ()
-        staged_count = sum(c.staged for c in changes)
+        staged_count = self._staged.option_count
         conflicts = any(c.conflict for c in changes)
         can_stage_all = status and not conflicts and any(c.unstaged and status.project_file(c) for c in changes)
         selected = self._selected_change()
+        current = self._working.highlighted_option
+        can_stage = isinstance(current, GitOption) and current.actionable
+        can_commit = bool(status and status.ref and staged_count and not conflicts and not self._restricted)
         can_discard = bool(
             selected is not None
             and selected.xy != "??"
@@ -335,15 +507,15 @@ class GitStatusScreen(DbtDialog):
             ("#git-refresh", busy),
             ("#git-close", self._creating),
             ("#git-fetch", unavailable or not has_remote),
-            ("#git-pull", unavailable or not has_upstream or not (status and status.ref)),
-            ("#git-push", unavailable or not has_remote or not (status and status.ref)),
-            ("#git-stage", unavailable or not selected or not selected.unstaged or selected.conflict),
+            ("#git-pull", unavailable or not has_upstream or not (status and status.ref) or conflicts),
+            ("#git-push", unavailable or not has_remote or not (status and status.ref) or conflicts),
+            ("#git-stage", unavailable or not can_stage),
             ("#git-stage-all", unavailable or not can_stage_all),
-            ("#git-unstage", unavailable or not selected or not selected.staged),
+            ("#git-unstage", unavailable or not self._selected_change(staged=True)),
             ("#git-unstage-all", unavailable or not staged_count or conflicts),
             ("#git-discard", unavailable or not can_discard),
             ("#git-staged-diff", unavailable or not staged_count),
-            ("#git-commit", unavailable or not staged_count or conflicts),
+            ("#git-commit", unavailable or not can_commit),
             ("#git-pr-create", unavailable or not self._host_kind or not (status and status.ref)),
             ("#git-pr-checks", unavailable or not self._host_kind or not (status and status.ref)),
             ("#git-terminal", busy or self._open_terminal is None),
@@ -352,11 +524,10 @@ class GitStatusScreen(DbtDialog):
                 self.query_one(btn_id, Button).disabled = disabled
             except Exception:
                 pass
-        try:
-            push_btn = self.query_one("#git-push", Button)
-            push_btn.label = "Publish" if (status is not None and not status.upstream) else "Push"
-        except Exception:
-            pass
+        push_btn = self.query_one("#git-push", Button)
+        push_btn.display = bool(status and status.head != "(initial)" and has_remote
+                                and (not has_upstream or status.ahead != 0))
+        push_btn.label = (f"Push ({status.ahead})" if status and status.ahead else "Push") if has_upstream else "Publish"
         try:
             pr_tip = (
                 f"Create PR/MR via {self._host_kind}"
@@ -380,16 +551,37 @@ class GitStatusScreen(DbtDialog):
             pass
 
     def _show_status(self, status: GitStatus | None) -> None:
+        if self.status and status and (self.status.ref, self.status.worktree_id) != (status.ref, status.worktree_id):
+            self.query_one("#git-commit-message", Input).value = ""
         self.status = status
-        changes = self.query_one("#git-changes", OptionList)
-        prev_index = changes.highlighted
-        changes.clear_options()
+        changes = status.changes if status else ()
+        names = _short_paths(name for c in changes for name in (c.path, c.original) if name)
+        draft_paths = self._unsaved_drafts() if self._unsaved_drafts else ()
+        drafts = set(draft_paths)
+        self._restricted = any(c.staged and not status.project_file(c) for c in changes) if status else False
+        working = {c.path for c in changes if c.unstaged}
+        both = {c.path for c in changes if c.staged and c.path in working}
+        for listing in (self._working, self._staged):
+            listing.populate([
+                GitOption(status, c, names, staged=listing.staged, split=c.path in both, repository=True,
+                          draft=bool(drafts and status.project_path(c.path) in drafts))
+                for c in changes if status and (c.staged if listing.staged else c.unstaged)
+            ])
+        staged = self._staged.option_count
+        self.query_one("#git-change-count", Static).update(f"Changes {self._working.option_count}")
+        self.query_one("#git-staged-count", Static).update(f"Staged {staged}")
+        self.query_one("#git-staged-row").display = self.query_one("#git-commit-row").display = bool(staged)
+        self.query_one("#git-commit", Button).label = _commit_label(staged)
+        self._path.display = bool(changes)
         if status is None:
             summary = "Git · Status unavailable"
             self.query_one("#git-meta", Static).update("")
         else:
             n = len(status.changes)
-            staged = sum(c.staged for c in status.changes)
+            if self._working.has_focus and not self._working.display and staged:
+                self._staged.focus()
+            elif self._staged.has_focus and not staged and self._working.display:
+                self._working.focus()
             conflicts = sum(c.conflict for c in status.changes)
             if conflicts:
                 state = f"Conflicts · {conflicts} unmerged path{'s' if conflicts != 1 else ''}"
@@ -399,12 +591,9 @@ class GitStatusScreen(DbtDialog):
                 state = f"Dirty · {n} changed path{'s' if n != 1 else ''}" + (f" ({staged} staged)" if staged else "")
             else:
                 state = "Clean · No changes"
-            summary = f"Git · {status.branch} · {state}"
-            changes.add_options(_change_label(change) for change in status.changes)
-            if changes.option_count:
-                changes.highlighted = min(prev_index or 0, changes.option_count - 1)
+            summary = f"Git · {_display(status.branch)} · {state}"
         self.query_one("#git-summary", Static).update(summary)
-        self._update_draft_warning()
+        self._update_draft_warning(draft_paths)
         self._update_remote_select()
         if status is not None:
             self._update_meta_line(status)
@@ -508,46 +697,70 @@ class GitStatusScreen(DbtDialog):
             if trigger_reconcile and status is not None and self._reconcile is not None:
                 self._reconcile(status.root, True)
 
-    def _selected_change(self) -> GitChange | None:
-        status = self.status
-        changes = self.query_one("#git-changes", OptionList)
-        idx = changes.highlighted
-        if status is None or idx is None or not 0 <= idx < len(status.changes):
-            return None
-        return status.changes[idx]
+    def _selected_change(self, *, staged: bool = False) -> GitChange | None:
+        option = (self._staged if staged else self._working).highlighted_option
+        return option.change if isinstance(option, GitOption) else None
 
     @on(Button.Pressed, "#git-refresh")
     def action_refresh_status(self) -> None:
         self._start("Reading Git status…", self._reload)
 
     @on(OptionList.OptionSelected, "#git-changes")
+    @on(OptionList.OptionSelected, "#git-staged")
     def _preview(self, event: OptionList.OptionSelected) -> None:
         status = self.status
-        if status is None or not 0 <= event.option_index < len(status.changes):
+        option = event.option
+        if (status is None or option is not event.option_list.highlighted_option
+                or not isinstance(option, GitOption) or not option.change):
             return
-        change = status.changes[event.option_index]
+        change = option.change
+        staged = event.option_list is self._staged
 
         async def show_diff() -> None:
-            diff = await asyncio.to_thread(git_change_diff, self.home, status, change)
+            if staged:
+                diff = await asyncio.to_thread(git_staged_diff, self.home, status, change.path)
+                title = f"{_STAGED_TITLE} · {_display(change.path)}"
+            else:
+                from .diff_view import label_git_layers
+
+                diff = label_git_layers(await asyncio.to_thread(git_change_diff, self.home, status, change))
+                title = _display(change.path)
             if self._active():
                 self._message("")
-                self.app.push_screen(DbtDiffScreen(_display(change.path), diff))
+                self.app.push_screen(DbtDiffScreen(title, diff))
 
         self._start("Reading saved changes…", show_diff)
 
     @on(OptionList.OptionHighlighted, "#git-changes")
+    @on(OptionList.OptionHighlighted, "#git-staged")
     def _change_highlighted(self) -> None:
         self._set_controls_enabled()
+
+    @on(GitPathList.StageRequested)
+    def _stage_requested(self, event: GitPathList.StageRequested) -> None:
+        event.stop()
+        listing = event.listing
+        if self._busy or event.option not in listing.options:
+            return
+        listing.highlighted = listing.options.index(event.option)
+        if listing.staged:
+            self.action_unstage_selected()
+        else:
+            self.action_stage_selected()
 
     @on(Button.Pressed, "#git-stage")
     def action_stage_selected(self) -> None:
         status = self.status
+        option = self._working.highlighted_option
         change = self._selected_change()
-        if status is None or change is None or self._busy or not self._active():
+        if (status is None or change is None or self._busy or not self._active()
+                or not isinstance(option, GitOption) or not option.actionable
+                or (self._staged.has_focus and self._selected_change(staged=True) != change)
+                or (self._unsaved_drafts and status.project_path(change.path) in self._unsaved_drafts())):
             return
 
         async def do_stage() -> None:
-            result = await asyncio.to_thread(git_stage_path, self.home, status, change.path)
+            result = await asyncio.to_thread(git_stage_path, self.home, status, change.path, project_only=True)
             if self._active():
                 await self._reload(result.message, trigger_reconcile=result.ok)
 
@@ -569,8 +782,9 @@ class GitStatusScreen(DbtDialog):
     @on(Button.Pressed, "#git-unstage")
     def action_unstage_selected(self) -> None:
         status = self.status
-        change = self._selected_change()
-        if status is None or change is None or self._busy or not self._active():
+        change = self._selected_change(staged=True)
+        if (status is None or change is None or self._busy or not self._active()
+                or (self._working.has_focus and self._selected_change() != change)):
             return
 
         async def do_unstage() -> None:
@@ -623,7 +837,7 @@ class GitStatusScreen(DbtDialog):
             patch = await asyncio.to_thread(git_staged_diff, self.home, status)
             if self._active():
                 self._message("")
-                self.app.push_screen(DbtDiffScreen("Staged diff", patch))
+                self.app.push_screen(DbtDiffScreen(_STAGED_TITLE, patch))
 
         self._start("Reading staged diff…", show_staged)
 
@@ -631,7 +845,7 @@ class GitStatusScreen(DbtDialog):
     @on(Button.Pressed, "#git-commit")
     def _commit(self) -> None:
         status = self.status
-        if status is None or self._busy or not self._active():
+        if status is None or self._busy or not self._active() or self.query_one("#git-commit", Button).disabled:
             return
         field = self.query_one("#git-commit-message", Input)
         message = field.value.strip()

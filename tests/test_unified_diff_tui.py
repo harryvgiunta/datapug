@@ -92,7 +92,9 @@ def test_ai_review_lock_blocks_typing_revert_preserves_human_edits_and_accept_tr
             assert "AI Review" in app.editor.diff_lock_reason
             bar = app.query_one(UnifiedDiffBar)
             assert bar.display
-            assert "AI REVIEW" in str(bar.query_one("#diff-mode-badge", Static).content)
+            assert "ON DISK · REVIEW LOCK" in str(bar.query_one("#diff-mode-badge", Static).content)
+            assert "Before AI → working tree" in str(bar.query_one("#diff-mode-badge", Static).content)
+            assert "does not stage" in str(bar.query_one("#diff-keep-hint", Static).content)
             rendered = "\n".join(_rendered_lines(app.editor))
             assert "amount," in rendered and "amount_cents" in rendered
 
@@ -103,7 +105,7 @@ def test_ai_review_lock_blocks_typing_revert_preserves_human_edits_and_accept_tr
             await pilot.pause()
             assert app.editor.text == ai_sql
             status_text = str(app.query_one("#status", Static).content)
-            assert "Accept or Revert" in status_text
+            assert "Keep or Revert" in status_text
 
             # 3) Follow Up populates AI composer with hunk + prompt context while keeping ai-base fixed!
             base_before = mgr.shadow.ai_base_commit()
@@ -170,8 +172,14 @@ def test_revert_hunk_new_file_and_non_git_workspace_in_tui(tmp_path):
             await pilot.pause()
             assert app.editor.text == "select 2 as id\n"
 
-            # Revert All restores orders.sql, deletes AI-created fresh.sql, restores AI-deleted old.sql!
-            await pilot.click("#diff-revert-all")
+            # Backing out of the group must not change any files or unlock review.
+            assert "3 files" in str(app.query_one("#diff-bulk", Button).label)
+            assert await pilot.click("#diff-bulk")
+            await pilot.press("escape")
+            assert not app.query_one("#diff-bulk-row").display
+            assert model.read_text() == "select 2 as id\n" and app.editor.diff_lock_reason
+            assert await pilot.click("#diff-bulk")
+            assert await pilot.click("#diff-revert-all")
             await pilot.pause()
             assert model.read_text(encoding="utf-8") == orig_sql
             assert app.editor.text == orig_sql
@@ -201,6 +209,8 @@ def test_external_edit_revert_requires_current_confirmation(tmp_path, action):
             app.diff_controller.finish_ai_write(str(repo), [name])
             await pilot.pause()
             path.write_bytes(b'select 3\n')
+            if action == 'revert-all':
+                assert await pilot.click('#diff-bulk')
             assert await pilot.click('#diff-' + action)
             await pilot.pause()
             assert isinstance(app.screen, RevertConflictScreen)
@@ -210,6 +220,8 @@ def test_external_edit_revert_requires_current_confirmation(tmp_path, action):
             await pilot.pause()
             assert path.read_bytes() == b'select 3\n' and app.editor.diff_lock_reason
 
+            if action == 'revert-all':
+                assert await pilot.click('#diff-bulk')
             assert await pilot.click('#diff-' + action)
             await pilot.pause()
             path.write_bytes(b'select 4\n')
@@ -217,6 +229,8 @@ def test_external_edit_revert_requires_current_confirmation(tmp_path, action):
             await pilot.pause()
             assert path.read_bytes() == b'select 4\n' and app.editor.diff_lock_reason
 
+            if action == 'revert-all':
+                assert await pilot.click('#diff-bulk')
             assert await pilot.click('#diff-' + action)
             await pilot.pause()
             assert await pilot.click('#revert-confirm')
@@ -1153,3 +1167,38 @@ def test_backslash_commands_with_git_diff_leave_no_command_in_draft_or_file(tmp_
 
 
 
+
+
+def test_queued_revert_never_follows_a_different_locked_file(tmp_path):
+    repo = _make_dbt_repo(tmp_path / "shop")
+    first, second = "models/staging/stg_orders.sql", "models/marts/dim_rollup.sql"
+
+    async def scenario():
+        app = _app_for_project(tmp_path, repo)
+        async with app.run_test(size=(150, 50)) as pilot:
+            await pilot.pause()
+            controller = app.diff_controller
+            controller.capture_before_ai(str(repo), (first, second))
+            for path in (first, second):
+                (repo / path).write_bytes(b"select 88 as order_id\n")
+            controller.finish_ai_write(str(repo), (first, second))
+            app.open_dbt_file(str(repo), first)
+            await pilot.pause()
+            button = app.query_one("#diff-revert-hunk", Button)
+            assert button.is_on_screen
+            button.press()
+            app.open_dbt_file(str(repo), second)
+            await pilot.pause()
+            assert app._dbt_file["path"] == second
+            assert controller.active_manager().locked_ai_paths() == {first, second}
+            assert all((repo / path).read_bytes() == b"select 88 as order_id\n" for path in (first, second))
+
+            # Keep must not silently resolve a newer version than the one shown.
+            (repo / second).write_bytes(b"select 99 as order_id\n")
+            app.query_one("#diff-accept-hunk", Button).press()
+            await pilot.pause()
+            assert controller.active_manager().is_locked(second)
+            assert app.query_one("#diff-external-warning").is_on_screen
+            assert (repo / second).read_bytes() == b"select 99 as order_id\n"
+
+    asyncio.run(scenario())

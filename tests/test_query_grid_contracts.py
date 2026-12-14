@@ -7,7 +7,7 @@ import io
 from threading import Event
 
 import pytest
-from textual.widgets import Button, Input, Select, Static, Tab, TabbedContent
+from textual.widgets import Button, Input, RadioButton, Select, Static, Tab, TabbedContent
 
 from datapug.tui.app import DataPugApp
 from datapug.tui.results import ExportModal, ResultsTable
@@ -127,7 +127,7 @@ async def test_catalog_refresh_does_not_mark_the_editor_query_as_running(parquet
             status = app.query_one("#status", Static).render_line(0).text
             assert "Schema refresh" in status and "Running query" not in status
             assert app.query_one("#file-mark", Static).render_line(0).text.strip() == "▤"
-            assert app.query_one("#output-controls .pane-title", Static).render_line(0).text.strip() == "Output"
+            assert app.query_one("#output-controls .pane-title", Static).render_line(0).text.strip().startswith("Output")
         await finish(app, pilot)
         assert "Schema refreshed" in content(app, "#status")
 
@@ -226,6 +226,9 @@ async def test_late_page_cannot_replace_closed_or_frozen_result(d1_source, d1_ha
         if mutation == "pin":
             assert tabs.get_tab(tabs.active).label_text == "Results 2 ◆"
             assert table.raw_rows == ((1,),) and not app.query_one("#result-pager").display
+            await pilot.click("#results-export")
+            assert not list(app.screen.query("#export-full"))
+            await pilot.press("escape")
         else:
             assert table not in tabs.query(ResultsTable)
             assert [tab.label_text for tab in tabs.query(Tab) if tab.display and tab.label_text.startswith("Results")] == ["Results 1"]
@@ -245,6 +248,7 @@ async def test_copy_live_result_error_then_clear_without_reusing_old_diagnostic(
         grid = app.query_one("#results-table", ResultsTable)
         error = content(app, "#results-error")
         assert not grid.row_count and "Invalid input" in error and rejected not in error
+        assert not app.query_one("#results-pin").is_on_screen and not app.query_one("#results-export").is_on_screen
         await pilot.click("#results-copy")
         assert app.clipboard == error
 
@@ -264,12 +268,15 @@ async def test_copy_live_result_error_then_clear_without_reusing_old_diagnostic(
         await pilot.press("f5")
         await finish(app, pilot)
         assert grid.raw_columns == ("n",) and not grid.row_count
-        await pilot.click("#results-copy")
+        assert app.query_one("#results-export").is_on_screen and not app.query_one("#results-copy").is_on_screen
+        assert not app.query_one("#result-pager").is_on_screen
+        grid.focus()
+        await pilot.press("ctrl+c")
         assert app.clipboard == "keep clipboard"
 
 
 @async_test
-async def test_copy_statement_error_stays_with_pinned_tab_after_new_run(parquet_source):
+async def test_statement_error_copy_is_tab_local_and_only_rows_can_be_pinned(parquet_source):
     app = DataPugApp(Session({parquet_source.id: parquet_source}))
     async with app.run_test(size=(130, 45)) as pilot:
         app.editor.load_text("SELECT 41; SELECT missing_column FROM data")
@@ -284,14 +291,10 @@ async def test_copy_statement_error_stays_with_pinned_tab_after_new_run(parquet_
         grid.focus()
         await pilot.press("ctrl+c")
         assert app.clipboard == error
-        await pilot.click("#results-pin")
-
-        app.editor.load_text("SELECT 42")
-        await pilot.press("f5")
-        await finish(app, pilot)
-        assert tabs.active == "tab-results" and not content(app, "#results-error")
+        assert not app.query_one("#results-pin").is_on_screen and not app.query_one("#results-export").is_on_screen
+        await pilot.click(tabs.get_tab("tab-results"))
         await pilot.click("#results-copy")
-        assert app.clipboard == "42"
+        assert app.clipboard == "41"
         await pilot.click(tabs.get_tab(failed))
         grid.focus()
         await pilot.press("super+c")
@@ -299,6 +302,19 @@ async def test_copy_statement_error_stays_with_pinned_tab_after_new_run(parquet_
         app.copy_to_clipboard("replace me")
         await pilot.click("#results-copy")
         assert app.clipboard == error
+        await pilot.click(tabs.get_tab("tab-results"))
+        await pilot.click("#results-pin")
+        pinned = tabs.active
+
+        app.editor.load_text("SELECT 42")
+        await pilot.press("f5")
+        await finish(app, pilot)
+        assert tabs.active == "tab-results" and not content(app, "#results-error")
+        await pilot.click("#results-copy")
+        assert app.clipboard == "42"
+        await pilot.click(tabs.get_tab(pinned))
+        await pilot.click("#results-copy")
+        assert app.clipboard == "41"
 
 
 @async_test
@@ -434,8 +450,9 @@ async def test_postgres_zero_column_one_row_is_not_the_previous_buffer(postgres_
         assert "FETCH 1" in content(app, "#results-status")
         assert not grid.ordered_columns and not grid.raw_rows
         app.copy_to_clipboard("keep clipboard")
-        await pilot.click("#results-copy")
-        await pilot.click("#results-export")
+        assert not any(app.query_one("#results-" + key).is_on_screen for key in ("copy", "pin", "export"))
+        grid.action_copy_selection()
+        grid.action_export()
         assert app.clipboard == "keep clipboard" and not isinstance(app.screen, ExportModal)
 
 
@@ -445,6 +462,7 @@ async def test_export_command_requires_a_result_and_never_runs_editor_text(tmp_p
     app = DataPugApp(session)
     async with app.run_test(size=(130, 45)) as pilot:
         workspace = app.screen
+        assert not any(app.query_one("#results-" + key).is_on_screen for key in ("copy", "pin", "export"))
         accept = session.completion_keys["completion_accept"]
         await pilot.press("backslash", *"export", accept)
         assert app.screen is workspace and app.editor.text == "" and not session.history
@@ -483,27 +501,63 @@ async def test_full_export_rejected_while_another_query_owns_the_connection(tmp_
     session.update_settings(default_rows=1)
     app = DataPugApp(session)
     async with app.run_test(size=(130, 45)) as pilot:
-        sql = "SELECT id FROM records ORDER BY id"
+        sql = "SELECT id, label FROM records ORDER BY id"
         app.editor.load_text(sql)
         await pilot.press("f5")
         await finish(app, pilot)
+        grid = app.query_one("#results-table", ResultsTable)
+        grid.focus()
+        await pilot.press("right", "ctrl+space")
+        app.editor.focus()
         pending = "SELECT query_gate(55) AS n"
         app.editor.load_text(pending)
         with gate:
             await pilot.press("ctrl+shift+f5")
             await gate.wait()
+            await pilot.click("#results-copy")
+            assert app.clipboard == "alpha"
             await pilot.click("#results-export")
             modal = app.screen
             target = tmp_path / "busy.csv"
             modal.query_one("#export-path", Input).value = str(target)
-            modal.query_one("#export-scope", Select).value = "full"
+            assert modal.query_one("#export-cells", RadioButton).value
+            assert not list(modal.query("#export-full"))
             requests = len(d1_harness.requests)
             await pilot.click("#export-save")
+            # Wait only for export; the query must still own its connection.
+            await app.workers.wait_for_complete(w for w in app.workers if w.name == "Export CSV")
             await pilot.pause()
-            assert app.screen is modal and "Query running" in str(modal.query_one("#export-message", Static).content)
-            assert not target.exists() and len(d1_harness.requests) == requests
-            await pilot.press("escape")
+            assert app.screen is not modal and session.busy
+            with target.open(encoding="utf-8", newline="") as stream:
+                assert list(csv.reader(stream)) == [["label"], ["alpha"]]
+            assert len(d1_harness.requests) == requests
             assert [entry.doc for entry in session.history] == [sql]
         await finish(app, pilot)
         assert app.query_one("#results-table", ResultsTable).raw_rows == ((55,),)
         assert [entry.doc for entry in session.history] == [pending, sql]
+
+
+@async_test
+async def test_transaction_opened_after_full_scope_selection_blocks_rerun(tmp_path, postgres_source):
+    app = DataPugApp(Session({postgres_source.id: postgres_source}))
+    async with app.run_test(size=(120, 40)) as pilot:
+        app.editor.load_text("SELECT 17 AS n")
+        await pilot.press("f5")
+        await finish(app, pilot)
+        await pilot.click("#results-export")
+        destination = tmp_path / "transaction.csv"
+        app.screen.query_one("#export-path", Input).value = str(destination)
+        await pilot.click("#export-full")
+        postgres_source.con.execute("BEGIN")
+        try:
+            await pilot.click("#export-save")
+            await finish(app, pilot)
+            assert "outside a transaction" in content(app.screen, "#export-message")
+            assert app.session.tx_state().open and not destination.exists()
+            await pilot.press("escape")
+            await pilot.click("#results-export")
+            assert not list(app.screen.query("#export-full"))
+            assert app.screen.query_one("#export-all", RadioButton).value
+            await pilot.press("escape")
+        finally:
+            postgres_source.con.execute("ROLLBACK")

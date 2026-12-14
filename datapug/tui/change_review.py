@@ -122,12 +122,12 @@ class ChangeReview(Vertical):
             self._render_list()
 
     def _label(self, item: _Item) -> Text:
-        label = Text(_display(item.path))
+        label = Text("Not written · " if item.proposal else "On disk · ",
+                     style="bold cyan" if item.proposal else "bold yellow")
+        label.append(_display(item.path), style="default")
         if item.proposal:
             chat = self.ide.ai_chats.chats[item.proposal.chat_id]
             label.append(f" · {chat.title}", style="dim")
-        else:
-            label.append(" · AI review", style="bold yellow")
         return label
 
     def _render_list(self) -> None:
@@ -159,7 +159,9 @@ class ChangeReview(Vertical):
         self.git.display = mode == DiffMode.GIT_DIFF
         if mode == DiffMode.GIT_DIFF:
             self.ide.git_badge.request_status()
-        if mode is not None:
+            # A draft may have changed since the last status refresh without changing any Git bytes.
+            self.sync(self.ide.model_badges)
+        elif mode is not None:
             self._render_list()
 
     def _selected(self) -> _Item | None:
@@ -205,8 +207,11 @@ class ChangeReview(Vertical):
                 return
             if not manager or item.path not in manager.locked_ai_paths():
                 return
+            # A partially applied file can have two rows. Only the chosen
+            # comparison may offer actions, even when the page is already open.
+            ide.pending_edits.show_written(item.path)
         elif item.change:
-            if not item.path or (manager and manager.mode == DiffMode.BRANCH_COMPARE):
+            if not item.path or (manager and manager.mode != DiffMode.GIT_DIFF):
                 self._show_diff()
                 return
             try:
@@ -217,6 +222,8 @@ class ChangeReview(Vertical):
             except (DbtError, OSError):
                 self._show_diff()
                 return
+        if self._mode == DiffMode.GIT_DIFF:
+            ide.pending_edits.show_written(item.path)
         if self._mode == DiffMode.GIT_DIFF and manager and not ide.diff_controller.is_git_diff_wanted():
             ide.diff_controller.toggle_git_diff()
         ide.open_dbt_file(ide._dbt_home, item.path)
@@ -237,7 +244,9 @@ class ChangeReview(Vertical):
                     self.ide.git_badge.request_status()
                 return
             if self._current() and status == self._status and item == self._selected():
-                self.ide.push_screen(DbtDiffScreen(_display(change.path), diff))
+                from .diff_view import label_git_layers
+
+                self.ide.push_screen(DbtDiffScreen(_display(change.path), label_git_layers(diff)))
 
         self.run_worker(preview(), group="review-diff", exclusive=True)
 

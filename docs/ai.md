@@ -30,7 +30,7 @@ Choose **Settings → AI: Runtime & Sandbox → Workspace execution mode** per w
 
 | Execution tier | Default | What it allows |
 | --- | --- | --- |
-| **Confined overlay (no shell)** | Default | Full multi-file read/search/edit/create authoring over the authorized dbt project and virtual SQL/function drafts with **zero Docker dependency** and **no shell execution**. No host files change before explicit Apply. |
+| **Confined overlay (no shell)** | Default | Full multi-file read/search/edit/create authoring over the authorized dbt project and virtual SQL/function drafts with **zero Docker dependency** and **no shell execution**. Proposed edits stay in the overlay until Apply, including optional auto-apply for eligible visible edits. |
 | **Container sandbox** | Opt-in | Adds isolated shell/script execution inside a Docker/Podman container worker over the staged overlay (default-deny network, CPU/RAM/timeout bounds). Missing Docker never silently falls back to host execution. |
 | **Trusted host** | Explicit opt-in | Runs host commands directly with local account rights (provider API keys stay scrubbed via the loopback forwarder). Clearly badged as uncontained; may modify files outside Apply. |
 
@@ -38,16 +38,16 @@ Missing or incompatible `omp` disables OMP agent chat only—native SQL, dbt run
 
 ## Ask about a page, dbt project, or local function
 
-1. Open a SQL query, dbt model, or local function draft and press **Ctrl+J** (or **Ask AI**). Check the active model, execution tier badge, and target in the chat header. Offline/disconnected authoring works without a live database; unknown schema remains explicitly unknown.
-2. Send follow-up instructions while a turn is running to steer immediately (`abort_and_prompt`), or press **Cancel** to stop cleanly while preserving already-staged overlay changes. Multiple chats run independently across tabs and sources.
-3. Review staged changes inline in the editor (`−` removals, `+` additions, hunk-by-hunk **Apply**, file-header **Apply All**, or bundle **Apply**). Applying writes files only—it never executes SQL or dbt unless explicitly authorized.
+1. Open a SQL query, dbt model, or local function draft and press **Ctrl+J** (or **Ask AI**). Check the model, provider, attached context and execution tier above the transcript. **More → Settings** opens provider setup. Offline/disconnected authoring works without a live database; unknown schema remains explicitly unknown.
+2. Press **Enter** to send, **Shift+Enter** for a new line. During a turn, **Steer** interrupts it with your follow-up. **Cancel** stops work without undoing earlier actions. If you cancel a follow-up, the previous proposal returns for review, not automatic approval. Answer clarification or approval prompts in place of the composer. Use **Attach** in a dbt project to review evidence before sharing it instead of normal chat context.
+3. Under **Review proposed files**, choose a file to inspect its edits. **Not written** refers to the remaining proposal, not earlier writes. Apply individual edits in the editor or use the scoped **Apply** in chat for the remaining bundle. Query drafts are separate from project files. Applying does not run the proposed SQL. If authorized dbt hooks are shown, the final Apply can run them in the listed order, including after auto-apply. Trusted host commands can change files independently of Apply.
 4. When Git is unavailable for ShadowGit AI Review, DataPug captures an atomic pre-write **PublicationJournal** before writing host files (refusing publication if rollback capture fails), so AI edits can be rolled back without clobbering later manual user edits.
 
 Reopening a workspace restores pending edits for review, including the remaining changes after a partial **Apply**. Select the original chat to see its proposed files. DataPug checks the original draft, project files and settings before offering **Apply** again. It never auto-applies restored edits or resumes the AI request.
 
-If you applied changes but haven’t accepted or reverted them, choose **Resume AI Review** to open the first outstanding change on disk. You can review it while the saved connection reconnects. **Discard Baseline** keeps the files as they are and removes the comparison.
+Choose **Resume AI Review** to review changes already on disk. **Keep edit** resolves a review decision; it doesn't stage anything in Git. **Revert edit** changes the file. The bulk menu shows how many files its actions affect. Ending review while keeping files removes the comparison, not the edits.
 
-If a file changes outside DataPug during AI Review, **Revert All** waits for confirmation before changing any file. **Revert Hunk** also asks before discarding edits in that file. Choose **Cancel** or press **Esc** to keep the files and continue reviewing. **Revert Anyway** can discard external edits, including deleting a file added during review. If the files change again, review them before retrying. Files you [deleted after the AI write](dbt-files.md#delete-a-model) stay deleted.
+If a file changes outside DataPug during AI Review, reverting an edit or a group of files requires confirmation. Choose **Cancel** or press **Esc** to keep the files and continue reviewing. **Revert Anyway** can discard external edits, including deleting a file added during review. If the files change again, review them before retrying. Files you [deleted after the AI write](dbt-files.md#delete-a-model) stay deleted.
 
 ### Structured questions and approvals
 
@@ -96,6 +96,8 @@ Small single-shot utilities bypass OMP and use DataPug's minimal stateless HTTP 
 
 ## Per-chat model, effort, and usage
 
-Use **Model** and **Effort** in the chat bar to override the provider/model or unified reasoning effort (`off`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`, `auto`) for subsequent turns in that conversation. Switching providers uses the selected provider’s endpoint and credentials even when both providers offer the same model ID.
+Select the model above the conversation or choose **More → Effort** to override the provider/model or unified reasoning effort (`off`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`, `auto`) for subsequent turns in that conversation. Switching providers uses the selected provider’s endpoint and credentials even when both providers offer the same model ID.
+
+Use **+** to start a new chat. **More** also opens **History**, **Usage**, **Logs**, and **Open dbt model as context** when a project is available. Tab to **More** and press **Enter**, then use the arrow keys and **Enter** to choose, or **Esc** to go back.
 
 Closing a tab keeps its draft and transcript; permanently deleting a chat removes its persisted transcript, OMP session artifacts, and overlay checkpoints. Startup restores interrupted tasks as interrupted and never auto-resumes provider or SQL requests.

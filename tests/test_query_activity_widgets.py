@@ -19,7 +19,6 @@ class ActivityApp(App):
     def compose(self) -> ComposeResult:
         with QueryToolbar(id="query-toolbar"):
             with Horizontal(id="run-tools"):
-                yield Button("+", id="toolbar-new-query", compact=True)
                 split = RunSplitButton("Run choices")
                 split.main.disabled = split.arrow.disabled = True
                 yield split

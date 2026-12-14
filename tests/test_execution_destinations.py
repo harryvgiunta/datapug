@@ -562,7 +562,8 @@ async def test_independent_protections_block_dispatch_and_follow_target_override
         assert await pilot.click("#dest-save")
         await pilot.pause()
         native = app.query_one("#native-destination", Static)
-        assert native.display and "PROTECTED" in str(native.content) and "READ ONLY" in str(native.content)
+        assert "READ ONLY" not in str(native.content) and "TX idle" not in str(native.content)
+        assert "PROTECTED READ ONLY" in str(app.query_one("#run-query").tooltip)
         assert app.query_one(RunSplitButton).selection == "sql"
         assert "PROTECTED" not in str(app.query_one("#dbt-destination").content)
         app.editor.load_text("delete from orders")

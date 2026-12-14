@@ -8,7 +8,9 @@ from typing import TYPE_CHECKING, Literal
 from textual import events
 from textual.message import Message
 from textual.widget import Widget
-from textual.widgets import TabbedContent
+from textual.widgets import Button, TabbedContent
+
+from .query_toolbar import shortcut
 
 if TYPE_CHECKING:
     from .app import DataPugApp
@@ -21,6 +23,7 @@ class WorkspaceLayout:
         self.app = app
         self._drawer = False
         self._output = False
+        self._editor_only = False
         self._source = ""
         self._drawer_focus: Widget | None = None
 
@@ -35,7 +38,7 @@ class WorkspaceLayout:
         compact = self.compact
         if self._source != app._workspace_key:
             self._source = app._workspace_key
-            self._drawer = self._output = False
+            self._drawer = self._output = self._editor_only = False
             self._drawer_focus = None
         explorer = app.query_one("#explorer-slot")
         editor = app.query_one("#editor-slot")
@@ -47,6 +50,7 @@ class WorkspaceLayout:
             self._output = False
         if not compact:
             self._drawer = False
+            self._editor_only = False
             self._drawer_focus = None
         elif not body.has_class("compact-workspace"):
             # On shrink keep the focused surface, not an old compact layout.
@@ -71,13 +75,28 @@ class WorkspaceLayout:
         app.query_one("#show-explorer").display = not explorer.display
         app.query_one("#explorer-splitter").display = explorer.display and not compact
         app.query_one("#work-bench").display = not compact or not (self._drawer or sidebar)
-        app.query_one("#compact-dbt-target").display = bool(compact and (self._drawer or sidebar)
-                                                         and app.session.dbt_enabled and app.session.dbt_project_dir)
+        app.query_one("#compact-dbt-target").display = bool(
+            (compact and (self._drawer or sidebar or self._output) or not app.query_one("#run-tools").display)
+            and not app.function_mode and app.session.dbt_enabled and app.session.dbt_project_dir)
         editor.display = not compact or not self._output
-        split = not compact or self._fits_split_output()
+        fits = self._fits_split_output()
+        split = not compact or (fits and not self._editor_only)
         output.display = available and (split or self._output)
         handle.display = output.display
         editor_hidden = compact and not (editor.display and app.query_one("#work-bench").display)
+        app.query_one("#editor-context").set_class(self._output and compact, "output-active")
+        native = app.query_one("#native-destination")
+        native.set_class((editor_hidden or not app.query_one("#run-tools").display) and app.size.height > 12,
+                         "context-only")
+        focus = app.query_one("#compact-focus", Button)
+        focus.display = compact and available and fits and not editor_hidden and app.size.width >= 52
+        focus.label = "Split" if self._editor_only else "Focus"
+        surface = app.query_one("#compact-surface", Button)
+        surface.display = compact and available and not self._drawer and not sidebar
+        if surface.display:
+            destination = "Editor" if self._output else "Results"
+            surface.label = f"{shortcut(app, 'workspace_surface')} {destination}"
+            surface.tooltip = f"{shortcut(app, 'workspace_drawer')} Explorer · {shortcut(app, 'runs')} Runs"
         # Keep both the column header and a data row above the horizontal scrollbar.
         short_output = compact and self._output and not self._drawer and not sidebar and app.size.height <= 12
         body.set_class(short_output and not app.session.dbt_enabled, "short-native-output")
@@ -182,6 +201,7 @@ class WorkspaceLayout:
     def reveal_editor_for_resize(self) -> bool:
         if not self.can_split_output():
             return False
+        self._editor_only = False
         self._output = False
         self.apply()
         return True
@@ -210,6 +230,11 @@ class WorkspaceLayout:
             self._drawer_focus = None
             self._drawer = self._output = False
             self.apply()
+
+    def toggle_editor_focus(self) -> None:
+        if self.compact and self._fits_split_output():
+            self._editor_only = not self._editor_only
+            self.app._focus_editor()
 
     def toggle_surface(self) -> None:
         app = self.app

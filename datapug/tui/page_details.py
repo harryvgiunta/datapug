@@ -352,14 +352,6 @@ class PageDetails(Vertical):
         busy = bg_busy or fg_busy
         self.query_one("#page-details-generate", Button).disabled = busy
         self.query_one("#page-details-cancel", Button).display = busy
-        try:
-            toolbar_btn = self.ide.query_one("#page-doc-ai", Button)
-        except Exception:
-            return
-        toolbar_btn.disabled = busy
-        label = "AI…" if busy else "AI Doc"
-        if str(toolbar_btn.label) != label:
-            toolbar_btn.label = label
 
     def _fill(self, title: str, description: str) -> None:
         with self.prevent(Input.Changed, TextArea.Changed):

@@ -42,7 +42,7 @@ Project compilation can evaluate macros on the target, but it doesn't run or bui
 
 ## Run a model with dbt
 
-1. Click the arrow beside **Run** or press **Alt+R** to choose a model scope, **Build model and tests**, or **Test model**. Choosing an action starts it immediately and makes it the main button’s next action on this page. If no model is open, choose one in the right sidebar to start it.
+1. Click the execution arrow or press **Alt+R**. Choose **Build model and tests**, **Run dbt model** or **Test model**. Choose **Other model scopes** for dependencies or full refresh, or **Project operations** for project commands. Type to filter across all groups. Choosing an action invokes it immediately and sets the repeat button for this page. If a model picker or review opens, finish it before execution. Hover over the repeat button for the command and shortcut.
 2. On a saved SQLite singular test, **Build & test** builds its upstream models and runs that test. **Test file** runs only the test against the existing models. Both use the displayed dbt target, not the native connection. Either can execute project hooks or store failures.
 3. **Runs** opens automatically. Each node has one row that updates as it runs, passes, fails, or skips. Switching to **Conversations** or closing the sidebar leaves dbt running. **Cancel** stops the active run; changes already committed to the warehouse may remain.
 
@@ -63,7 +63,7 @@ DataPug checks the saved file, project, target, and execution protection before 
 
 ### Read a run report
 
-Open **Runs** with **Alt+3**, `\dbt-report`, or `\dbt-results`. Select a previous run from the **Run:** dropdown. **Ctrl+click** a node, or select it and press **Enter**, to open its verified local file and line. A plain click only selects it. Changed or missing files are not opened.
+Open **Runs** with **Alt+3**, `\dbt-report`, or `\dbt-results`. Select a previous run from the **Run:** dropdown. Click a failure to inspect its details. **Enter** opens the verified local definition. **Ctrl+click** opens a failed test's executed SQL without running it, or opens the definition for other nodes. Changed or missing definitions are not opened.
 
 The startup messages stay at the top while nodes and diagnostics scroll below. **Elapsed** is wall-clock time for the whole run. Each finished node shows its dbt execution time and the number of rows its adapter reported affecting. **Rows reported** adds the available counts; it is not a table size. A dash means no value was reported, and `0` means zero. DataPug does not query tables to fill in missing counts.
 
@@ -74,7 +74,7 @@ Completed, failed, and cancelled runs keep their classified output across restar
 To use a different output for just this selection, press **Alt+E**, highlight the output, then choose **Use once in Run selection…**. The selection form shows that destination. Your workspace target and native SQL connection don't change.
 
 1. On a fresh checkout with package dependencies, choose **dbt → Files → Actions → Install dbt Packages (deps)**. Review the package directory before dbt downloads or replaces dependencies. This doesn't require a database profile.
-2. Choose **Run → Run dbt selection…**, **Custom…** in Runs, or `\dbt-selection`. In the right panel choose run, build, or test under **Command**. Enter a name from `selectors.yml` in **Named selector**, or leave it blank and use **Select** and **Exclude**. For example, select `state:modified+` and exclude `tag:slow`.
+2. Choose **Alt+R → Choose dbt resources…**, **Custom…** in Runs, or `\dbt-selection`. In the right panel choose run, build, or test under **Command**. Enter a name from `selectors.yml` in **Named selector**, or leave it blank and use **Select** and **Exclude**. For example, select `state:modified+` and exclude `tag:slow`.
 3. For state selection or deferral, supply a separate state directory containing `manifest.json`. Deferral uses that same manifest. A selector such as `source_status:fresher+` also needs the previous state's `sources.json` and current freshness results for the reviewed target; preview does not produce them.
 4. Choose **Preview nodes** to have the selected dbt runtime list the selection without building it. Review the target and nodes, then choose **Run selection** to execute, or **Copy CLI** to copy the command. The copy omits `--vars` values; supply them privately to reproduce an overridden run.
 

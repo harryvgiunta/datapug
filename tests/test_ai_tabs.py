@@ -187,6 +187,73 @@ async def test_multi_chat_concurrency_tab_switch_and_close_never_abort_other_cha
 
 
 @async_test
+async def test_narrow_chat_keeps_tier_controls_and_selection_accessible(session):
+    session.set_ai_execution_mode("trusted_host")
+    session.update_settings(ai_auto_accept=True)
+    app = ConversationHost(session)
+    async with app.run_test(size=(26, 25)) as pilot:
+        await pilot.click("#conversation-new")
+        panel = app.panel
+        tier = panel.query_one("#ai-tier", Static)
+        assert "UNCONTAINED" in str(tier.content) and "Auto-apply" in str(tier.content)
+        assert "Review before writing" not in str(tier.content)
+        assert not panel.query_one("#ai-apply").display and not panel.query_one("#ai-cancel").display
+        composer = panel.query_one("#ai-input", TextArea)
+        composer.load_text("an unsent question")
+        composer.focus()
+        await pilot.press("ctrl+a", "tab", "tab", "enter")
+        assert app.screen.query_one("#ai-settings").has_focus
+        await pilot.press("escape")
+        assert panel.query_one("#ai-more").has_focus
+        await pilot.press("shift+tab", "shift+tab")
+        assert composer.has_focus and composer.selected_text == "an unsent question"
+        assert await pilot.click("#ai-more")
+        assert await pilot.click("#ai-more-back")
+        assert not app.applied and not session.history and not panel.messages
+
+
+@async_test
+async def test_direct_cancel_preserves_follow_up_draft_and_other_chat_review(session):
+    started = asyncio.Event()
+
+    async def handler(transport, frame):
+        if "hold turn" in frame["message"]:
+            started.set()
+            await asyncio.Event().wait()
+        else:
+            await transport.call_host_tool("stage_sql_page", {"sql": "SELECT 7 AS proposed"})
+            await transport.finish_turn(frame["id"], status="completed", settled=True)
+
+    install_omp(session, handler, config=None)
+    app = ConversationHost(session)
+    async with app.run_test(size=(44, 32)) as pilot:
+        original = await send(app, pilot, "Propose a change")
+        await finish_chat(app, pilot)
+        proposal = original.proposal
+        assert proposal is not None
+        running = await send(app, pilot, "hold turn")
+        await asyncio.wait_for(started.wait(), 3)
+        composer = app.panel.query_one("#ai-input", TextArea)
+        composer.load_text("Do not change the assertion")
+        assert await pilot.click("#ai-cancel")
+        assert running.status == "cancelled" and not app.panel.busy
+        assert composer.text == "Do not change the assertion"
+        app.panel.select_chat(original.id)
+        await pilot.pause()
+        assert original.proposal is proposal and app.panel.query_one("#ai-apply").is_on_screen
+        started.clear()
+        composer.load_text("hold turn to discuss the proposal")
+        composer.focus()
+        await pilot.press("enter")
+        await asyncio.wait_for(started.wait(), 3)
+        assert not app.panel.query_one("#ai-apply").display
+        assert await pilot.click("#ai-cancel")
+        assert original.proposal is proposal and not app.panel.query_one("#ai-apply", Button).disabled
+        assert composer.text == "hold turn to discuss the proposal"
+        assert not app.applied and not session.history
+
+
+@async_test
 async def test_send_while_working_uses_abort_and_prompt_steering(session):
     started_first = asyncio.Event()
     seen_frames: list[dict[str, Any]] = []
@@ -209,13 +276,18 @@ async def test_send_while_working_uses_abort_and_prompt_steering(session):
         chat = await send(app, pilot, "initial-long task")
         await asyncio.wait_for(started_first.wait(), 3)
         assert chat.status == "working"
+        await pilot.pause()
+        assert app.panel.query_one("#ai-cancel").is_on_screen
+        assert str(app.panel.query_one("#ai-send", Button).label) == "Steer"
         # Send follow-up while running -> must steer via abort_and_prompt on the same chat!
         composer = app.panel.query_one("#ai-input", TextArea)
         composer.load_text("Actually return steered")
-        app.panel.action_send()
+        assert await pilot.click("#ai-send")
         await finish_chat(app, pilot)
         assert chat.status == "idle"
         assert chat.proposal is not None and "steered" in chat.proposal.body
+        assert not app.panel.query_one("#ai-cancel").display
+        assert str(app.panel.query_one("#ai-apply", Button).label) == "Apply query draft"
         assert any(f.get("type") == "abort_and_prompt" for f in transports[0].sent)
 
 
@@ -396,7 +468,8 @@ async def test_offline_disconnected_chat_authoring_and_per_chat_model_effort_and
         assert chat.status == "idle"
         assert chat.proposal is not None and "offline_ok" in chat.proposal.body
         # Per-chat model override & unified effort modal
-        app.panel.action_model_pick()
+        assert "Secondary" in str(app.panel.query_one("#ai-model-pick", Button).label)
+        assert await pilot.click("#ai-model-pick")
         await pilot.pause()
         assert isinstance(app.screen, ChatModelScreen)
         app.screen.query_one("#chat-model-id", Input).value = "custom-chat-model"
@@ -404,7 +477,9 @@ async def test_offline_disconnected_chat_authoring_and_per_chat_model_effort_and
         await pilot.pause()
         assert chat.model_override == "custom-chat-model"
 
-        app.panel.action_reasoning()
+        assert "custom-chat-model" in str(app.panel.query_one("#ai-model-pick", Button).label)
+        assert await pilot.click("#ai-more")
+        assert await pilot.click("#ai-reasoning")
         await pilot.pause()
         assert isinstance(app.screen, ChatReasoningScreen)
         await pilot.press("escape")

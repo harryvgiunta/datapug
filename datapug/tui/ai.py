@@ -66,9 +66,9 @@ if TYPE_CHECKING:
 
 
 _EXECUTION_BADGE: dict[str, str] = {
-    "overlay": "Confined overlay (no shell)",
+    "overlay": "Confined overlay",
     "sandbox": "Container sandbox",
-    "trusted_host": "Trusted host (UNCONTAINED)",
+    "trusted_host": "Trusted host · UNCONTAINED",
 }
 
 STAGE_SAYINGS = {
@@ -464,6 +464,19 @@ class AITarget:
         return json.dumps(["workspace", self.identity[0]])
 
 
+@dataclass(frozen=True)
+class _PausedReview:
+    """Only the previous completed proposal, never the interrupted worker's overlay."""
+
+    target: AITarget
+    context: OverlayReviewContext
+    proposal: AIProposal
+    patches: dict[str | None, LinePatch] | None
+    warning: str | None
+    accepted: bool
+    provider_snapshot: tuple
+
+
 @dataclass
 class AIChat:
     """Plain chat state. Requests never own a widget, editor or screen callback."""
@@ -511,6 +524,7 @@ class AIChat:
     _patch_proposal: AIProposal | None = field(default=None, init=False, repr=False)
     _patches: dict[str | None, LinePatch] = field(default_factory=dict, init=False, repr=False)
     _accepted_generation: int | None = field(default=None, init=False, repr=False)
+    _paused_review: _PausedReview | None = field(default=None, init=False, repr=False)
 
     def file_patches(self) -> dict[str | None, LinePatch]:
         """Pending source edits, indexed by project path (None is the request's page)."""
@@ -684,7 +698,10 @@ class AIChats:
             return
         for panel in self.panels():
             if panel.chat_id == chat.id:
-                panel._draw_chat()
+                if conversations:
+                    panel._draw_chat()
+                else:
+                    panel._draw_transcript(chat)
             elif conversations and panel.review is not None:
                 panel.review.sync()
         if conversations:
@@ -1053,7 +1070,7 @@ class AIChats:
             self.changed(chat)
             return False
         except ValueError:
-            chat.status_text = "Configure Settings → AI · Providers & Models with a valid URL and model."
+            chat.status_text = "Configure Settings under More: enter a valid provider URL and model."
             self.changed(chat)
             return False
         secrets = client.credential_values(config)
@@ -1092,6 +1109,7 @@ class AIChats:
                     ),
                 },
             ]
+            self._pause_review(chat)
             chat.target = target
             chat.context = None
             chat.proposal = None
@@ -1349,6 +1367,7 @@ class AIChats:
             on_receipt=on_tool_receipt,
         )
 
+        self._pause_review(chat)
         chat.target = target
         chat.context = context
         chat.proposal = None
@@ -1418,6 +1437,29 @@ class AIChats:
         self.changed(chat)
         return True
 
+    def _pause_review(self, chat: AIChat) -> None:
+        if (chat.proposal and chat.target and chat.context and chat.provider_snapshot
+                and not chat.validation_error and self._provider_current(chat)):
+            chat._paused_review = _PausedReview(
+                chat.target, chat.context, chat.proposal,
+                chat._patches if chat._patch_proposal is chat.proposal else None,
+                chat.query_warning, chat._accepted_generation == chat.generation, chat.provider_snapshot,
+            )
+
+    def _resume_review(self, chat: AIChat) -> None:
+        previous, chat._paused_review = chat._paused_review, None
+        if (not previous or previous.provider_snapshot != chat.provider_snapshot
+                or not self._provider_current(chat)):
+            return
+        chat.target, chat.context = previous.target, previous.context
+        chat.proposal, chat.query_warning = previous.proposal, previous.warning
+        if previous.patches is not None:
+            chat._patch_proposal, chat._patches = previous.proposal, previous.patches
+        if previous.accepted:
+            chat._accepted_generation = chat.generation
+        chat.status_text += " Earlier edits still await review."
+        self._checkpoint_review(chat)
+
     def _supersede(self, chat: AIChat) -> None:
         if chat.partial:
             chat.diagnostics.record("Interrupted assistant text (not applicable)", chat.partial)
@@ -1432,6 +1474,7 @@ class AIChats:
         chat.partial = chat.pending_prompt = ""
         chat.status = "cancelled"
         chat.status_text = "Interrupted for follow-up."
+        self._resume_review(chat)
         self.persist(chat)
 
     def _provider_current(self, chat: AIChat) -> bool:
@@ -1713,6 +1756,7 @@ class AIChats:
         finally:
             if generation == chat.generation:
                 chat.worker = None
+                chat._paused_review = None
                 self._recover_prompt(chat)
                 chat.unread = not self.is_read(chat)
                 self.persist(chat)
@@ -1841,17 +1885,17 @@ class AIChats:
                     chat.status_text = "Needs a fix: " + err
                 elif outcome.status == "completed":
                     if chat.saves_function:
-                        chat.status_text = "Review the function draft, then Save function. Saving does not execute SQL."
+                        chat.status_text = "Saving a function does not run it."
                     elif proposal.kind == "dbt":
                         n_files = len(proposal.dbt_drafts)
                         noun = "file" if n_files == 1 else "files"
                         chat.status_text = (
-                            f"{n_files} dbt {noun} staged for review. Applying writes files without running dbt."
+                            f"{n_files} dbt {noun} staged for review."
                             if n_files
-                            else "dbt query changes staged for review."
+                            else "dbt changes staged for review."
                         )
                     else:
-                        chat.status_text = "Review the staged draft, then Apply. Applying does not execute SQL."
+                        chat.status_text = "Apply updates drafts without running SQL."
                     if not chat.settled:
                         chat.status_text += " (Background work still settling…)"
             elif outcome.status == "completed":
@@ -1867,7 +1911,7 @@ class AIChats:
         except asyncio.CancelledError:
             if generation == chat.generation:
                 chat.status = "cancelled"
-                chat.status_text = "Cancelled. Incomplete response discarded; host files unchanged."
+                chat.status_text = "Cancelled. Incomplete response discarded."
             raise
         except client.CredentialEcho as exc:
             if generation == chat.generation:
@@ -1909,6 +1953,7 @@ class AIChats:
         finally:
             if generation == chat.generation:
                 chat.worker = None
+                chat._paused_review = None
                 self._clear_ui_request(chat)
                 self._recover_prompt(chat)
                 if (
@@ -2131,6 +2176,9 @@ class AIChats:
             self.session.record_ai_accept(source_key, "chat", automatic=automatic)
             chat._accepted_generation = chat.generation
         chat.status = "idle"
+        if (dbt and result and not pending and not lost_baseline and target.dbt_home
+                and self.session.ai_dbt_hooks_authorized and self.session.ai_post_hooks):
+            result = result.replace(" · nothing executed", "") + " · Authorized dbt hooks follow."
         chat.diagnostics.record(
             "Saved function" if saves_function else "Auto-applied" if automatic else "Applied",
             "Function definition saved; saving does not execute it."
@@ -2186,6 +2234,7 @@ class AIChats:
                 chat.transcript += f"DataPug: {note}\n\n"
             else:
                 gen = chat.generation
+                chat.stage = "post_hooks"
                 chat.worker = self.app.run_worker(
                     partial(self._run_post_hooks, chat, target, hooks, gen),
                     name=f"Post AI hooks: {chat.title}",
@@ -2247,17 +2296,21 @@ class AIChats:
             return
         if chat.partial:
             chat.diagnostics.record("Incomplete assistant text (not applicable)", chat.partial)
-        chat.diagnostics.record("Turn cancelled", "Incomplete response discarded; host files unchanged.")
+        chat.diagnostics.record("Turn cancelled", "Incomplete response discarded. Prior actions are not undone.")
         chat.generation += 1
         self._clear_ui_request(chat)
         chat.worker.cancel()
         self._spawn_bg(self.runtime.cancel_chat(chat.id))
         chat.worker = None
         chat.request_messages = []
-        chat.proposal = None
         chat.status = "cancelled"
         chat.settled = True
-        chat.status_text = "Cancelled. Incomplete response discarded; document unchanged."
+        chat.status_text = (
+            "Post AI hooks cancelled. Saved files remain." if chat.stage == "post_hooks"
+            else "Cancelled. Prior actions are not undone." if chat.execution_mode == "trusted_host"
+            else "Cancelled. Incomplete response discarded."
+        )
+        self._resume_review(chat)
         self._recover_prompt(chat)
         self.persist(chat)
         self.changed(chat)
@@ -2361,8 +2414,7 @@ class ConversationTabs(Horizontal, can_focus=True):
 
     def compose(self) -> ComposeResult:
         yield HorizontalScroll(id="conversation-strip", can_focus=False)
-        yield Button("+ New", id="conversation-new", compact=True, tooltip="Start a new chat for this target")
-        yield Button("History", id="conversation-history", compact=True, tooltip="Open or delete saved chats")
+        yield Button("+", id="conversation-new", compact=True, tooltip="New chat for this target (Ctrl+N)")
 
     def on_mount(self) -> None:
         self.refresh_chats()
@@ -2464,8 +2516,6 @@ class ConversationTabs(Horizontal, can_focus=True):
         button = event.button
         if button.id == "conversation-new":
             self.action_new_chat()
-        elif button.id == "conversation-history":
-            self.action_history()
         elif isinstance(button.parent, ConversationTab):
             if button.has_class("conversation-close"):
                 self.app.ai_chats.close_tab(button.parent.chat_id)
@@ -2683,13 +2733,73 @@ class AIUsageScreen(ModalScreen[None]):
         self.dismiss(None)
 
 
-class ApplyProposalButton(ReviewButton[AIProposal]):
-    """Keep a queued Apply bound to the proposal that was actually shown."""
+class ChatMore(ModalScreen[str | None]):
+    """Secondary actions for one conversation, without covering its draft with controls."""
+
+    BINDINGS = [
+        Binding("escape", "close", "Back"),
+        Binding("up", "previous", "Previous", priority=True),
+        Binding("down", "next", "Next", priority=True),
+    ]
+    DEFAULT_CSS = """
+    ChatMore { align: center middle; background: $background 70%; }
+    #chat-more-menu { width: 48; max-width: 100%; height: auto; max-height: 100%;
+                      padding: 0 1; border: round $accent; background: $panel; }
+    #chat-more-menu Static { height: auto; color: $text-muted; }
+    #chat-more-menu Button { width: 100%; min-width: 1; padding: 0 1; text-align: left; }
+    """
+
+    def __init__(self, chat: AIChat | None, target: AITarget, summary: str) -> None:
+        super().__init__()
+        self.chat, self.target, self.summary = chat, target, summary
+
+    def compose(self) -> ComposeResult:
+        chat = self.chat
+        locked = chat is not None and (chat.worker is not None or not chat.matches_target(self.target))
+        effort = "inherit" if chat is None or chat.effort is None else chat.effort or "provider default"
+        with VerticalScroll(id="chat-more-menu", can_focus=False):
+            yield Static(self.summary, markup=False)
+            yield Button("Settings · AI provider", id="ai-settings", compact=True)
+            yield Button(f"Effort · {effort}", id="ai-reasoning", compact=True, disabled=locked)
+            yield Button("Usage", id="ai-usage", compact=True)
+            yield Button("Logs", id="ai-logs", compact=True, disabled=chat is None)
+            yield Button("History", id="ai-history", compact=True)
+            yield Button("New chat", id="ai-clear", compact=True)
+            if self.target.dbt_home and not self.target.unavailable:
+                yield Button("Open dbt model as context…", id="ai-open-model", compact=True)
+            yield Button("Back", id="ai-more-back", compact=True)
+
+    def on_mount(self) -> None:
+        self.query_one("#ai-settings").focus()
+
+    def action_previous(self) -> None:
+        self.focus_previous("Button")
+
+    def action_next(self) -> None:
+        self.focus_next("Button")
+
+    def action_close(self) -> None:
+        self.dismiss(None)
+
+    @on(Button.Pressed)
+    def _choose(self, event: Button.Pressed) -> None:
+        event.stop()
+        self.dismiss(None if event.button.id == "ai-more-back" else event.button.id)
+
+
+@dataclass(frozen=True)
+class _ApplyScope:
+    proposal: AIProposal
+    files: tuple[tuple[str | None, LinePatch], ...]
+
+
+class ApplyProposalButton(ReviewButton[_ApplyScope]):
+    """Bind both pointer-down and queued Apply to the exact remaining edits."""
 
     class Requested(Message):
-        def __init__(self, proposal: AIProposal) -> None:
+        def __init__(self, scope: _ApplyScope) -> None:
             super().__init__()
-            self.proposal = proposal
+            self.scope = scope
 
     def press(self) -> Self:
         if self.patch is not None and not self.disabled and self.is_on_screen:
@@ -2699,6 +2809,14 @@ class ApplyProposalButton(ReviewButton[AIProposal]):
 
 class AIPanel(Vertical):
     """A view of one selectable chat. Hiding/unmounting never owns cancellation."""
+
+    DEFAULT_CSS = """
+    #ai-more { max-width: 7; }
+    #ai-model-pick { text-wrap: nowrap; text-overflow: ellipsis; }
+    #ai-tier, #ai-review-heading { height: auto; text-style: bold; color: $text-accent; }
+    #ai-tier.caution, #ai-hooks { height: auto; text-style: bold; color: $warning; }
+    #ai-tier.uncontained { color: $error; background: $error 12%; }
+    """
 
     if TYPE_CHECKING:
         @property
@@ -2772,15 +2890,12 @@ class AIPanel(Vertical):
     def compose(self) -> ComposeResult:
         from .settings import binding_tooltip
 
-        yield Static("AI assistant", classes="pane-title", id="ai-title", markup=False)
+        with Horizontal(classes="ai-buttons"):
+            yield Button("Model", id="ai-model-pick", compact=True)
+            yield Button("More", id="ai-more", compact=True, tooltip="Chat settings, effort, usage, logs and history")
         yield Static("", id="ai-target", markup=False)
-        yield Static(
-            "Agent edits stage in an isolated overlay until Apply (protected by atomic rollback journal). "
-            "Apply and Save never execute SQL or dbt without explicit approval. "
-            "Send during a response interrupts and steers it.",
-            classes="ai-notice",
-            markup=False,
-        )
+        yield Static("", id="ai-tier", markup=False)
+        yield Static("", id="ai-hooks", markup=False)
         with VerticalScroll(id="ai-review"):
             with VerticalScroll(id="ai-conversation"):
                 yield Static("", id="ai-transcript", markup=False)
@@ -2792,9 +2907,11 @@ class AIPanel(Vertical):
                 yield Input(placeholder="Type your own answer…", max_length=2000, id="ai-question-other")
                 yield Static("↑/↓ choose · Enter submit", id="ai-question-hint", markup=False)
                 yield Button("Continue", id="ai-question-submit", variant="primary", compact=True)
+            yield Static("", id="ai-review-heading", markup=False)
             yield Static("", id="ai-function-details", markup=False)
-            yield OptionList(id="ai-review-files", markup=False)
+            yield OptionList(id="ai-review-files", markup=False, compact=True)
             yield TextArea("", read_only=True, show_line_numbers=True, id="ai-proposal")
+        yield ApplyProposalButton("Apply", id="ai-apply", disabled=True, variant="success", compact=True)
         composer = ComposerArea(
             placeholder="Ask about your database, project, or open page… \\fn opens saved functions",
             soft_wrap=True,
@@ -2802,9 +2919,9 @@ class AIPanel(Vertical):
             id="ai-input",
         )
         composer.border_title = "Message"
-        composer.border_subtitle = "Shift+Enter: newline · Enter: send"
         yield composer
         with Horizontal(classes="ai-buttons"):
+            yield Button("Attach", id="ai-evidence", compact=True, tooltip="Review a dbt object to attach as evidence")
             yield Button(
                 "Send",
                 id="ai-send",
@@ -2813,29 +2930,6 @@ class AIPanel(Vertical):
                 tooltip=binding_tooltip([b for b in self.BINDINGS if isinstance(b, Binding)], "send", context="AI pane focused"),
             )
             yield Button("Cancel", id="ai-cancel", disabled=True, compact=True)
-            yield ApplyProposalButton("Apply", id="ai-apply", disabled=True, variant="success", compact=True)
-        with Horizontal(classes="ai-buttons"):
-            yield Button("New chat", id="ai-clear", compact=True)
-            yield Button(
-                "Open model…",
-                id="ai-open-model",
-                compact=True,
-                tooltip="Open a dbt model as context in the editor; keep this conversation and draft",
-            )
-            yield Button(
-                "History",
-                id="ai-history",
-                compact=True,
-                tooltip="Reopen saved chats; Delete permanently removes a chat and cancels its request",
-            )
-        with Horizontal(classes="ai-buttons"):
-            yield Button("Settings", id="ai-settings", compact=True)
-            yield Button("Logs", id="ai-logs", compact=True)
-            yield Button("Attach object", id="ai-evidence", compact=True)
-        with Horizontal(classes="ai-buttons"):
-            yield Button("Model", id="ai-model-pick", compact=True, tooltip="Override provider/model for this chat only")
-            yield Button("Effort", id="ai-reasoning", compact=True, tooltip="Override reasoning effort for this chat only")
-            yield Button("Usage", id="ai-usage", compact=True)
 
     def on_mount(self) -> None:
         self._composer = self.query_one("#ai-input", ComposerArea)
@@ -2971,7 +3065,13 @@ class AIPanel(Vertical):
             return
         if self.reveal is not None:
             self.reveal()
-        self.query_one("#ai-input", TextArea).focus()
+        if self.query_one("#ai-question").display:
+            other = self.query_one("#ai-question-other")
+            (other if other.display else self.query_one("#ai-question-options")).focus()
+        elif self.query_one("#ai-input").display:
+            self.query_one("#ai-input").focus()
+        else:
+            self.query_one("#ai-cancel").focus()
 
     def open(self, *, editor: bool = False) -> None:
         if self.manager.closing:
@@ -3104,10 +3204,12 @@ class AIPanel(Vertical):
         )
         files = tuple(chat.file_patches().items()) if inline and chat and not chat.worker else ()
         listing = self.query_one("#ai-review-files", OptionList)
-        if self._review_files != files:
+        if len(files) != len(self._review_files) or any(
+            a != b or old is not new for (a, old), (b, new) in zip(self._review_files, files)
+        ):
             self._review_files = files
-            listing.clear_options().add_options(Option(Text(path or "Current query"), id=path) for path, _ in files)
-            listing.styles.height = min(5, len(files))
+            listing.clear_options().add_options(Option(Text(path or "Query draft"), id=path) for path, _ in files)
+            listing.styles.height = min(5, len(files) + 1)
         listing.display = bool(files)
         if self.review is not None:
             self.review.sync()
@@ -3129,61 +3231,94 @@ class AIPanel(Vertical):
     def apply_file(self, proposal: AIProposal, target: AITarget):
         return self.app._apply_ai_file(proposal, target)
 
-    def _draw_chat(self) -> None:
-        if not self._ready:
-            return
-        chat = self.chat
-        current = self.snapshot()
-        self._draw_target(chat, current)
-        inline = self._draw_review_files(chat)
+    def _draw_proposal(self, chat: AIChat | None, inline: bool, *, enabled: bool) -> None:
+        proposal = chat.proposal if chat and not chat.worker else None
+        heading = self.query_one("#ai-review-heading", Static)
         apply = self.query_one(ApplyProposalButton)
-        apply.patch = chat.proposal if chat else None
-        status_view = self.query_one(ChatStatus)
-        evidence_button = self.query_one("#ai-evidence", Button)
-        attached = chat.attachment if chat else None
-        evidence_button.display = bool(attached or current.dbt_home)
-        evidence_button.disabled = self.busy
-        evidence_button.label = "Detach evidence" if attached else "Attach object"
-        self.query_one("#ai-logs", Button).disabled = chat is None
-        model_btn = self.query_one("#ai-model-pick", Button)
-        model_btn.disabled = self.busy or (chat is not None and not chat.matches_target(current))
-        reasoning = self.query_one("#ai-reasoning", Button)
-        reasoning.disabled = self.busy or (chat is not None and not chat.matches_target(current))
-        reasoning.tooltip = (
-            "Override OMP effort for this chat"
-            if chat is None
-            else "Effort: " + ("inherit" if chat.effort is None else chat.effort or "provider default")
-        )
-        if chat is None:
-            self.query_one("#ai-title", Static).update("AI assistant · New chat")
-            self.query_one("#ai-transcript", Static).update("")
-            unavailable = current.unavailable
-            status_view.set_status(unavailable or "Send a message or choose New chat to start a conversation.")
-            self.query_one("#ai-send", Button).disabled = self.manager.closing or bool(unavailable)
-            self.query_one("#ai-cancel", Button).disabled = True
-            apply.disabled = True
-            apply.label = "Apply"
-            self.query_one("#ai-input", TextArea).border_subtitle = "Shift+Enter: newline · Enter: send"
-            self.query_one("#ai-question").display = False
-            self.query_one("#ai-question-other", Input).value = ""
-            self.query_one("#ai-question-options", OptionList).clear_options()
-            self._ui_key = None
-            self.query_one("#ai-function-details").display = False
-            editor = self.query_one("#ai-proposal", TextArea)
-            editor.display = False
+        editor = self.query_one("#ai-proposal", TextArea)
+        details = self.query_one("#ai-function-details", Static)
+        if proposal is None:
+            apply.patch = None
+        elif apply.patch is None or apply.patch.proposal is not proposal or apply.patch.files is not self._review_files:
+            apply.patch = _ApplyScope(proposal, self._review_files)
+        apply.disabled = not enabled
+        apply.display = heading.display = proposal is not None
+        editor.display = proposal is not None and not inline
+        details.display = proposal is not None and proposal.function is not None
+        if proposal is None or chat is None:
             if editor.text:
                 editor.load_text("")
             return
 
-        matching = chat.matches_target(current)
-        stale = chat.target is not None and (chat.target != current or not self.manager._provider_current(chat))
-        proposal_applicable = chat.proposal is not None and self.manager.target_applicable(chat, current)
-        guard_error = (
-            chat.context.replacement_guard(chat.proposal)
-            if proposal_applicable and chat.context is not None and chat.proposal is not None
-            else None
+        body = ""
+        if not inline:
+            body = proposal.dbt_document if proposal.dbt_document is not None else proposal.body
+        if fn := proposal.function:
+            details.update(f"{fn.name}({format_parameters(fn)})\n{fn.doc}\nExample call: {proposal.arguments}")
+            saved = chat.context is not None and fn.name in chat.context.saved_functions
+            caption = "Function saved" if saved else "Review proposed function · Not saved"
+            action = "Save function" if chat.saves_function else "Apply function draft"
+        elif proposal.queries:
+            count = len(proposal.queries)
+            scope = "1 query" if count == 1 else f"{count} queries"
+            caption, action = f"Review {scope} · Not applied", f"Apply {scope}"
+            body = "\n\n".join(f"{query.title}\n{query.body}" for query in proposal.queries)
+        elif move := proposal.dbt_move:
+            caption, action = "Review 1 proposed move · Not written", "Apply file move"
+            body = f"{move.source}\n→ {move.destination}"
+        else:
+            # A None patch is a query page, never a file. A partial Apply changes
+            # the patch map, not the immutable proposal's original draft tuple.
+            count = sum(path is not None for path, _ in self._review_files) if inline else len(proposal.dbt_drafts)
+            query = any(path is None for path, _ in self._review_files) if inline else proposal.dbt_document is not None
+            if count:
+                noun = "file" if count == 1 else "files"
+                extra = " + query" if query else ""
+                caption = f"Review {count} proposed {noun}{extra} · Not written"
+                action = f"Apply {count} {noun}{extra}" if query or count == 1 else f"Apply remaining {count} files"
+            elif inline and not self._review_files:
+                caption, action = "No pending edits", "Apply"
+                apply.disabled = True
+                apply.display = False
+            else:
+                caption, action = "Review query draft · Not applied", "Apply query draft"
+        if chat.query_warning:
+            caption += "\nSQL check failed"
+            action += " anyway"
+        heading.update(caption)
+        apply.label = action
+        if editor.text != body:
+            editor.load_text(body)
+        if editor.display:
+            editor.styles.height = min(12, max(5, len(body.splitlines()) + 2))
+
+    def _draw_controls(self, chat: AIChat | None, current: AITarget, *, matching: bool) -> None:
+        busy = self.busy
+        attached = chat.attachment if chat else None
+        waiting = bool(chat and (chat.ui_request or (busy and chat.stage == "post_hooks")))
+        composer = self.query_one("#ai-input", TextArea)
+        send = self.query_one("#ai-send", Button)
+        cancel = self.query_one("#ai-cancel", Button)
+        attach = self.query_one("#ai-evidence", Button)
+        restore_focus = cancel.has_focus or (not composer.display and self.has_focus_within)
+        composer.display = send.display = not waiting
+        send.disabled = waiting or not matching or bool(current.unavailable) or self.manager.closing
+        send.label = "Send" if not busy else "Replace" if attached else "Steer"
+        composer.border_title = "Message" if not busy else "Replace question" if attached else "Steer active turn"
+        composer.border_subtitle = (
+            "Enter: interrupt & steer" if busy and not attached else "Enter: send · Shift+Enter: newline"
         )
-        self.query_one("#ai-title", Static).update(f"{chat.title} · {chat.label}")
+        cancel.display = busy
+        cancel.disabled = not busy
+        attach.display = not busy and bool(attached or current.dbt_home)
+        attach.disabled = busy or not matching
+        attach.label = "Detach" if attached else "Attach"
+        attach.tooltip = "Remove evidence from this chat" if attached else "Review a dbt object to attach as evidence"
+        self.query_one("#ai-model-pick", Button).disabled = busy or not matching
+        if restore_focus and not waiting and not busy and self.screen is self.app.screen:
+            composer.focus()
+
+    def _draw_transcript(self, chat: AIChat) -> None:
         text = chat.transcript
         if chat.worker is not None and chat.partial:
             text += f"Assistant: {chat.partial}"
@@ -3191,9 +3326,45 @@ class AIPanel(Vertical):
         if str(transcript.content) != text:
             transcript.update(text)
             self.query_one("#ai-conversation", VerticalScroll).scroll_end(animate=False)
+
+    def _draw_chat(self) -> None:
+        if not self._ready:
+            return
+        chat = self.chat
+        current = self.snapshot()
+        self._draw_target(chat, current)
+        inline = self._draw_review_files(chat)
+        matching = chat is None or chat.matches_target(current)
+        self._draw_controls(chat, current, matching=matching)
+        status_view = self.query_one(ChatStatus)
+        if chat is None:
+            self._draw_proposal(None, inline, enabled=False)
+            self.query_one("#ai-transcript", Static).update("")
+            status_view.set_status(current.unavailable or "Send a message to start a conversation.")
+            self.query_one("#ai-question").display = False
+            self.query_one("#ai-question-other", Input).value = ""
+            self.query_one("#ai-question-options", OptionList).clear_options()
+            self._ui_key = None
+            return
+
+        stale = chat.target is not None and (chat.target != current or not self.manager._provider_current(chat))
+        proposal_applicable = chat.proposal is not None and self.manager.target_applicable(chat, current)
+        guard_error = (
+            chat.context.replacement_guard(chat.proposal)
+            if proposal_applicable and chat.context is not None and chat.proposal is not None
+            else None
+        )
+        self._draw_proposal(chat, inline, enabled=(
+            matching and proposal_applicable and not self.busy and chat.validation_error is None and guard_error is None
+        ))
+        self._draw_transcript(chat)
         status = chat.status_text
-        if attached:
-            status += f"\nEvidence only: {attached.label}. No document, history or tools."
+        # Keep the persisted legacy review marker, but show only the live count
+        # from the remaining patches, not the original bundle size.
+        if chat.proposal and status.endswith(" staged for review."):
+            status = ""
+        if chat.attachment:
+            status += "\nNo document, history or tools."
         if not matching:
             status += "\nSaved chat for another target · history only. New chat uses the current editor."
         elif (chat.proposal is not None and not proposal_applicable) or (chat.ui_request is not None and stale):
@@ -3209,101 +3380,92 @@ class AIPanel(Vertical):
             and chat.stage in STAGE_SAYINGS
             and chat.status_text == stage_saying(chat.stage, chat.turns)
         )
-        status_view.set_status(status, wave_length=len(chat.status_text) if is_saying else 0)
-        self.query_one("#ai-send", Button).disabled = not matching or bool(current.unavailable) or self.manager.closing
-        self.query_one("#ai-input", TextArea).border_subtitle = (
-            "Enter: interrupt & steer · Shift+Enter: newline" if self.busy else "Shift+Enter: newline · Enter: send"
-        )
-        self.query_one("#ai-cancel", Button).disabled = not self.busy
-        apply.label = (
-            "Apply anyway"
-            if chat.proposal is not None and chat.query_warning
-            else "Save function"
-            if chat.saves_function
-            else "Apply all changes"
-            if chat.proposal is not None and chat.proposal.kind == "dbt"
-            else "Apply queries"
-            if chat.proposal is not None and chat.proposal.queries
-            else "Apply"
-        )
-        apply.disabled = (
-            self.busy
-            or chat.proposal is None
-            or not proposal_applicable
-            or not matching
-            or chat.validation_error is not None
-            or guard_error is not None
-        )
-        editor = self.query_one("#ai-proposal", TextArea)
-        editor.display = chat.proposal is not None and not inline
-        body = (
-            (chat.proposal.dbt_document if chat.proposal.dbt_document is not None else chat.proposal.body)
-            if chat.proposal is not None and not inline
-            else ""
-        )
-        if chat.proposal is not None and chat.proposal.kind == "queries":
-            body = "\n\n".join(f"{query.title}\n{query.body}" for query in chat.proposal.queries)
-        if editor.text != body:
-            editor.load_text(body)
-        editor.styles.height = min(12, max(5, len(body.splitlines()) + 2))
-        details = self.query_one("#ai-function-details", Static)
-        fn = chat.proposal.function if chat.proposal is not None else None
-        details.display = fn is not None
-        if fn is not None and chat.proposal is not None:
-            details.update(f"{fn.name}({format_parameters(fn)})\n{fn.doc}\nExample call: {chat.proposal.arguments}")
+        status_view.set_status(status.strip(), wave_length=len(chat.status_text) if is_saying else 0)
         self._draw_ui_prompt(chat, matching=matching, stale=stale)
 
     def _draw_target(self, chat: AIChat | None, current: AITarget) -> None:
         matching = chat is None or chat.matches_target(current)
-        target = current if chat is None or matching else chat.target
-        config = self.manager.effective_config(chat)
-        override_tag = " (chat override)" if chat and (chat.model_override or chat.provider_override) else ""
-        mode = self.session.ai_execution_mode(chat.source_key if chat and chat.source_key else None)
-        lines = [
-            f"AI model: {config.model or 'not configured'}{override_tag}",
-            f"Mode: {_EXECUTION_BADGE.get(mode, mode)}",
-        ]
-        if target is None:
+        running = chat is not None and chat.worker is not None
+        target = chat.target if chat and (running or not matching) else current
+        config = (
+            chat.provider_snapshot[2] if chat and running and chat.provider_snapshot
+            else self.manager.effective_config(chat)
+        )
+        provider_id = (chat.provider_override if chat else "") or self.session.active_ai_provider
+        providers = self.session.ai_providers
+        provider = next((p["name"] for p in providers if p["id"] == provider_id), "")
+        if not provider and chat and chat.provider_override:
+            provider = next((p["name"] for p in providers if p["id"] == self.session.active_ai_provider), "")
+        model = " · ".join(filter(None, (config.model, provider))) if config.model else "Model not configured"
+        picker = self.query_one("#ai-model-pick", Button)
+        picker.label = Content(model + " ▾")
+        picker.tooltip = Content(f"{model}\nChoose the provider and model for this chat")
+
+        if chat and chat.attachment:
+            summary = f"Attached: {chat.attachment.label}"
+        elif target is None:
             assert chat is not None
-            lines.append(f"Saved target: {chat.target_label}")
+            summary = f"Saved: {chat.target_label}"
         elif target.model_folder is not None:
-            lines.extend((f"Target: {target.page_label}", "No page attached"))
+            summary = f"{target.page_label} · No page attached"
+        elif target.parameters is not None:
+            summary = f"Function: {target.page_label}"
+        elif target.identity[-1]:
+            summary = f"Chat · {target.page_label}"
         else:
-            if target.parameters is not None:
-                lines.append(f"Function: {target.page_label}")
-            elif target.identity[-1]:
-                label = "Context page" if matching else "Chat page"
-                lines.append(f"{label}: {target.page_label}")
-            else:
-                lines.append("Context page: none (workspace)")
-            if target.dbt_home:
-                model = (
-                    target.dbt_file[1]
-                    if target.dbt_file and self.app.is_dbt_model(target.dbt_file[1])
-                    else "none"
-                )
-                if chat and chat.context is not None and (chat.worker or chat.proposal):
-                    model = chat.context.model_target_label
-                lines.append(f"dbt model: {model}")
-        summary = "\n".join(lines)
+            summary = "Workspace · No page attached"
         header = self.query_one("#ai-target", Static)
         if str(header.content) != summary:
             header.update(summary)
             header.tooltip = Content(summary)
+
+        mode = chat.execution_mode if chat and running else self.session.ai_execution_mode(chat.source_key if chat else None)
+        tier = self.query_one("#ai-tier", Static)
+        auto = self.session.ai_auto_accept
+        restricted = bool(chat and (chat.attachment or running and chat.context and chat.context.advice_only))
+        if restricted:
+            badge = "Evidence only · No tools" if chat and chat.attachment else "Advice only · No tools"
+        else:
+            badge = _EXECUTION_BADGE.get(mode, mode)
+            if mode == "trusted_host":
+                badge += "\nMay write outside Apply"
+            if auto:
+                badge += " · Auto-apply on"
+            elif mode != "trusted_host":
+                badge += " · Review before writing"
+        tier.set_class(auto and not restricted, "caution")
+        tier.set_class(mode == "trusted_host" and not restricted, "uncontained")
+        if tier.content != badge:
+            tier.update(badge)
+
+        hooks = self.query_one("#ai-hooks", Static)
+        pending = chat.proposal if chat else None
+        hook_target = chat.target if chat and pending else target
+        hooks.display = bool(
+            self.session.ai_dbt_hooks_authorized and self.session.ai_post_hooks and hook_target and hook_target.dbt_home
+            and (pending.kind == "dbt" if pending else not restricted)
+        )
+        if hooks.display:
+            notice = "Authorized dbt hooks after final Apply: " + " → ".join(self.session.ai_post_hooks)
+            if hooks.content != notice:
+                hooks.update(notice)
         self.query_one("#ai-input", TextArea).placeholder = (
+            "Ask about the attached evidence…" if chat and chat.attachment else
             "Describe the model or paste a sample query…"
             if current.model_folder is not None
             else "Ask about your database, project, or open page… \\fn opens saved functions"
         )
-        self.query_one("#ai-open-model", Button).display = bool(current.dbt_home) and not current.unavailable
 
     def _draw_ui_prompt(self, chat: AIChat, *, matching: bool, stale: bool) -> None:
         card = self.query_one("#ai-question", Vertical)
         req = chat.ui_request
         inline = req is not None and req.method in {"select", "input"}
+        return_to_input = card.has_focus_within and not inline and self.screen is self.app.screen
         card.display = inline
         if not inline or req is None:
             self._ui_key = None
+            if return_to_input:
+                self.query_one("#ai-input").focus()
             return
         options = self.query_one("#ai-question-options", OptionList)
         other = self.query_one("#ai-question-other", Input)
@@ -3426,23 +3588,8 @@ class AIPanel(Vertical):
 
     def _focus_control(self, direction: int) -> None:
         names = ("question-options", "question-other", "question-submit") if self.query_one("#ai-question").display else ()
-        names += (
-            "review-files",
-            "proposal",
-            "input",
-            "send",
-            "cancel",
-            "apply",
-            "clear",
-            "open-model",
-            "history",
-            "settings",
-            "logs",
-            "evidence",
-            "model-pick",
-            "reasoning",
-            "usage",
-        )
+        names += ("review-files", "proposal", "apply", "input", "send", "cancel", "evidence", "more", "model-pick",
+                  "conversation")
         controls = [self.query_one(f"#ai-{name}") for name in names]
         controls = [widget for widget in controls if widget.display and not widget.disabled]
         if not controls:
@@ -3456,20 +3603,11 @@ class AIPanel(Vertical):
         actions = {
             "ai-send": self.action_send,
             "ai-cancel": self.action_cancel,
-            "ai-clear": self.action_clear,
-            "ai-settings": self.action_settings,
+            "ai-more": self.action_more,
             "ai-evidence": self.action_evidence,
-            "ai-logs": self.action_logs,
-            "ai-history": self.action_history,
             "ai-question-submit": self.action_answer_question,
             "ai-model-pick": self.action_model_pick,
-            "ai-reasoning": self.action_reasoning,
-            "ai-usage": self.action_usage,
         }
-        if event.button.id == "ai-open-model":
-            event.stop()
-            self.app.action_open_chat_model()
-            return
         action = actions.get(event.button.id) if event.button.id is not None else None
         if action is not None:
             event.stop()
@@ -3557,6 +3695,29 @@ class AIPanel(Vertical):
         self._flush_chat()
         self._status(f"Inserted {fn.name} · chat draft only, not sent")
 
+    def action_more(self) -> None:
+        chat, target = self.chat, self.snapshot()
+        summary = f"{self.query_one('#ai-model-pick', Button).label}\n{self.query_one('#ai-target', Static).content}"
+
+        def selected(choice: str | None) -> None:
+            if (not choice or not self.is_mounted or self.manager.closing
+                    or self.chat is not chat or self.snapshot() != target):
+                return
+            if choice == "ai-open-model":
+                self.app.action_open_chat_model()
+                return
+            actions = {
+                "ai-settings": self.action_settings,
+                "ai-reasoning": self.action_reasoning,
+                "ai-usage": self.action_usage,
+                "ai-logs": self.action_logs,
+                "ai-history": self.action_history,
+                "ai-clear": self.action_clear,
+            }
+            actions[choice]()
+
+        self.app.push_screen(ChatMore(chat, target, summary), selected)
+
     def action_history(self) -> None:
         self._flush_chat()
         self.app.push_screen(ConversationHistory(self.manager), self._history_selected)
@@ -3628,6 +3789,8 @@ class AIPanel(Vertical):
 
     def action_send(self) -> None:
         self.target_changed()
+        if self.chat and (self.chat.ui_request or self.busy and self.chat.stage == "post_hooks"):
+            return
         self._capture_input()
         if self._request_functions():
             return
@@ -3647,7 +3810,9 @@ class AIPanel(Vertical):
     @on(ApplyProposalButton.Requested)
     def _apply_reviewed(self, event: ApplyProposalButton.Requested) -> None:
         event.stop()
-        if self.chat is not None and event.proposal is self.chat.proposal:
+        button = self.query_one(ApplyProposalButton)
+        if (not button.disabled and button.patch is event.scope and self.chat is not None
+                and event.scope.proposal is self.chat.proposal):
             self.action_apply()
 
     def action_apply(self) -> None:

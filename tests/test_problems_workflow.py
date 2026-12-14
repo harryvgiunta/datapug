@@ -11,7 +11,7 @@ from datapug.tui.dbt_authoring import DbtProblems
 from datapug.tui.session import Session
 from tests.test_dbt_analysis import feedback_ready
 from tests.test_dbt_exchange import project, put
-from tests.test_problem_row_controls import click_cell, visible_lines
+from tests.test_problem_row_controls import actions, click_cell, visible_lines
 from tests.test_query_diagnostic_tui import pilot_test
 
 
@@ -53,11 +53,19 @@ async def test_native_problems_dock_without_dbt_navigates_and_fixes_one_exact_re
         listing = app.query_one('#problems-output-list', OptionList)
         assert app.query_one('#result-tabs', TabbedContent).active == 'tab-problems' and listing.has_focus
         assert not panel.project_available
+        prompts = [str(option.prompt) for option in listing.options]
+        assert all('[FIX]' not in label and 'Quick fix' not in label for label in prompts)
+        assert '1:9' in prompts[0] and '2:9' in prompts[1]
+        proposed = str(actions(listing).content)
+        assert '− select 1);\n+ select 1;' in proposed and 'select 2' not in proposed
+        assert 'F Remove extra )' in proposed and 'Local · Undoable' in proposed
+        assert 'Shift+F Ask AI' in proposed and 'Uses provider' in proposed
         await pilot.press('n')
         assert editor.has_focus and editor.cursor_location == (1, 8)
         app.action_dbt_problems()
         await pilot.pause()
         assert listing.highlighted == 1
+        assert '− select 2)\n+ select 2' in str(actions(listing).content)
         await pilot.press('p')
         assert editor.cursor_location == (0, 8)
         app.action_dbt_problems()
@@ -65,7 +73,7 @@ async def test_native_problems_dock_without_dbt_navigates_and_fixes_one_exact_re
         assert listing.highlighted == 0
         before = panel.site
         await pilot.press('f')
-        assert editor.text == sql.replace('1)', '1') and editor.has_focus
+        assert editor.text == sql.replace('1)', '1') and editor.has_focus and editor.cursor_location == (0, 8)
         editor.action_undo()
         assert editor.text == sql
         await feedback_ready(app, pilot)
@@ -74,6 +82,31 @@ async def test_native_problems_dock_without_dbt_navigates_and_fixes_one_exact_re
         panel._apply(first, before, True)
         assert editor.text == sql
         assert not app.session.history
+
+
+@pilot_test
+async def test_read_only_and_unverified_diagnostics_never_offer_a_local_edit(tmp_path):
+    app = DataPugApp(Session(data_dir=tmp_path))
+    async with app.run_test(size=(58, 24)) as pilot:
+        for sql, read_only in [('select (1', False), ('select 1)', True)]:
+            app.editor.load_text(sql)
+            # Let the document-change handler establish the page's initial permissions first.
+            await feedback_ready(app, pilot)
+            app.editor.read_only = read_only
+            app.action_dbt_problems()
+            await pilot.pause()
+            assert app.editor.read_only == read_only
+            listing = app.query_one('#problems-output-list', OptionList)
+            offered = str(actions(listing).content)
+            assert 'Ask AI' in offered and 'Remove' not in offered and 'Undoable' not in offered
+            await pilot.press('f')
+            assert listing.has_focus and app.editor.text == sql and not app.session.history
+        app.editor.read_only = False
+        await pilot.pause()
+        assert 'Remove extra )' in str(actions(listing).content)
+        app.editor.read_only = True
+        await pilot.pause()
+        assert 'Remove' not in str(actions(listing).content)
 
 
 @pilot_test
@@ -120,10 +153,13 @@ async def test_checked_project_scope_jumps_by_authored_revision_and_discards_on_
         app.editor.move_cursor((0, 6))
         panel.change_scope()
         panel.select(lint)
+        await pilot.pause()
+        assert 'Stale' in str(actions(listing).content) and 'Ask AI' not in str(actions(listing).content)
         panel.activate()
         assert app.editor.cursor_location == (0, 6)
         await pilot.pause()
         assert str(app.screen.query_one('#problem-tools', Button).label) == 'Project SQL tools'
+        assert not app.screen.query('#problem-advice')
         await pilot.press('escape')
         assert app.set_dbt_enabled(False)
         await feedback_ready(app, pilot)
@@ -175,7 +211,7 @@ async def test_function_problems_preserves_query_and_selection_on_cancel(tmp_pat
 async def click_problem(pilot, listing, text):
     index = next(i for i in range(listing.option_count) if text in str(listing.get_option_at_index(i).prompt))
     line, painted = visible_lines(listing, index)[0]
-    await click_cell(pilot, listing, line, painted.index('[FIX]') + 6 if '[FIX]' in painted else len(painted) // 2)
+    await click_cell(pilot, listing, line, len(painted) // 2)
 
 
 @pilot_test
@@ -211,6 +247,7 @@ async def test_file_level_skipped_and_clean_report_rows_open_their_own_targets(t
         await pilot.pause()
         await click_problem(pilot, listing, 'Not analyzed')
         assert app._dbt_file['path'] == skipped
+        assert 'Uses provider' in str(app.screen.query_one('#problem-advice', Button).label)
         assert await pilot.click('#problem-tools')
         await pilot.pause()
         assert app.screen.query_one('#tool-scope').value == 'current' and not app.session.history

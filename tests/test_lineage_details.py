@@ -14,7 +14,7 @@ from datapug.tui.lineage_details import GraphInspector
 from datapug.tui.model_badges import WorkspaceModelBadges
 from tests.test_dbt_exchange import manifest, node, project, put
 from tests.test_dbt_lineage import analyzed, key
-from tests.test_lineage_canvas import CanvasApp, async_test, cached_graph
+from tests.test_lineage_canvas import CanvasApp, async_test, cached_graph, choose_view
 
 
 def text(panel, field):
@@ -73,14 +73,14 @@ async def test_column_cursor_trace_and_queued_activation_cannot_cross_nodes(tmp_
         await pilot.press('i', 'c', 'j')
         panel = canvas.query_one(GraphInspector)
         columns = panel.query_one('#lineage-inspector-columns', OptionList)
-        assert 'Selected: name' in text(panel, 'selection')
+        assert 'Cursor: name' in text(panel, 'selection')
         assert columns.highlighted_option is not None and columns.highlighted_option.id == 'name'
         assert 'integer' in str(columns.get_option('id').prompt)
         columns.focus()
         await pilot.press('up', 'enter')
         assert canvas.view.has_focus and app.trace_events[-1] == (root, 'id')
         assert canvas.trace == app.graph.trace(root, 'id')
-        assert 'Selected: id' in text(panel, 'selection') and 'Trace:' in text(panel, 'selection')
+        assert 'Cursor: id' in text(panel, 'selection') and 'Trace:' in text(panel, 'selection')
         await pilot.press('t')
         assert not text(panel, 'selection')
 
@@ -149,7 +149,7 @@ async def test_empty_selection_and_clear_revoke_inspector_controls(tmp_path):
         await pilot.press('i')
         panel = canvas.query_one(GraphInspector)
         assert canvas.apply_selector('raw.orders')
-        await pilot.click('#lineage-sources')
+        await choose_view(app, pilot, 'sources')
         assert not canvas.focused_key and 'Select a node' in text(panel, 'identity')
         assert not panel.query_one('#lineage-inspector-edit').display
         assert all(not rows.option_count for rows in panel.query(OptionList))

@@ -302,7 +302,7 @@ class GraphInspector(Horizontal):
         rows = self._lists['columns']
         selected = next((i for i, field in enumerate(node.columns) if field.name == self._column), None)
         rows.highlighted = selected if selected is not None else (0 if node.columns else None)
-        detail = f'Selected: {self._column}' if selected is not None else ''
+        detail = f'Cursor: {self._column}' if selected is not None else ''
         if trace is not None:
             detail += ('\n' if detail else '') + f'◆ Trace: {len(trace.edges)} edges'
         self._text('selection', detail)
@@ -319,7 +319,7 @@ class GraphInspector(Horizontal):
                 rows.get_option_at_index(event.option_index) is not event.option):
             return
         if rows is self._lists['columns']:
-            self.canvas.show_trace(self._key, target)
+            self.canvas.follow_column(self._key, target)
         else:
             self.canvas.focus_node(target)
         self.canvas.focus_view()

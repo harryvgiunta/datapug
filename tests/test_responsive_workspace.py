@@ -134,7 +134,7 @@ async def test_query_results_stay_below_editor_across_wide_resizes(parquet_sourc
         assert table.cursor_row == 1
         assert await pilot.click("#results-export")
         assert isinstance(app.screen, ExportModal) and app.screen.snapshot.rows == ((0,), (1,), (2,))
-        assert app.screen.snapshot.selected == (0, 1)
+        assert tuple(app.screen.snapshot.selected) == (0, 1)
         await pilot.press("escape")
         app.action_query_to_fn()
         await pilot.pause()
@@ -193,15 +193,26 @@ async def test_transaction_indicator_survives_maximized_results(parquet_source, 
     app = DataPugApp(Session({parquet_source.id: parquet_source}, data_dir=tmp_path))
     async with app.run_test(size=(80, 24)) as pilot:
         native = app.query_one("#native-destination")
-        for statement, expected in (("begin", "TX open"), ("rollback", "TX idle")):
+        for statement, expected in (("begin", "TX open"), ("rollback", None)):
             app.editor.load_text(statement)
             await pilot.press("ctrl+shift+f5")
             await app.workers.wait_for_complete()
             await pilot.pause()
             assert app._main_outcome.ok and native.is_on_screen
-            assert expected in str(native.content)
+            if expected:
+                assert expected in str(native.content)
+            else:
+                assert "TX idle" not in str(native.content) and "TX idle" in str(native.tooltip)
             await pilot.press("alt+2")
             assert app.editor.has_focus
+        assert await pilot.click("#compact-focus")
+        assert app.editor.is_on_screen and not app.query_one("#output-slot").is_on_screen
+        assert await pilot.click("#compact-surface")
+        assert app.query_one("#results-table").is_on_screen and not app.editor.is_on_screen
+        await pilot.press("alt+2")
+        assert app.editor.has_focus and not app.query_one("#output-slot").is_on_screen
+        assert await pilot.click("#compact-focus")
+        assert app.editor.is_on_screen and app.query_one("#output-slot").is_on_screen
 
 
 @async_test

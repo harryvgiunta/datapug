@@ -94,9 +94,9 @@ def test_keyboard_reaches_changes_across_wrapping_folds_and_scrolling():
             assert '− old;' in frame(editor)[1]
             assert '+    wide界' in frame(editor)[2] and '+' in frame(editor)[3]
             await pilot.press('shift+f7', 'alt+j')
-            assert any('> Apply <' in row and 'Change 1/2' in row for row in frame(editor))
+            assert any('>Apply edit<' in row and 'Change 1/2' in row for row in frame(editor))
             await pilot.press('alt+j', 'alt+a')
-            assert any('> Apply <' in row and 'Change 2/2' in row for row in frame(editor))
+            assert any('>Apply edit<' in row and 'Change 2/2' in row for row in frame(editor))
             assert editor.scroll_offset.y > 0 and editor.cursor_location == (0, 0)
             assert app.applies == [(editor, patch, patch.hunks[1])]
             await pilot.press('alt+j', 'alt+a')

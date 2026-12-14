@@ -1,10 +1,11 @@
 """Offline presentation rules. Neither a graph lens nor a status filter is a dbt selection."""
 from __future__ import annotations
 
+from collections import defaultdict
 from collections.abc import Callable
 from dataclasses import dataclass, field
 
-from datapug.dbt_lineage import LineageGraph
+from datapug.dbt_lineage import ColumnTrace, LineageGraph, node_dbt_selector
 from datapug.lineage_diff import LineageImpactReport, NodeDiffStatus
 
 from .model_badges import WorkspaceModelBadges
@@ -16,6 +17,49 @@ FILTERS = {
     'impacted': ('Impacted', 'Downstream of a change'),
     'ai': ('AI pending', 'Pending AI edits and files awaiting AI review'),
 }
+
+
+@dataclass(frozen=True, slots=True)
+class TraceReview:
+    """Model picks supported by the pinned value path, independent of the viewport."""
+
+    origin: tuple[str, str]
+    models: frozenset[str]
+    consumers: int
+    partial: bool
+
+    @classmethod
+    def from_trace(cls, graph: LineageGraph, origin: tuple[str, str], trace: ColumnTrace) -> TraceReview:
+        # A trace also includes *inputs*. Walk forward from this exact port,
+        # not from every model on the trace (or every column on a join).
+        outputs: dict[tuple[str, str], list[tuple[str, str]]] = defaultdict(list)
+        for edge in trace.edges:
+            outputs[edge.source_model, edge.source_col].append((edge.target_model, edge.target_col))
+        pending = [origin]
+        seen = {origin}
+        while pending:
+            for target in outputs.get(pending.pop(), ()):
+                if target not in seen:
+                    seen.add(target)
+                    pending.append(target)
+        reached = {key for key, _ in seen}
+        models = {key for key in reached if graph.nodes[key].kind == 'model'}
+        selectable = frozenset(key for key in models if node_dbt_selector(graph, key))
+        # An unresolved child can be missing from the value edges entirely.
+        boundary = {key for key, _ in trace.columns}
+        for key in reached:
+            boundary.update(graph.downstream.get(key, ()))
+        partial = (graph.limited or selectable != models or any(
+            not graph.node_evidence[key].complete or
+            (graph.nodes[key].kind == 'model' and key not in graph.analyzed_keys)
+            for key in boundary
+        ))
+        return cls(origin, selectable, len(models) - int(origin[0] in models), partial)
+
+    @property
+    def evidence(self) -> str:
+        count = f'{self.consumers} known consumer' + ('' if self.consumers == 1 else 's')
+        return count + (' · partial evidence / unresolved branches possible' if self.partial else '')
 
 
 def matching_nodes(graph: LineageGraph, candidates: frozenset[str], filters: set[str],

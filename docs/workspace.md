@@ -4,24 +4,24 @@ Keep a draft handy, compare results across runs, and find the shortcut for the p
 
 ## Open, pin or close a page
 
-1. Click **+** immediately before **Run** to open a blank query page without running SQL. The **+** in the file-tab bar and **Ctrl+N** do the same thing. The old draft stays in **Explorer → Pages**. Pages, functions, history and conversations belong to the current connection.
+1. Click **+** in the file-tab bar or press **Ctrl+N** to open a blank query without running SQL. The old draft stays in **Explorer → Pages**. Pages, functions, history and conversations belong to the current connection.
 2. Select a page. Pages stay in creation order, oldest first, even when filtered. Press **Up** on the first row or in an empty list to focus search; **Down** returns to the list.
-3. Click **Pin** (**Alt+P**) on the toolbar to keep a query or file in the tab bar. Tabs stay in page creation order. Click a tab or use **Ctrl+PageUp** and **Ctrl+PageDown**: the selected tab expands in place with a bright underline and, for files, its full project-relative path. Other pinned files show their name without the extension; hover for the full path. Pins, drafts, and cursor positions survive a restart. **Unpin** removes the pin without closing the page.
-4. Click **×** on a tab to close it and remove its pin. Closing a background tab leaves the current editor and caret alone. Closing the current tab (**Alt+W** in the editor) returns to the most recently used tab still open on this connection. The draft stays in **Pages**, where you can reopen it.
+3. Use **⋯** beside page search to duplicate or copy the current SQL query, or remove the highlighted page. Removing a page does not delete a project file.
+4. Click an open tab or use **Ctrl+PageUp** and **Ctrl+PageDown** to cycle. Click **×** (**Alt+W** in the editor) to close the tab but keep its draft. Closing a background tab leaves the active editor and caret alone. Closing the current tab returns to the most recently used open tab on this connection.
 
 After the last page closes, the editor shows **No files open**, even if you switch connections or restart. Select a saved page or use **+** or **Ctrl+N** to start a new query. An untouched startup scratch does not count as an open page after you open a file.
 
 ## Keep or close a result
 
 1. Run a native SQL batch with **Ctrl+Enter** or **F5**. Each statement gets a tab (**Results 1**, **Results 2**, …) with its row count and timing after a successful run. You can select cells, copy them or export results as CSV. In a project-only SQLite workspace, use **Ctrl+Enter** to preview the query without building a model; **F5** performs the selected toolbar action.
-2. Use **Pin** before running again to keep a result. On **Results 1**, Pin creates a separate snapshot; on another result, it keeps that tab. Look for **◆**. The next run replaces unpinned results.
-3. To remove just the selected tab, choose **Close** or press **Ctrl+W**, including on **Results 1**. To hide the whole output *without losing tabs*, click **[x]** or press **Esc** with results focused. Esc clears a grid selection first. Type `\results` in the editor to reopen output.
+2. Choose **Keep** before running again. On **Results 1** this creates a separate snapshot; on another result, it keeps that tab. Look for **◆**. The next run replaces unpinned results.
+3. To remove just the selected result, choose **Tab ×** or press **Ctrl+W**. To hide output *without losing tabs*, choose **Hide** or press **Esc** with results focused. Esc clears a grid selection first. Type `\results` in the editor to reopen output.
 
 ## Arrange the workspace
 
-The file-tab bar shows the current document. On the editor toolbar, the page pin and **View** selector sit between the run controls and the **Find** (⌕), **Format** (¶), and **Actions** (☰) icons. Native SQL uses the selected connection, not the dbt target shown above **Output**. Use the source picker in the footer to switch workspaces.
+**RUNSQL** queries the current source, or previews a query on a project-only SQLite target. Selecting a dbt command does not change what **Ctrl+Enter** does in the SQL editor. Hover or focus a run button for its shortcut. Use the footer source picker to change workspaces and **Alt+E** to choose a dbt target. Open or failed transactions remain visible; hover for routine connection details.
 
-Results starts open below the editor, including at 80×24. Closing output keeps it hidden the next time you start DataPug. On compact terminals, running a query maximizes output; **Alt+2** returns to the editor without losing your caret or result selection. Very short terminals show one surface at a time. **Alt+1** toggles Explorer.
+Results starts open below the editor, including at 80×24. Closing output keeps it hidden the next time you start DataPug. On compact terminals **Focus** gives the editor the space normally reserved for results. **Split** restores both panes. Running a query maximizes output; **Alt+2** switches between results and editor without losing your place. Very short terminals show one surface at a time. **Alt+1** toggles Explorer.
 
 Drag a vertical divider to resize Explorer or the right sidebar. Click **[x]** beside either pane’s tabs to close it. Its icon appears in the header: **◧** below DataPug for Explorer, **◨** on the right for the sidebar. Click the icon to reopen the same tab.
 
@@ -32,6 +32,8 @@ In a dbt project, **AI Edits** and **Git** sit beside **Conversations** and **Ru
 - **dbt selector · all** starts with just the changed dbt resources in that list. You can add dependencies or downstream models and copy the command. Apply proposals and save drafts before running the build. Opening a selector never applies an edit or starts a run.
 
 Drag the **Output** heading or the line beside it up to grow results, down to shrink them. You can also press **Up/Down** on the divider or **Alt+Up/Down** in results. Hold **Shift** to move five rows. When results are maximized, drag down or press **Alt+Down** to bring the editor back if both panes fit.
+
+Open **Actions** (**F10**) and type to filter commands for the current document. For example, search for `uses` on a model to find references. **Backspace** edits the filter; **Ctrl+U** clears it. **Enter** chooses, **Esc** backs out. In a narrow editor look for **Format SQL** here. **Document page with AI** asks your configured provider for a query title and description in the background.
 
 Backslash commands are editor actions, not SQL clauses. You can use one mid-query: only the command is removed. Text inside SQL strings and comments is left alone.
 

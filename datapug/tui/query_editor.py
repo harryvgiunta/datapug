@@ -46,8 +46,8 @@ _KEYWORDS = frozenset(word.lower() for word in KEYWORDS)
 _CALL_TAIL = re.compile(r"\s*\(")
 _MAX_DEFINITION_PREVIEW = 8192
 _HUNK_START = attrgetter('start')
-_APPLY_LABEL = '[ Apply ]'
-_REVIEW_HINT = 'Apply this change · Alt+J selects the next change · Alt+A applies the selection'
+_APPLY_LABEL = '[Apply edit]'
+_REVIEW_HINT = 'Not written · Alt+J selects the next edit · Alt+A applies the selection'
 
 
 def _table_offsets(tokens: tuple[Token, ...], dialect: str) -> set[int]:
@@ -281,6 +281,7 @@ class QueryTextArea(DraftTextArea):
     BINDINGS = [Binding("shift+f7", "toggle_fold", "Toggle section at caret", show=False, id="editor_toggle_fold"),
                 Binding("alt+enter", "add_missing_source", "Add missing source", show=False, priority=True, id="editor_add_missing_source"),
                 Binding("alt+j", "next_change", "Next proposed change", priority=True, id="editor_next_change"),
+                Binding("escape", "leave_proposal", "Skip for now", show=False),
                 Binding("alt+a", "apply_change", "Apply selected change", priority=True, id="editor_apply_change")]
 
     class ApplyHunk(Message):
@@ -331,6 +332,7 @@ class QueryTextArea(DraftTextArea):
         self._fold_regions: dict[int, LineFold] | None = None
         self._inline_diff: InlineChanges | None = None
         self._pending_patch: LinePatch | None = None
+        self.leave_proposal: Callable[[], None] | None = None
         self._diff_lock_reason = ""
         self._selected_change: int | None = None
         self._pressed_hunk: LineHunk | None = None
@@ -365,7 +367,8 @@ class QueryTextArea(DraftTextArea):
     def on_blur(self, event: events.Blur) -> None:
         self._cancel_auto_format()
         self.dismiss_feedback_hover()
-        self._select_change(None)
+        if self.app.focused is None or self.app.focused.id != "proposal-next":
+            self._select_change(None)
 
     def on_leave(self, event: events.Leave) -> None:
         if event.node is self:
@@ -417,6 +420,8 @@ class QueryTextArea(DraftTextArea):
             navigate(insight)
 
     def check_action(self, action: str, parameters: tuple[object, ...]) -> bool | None:
+        if action == 'leave_proposal':
+            return self._pending_patch is not None and self.leave_proposal is not None
         if action == 'next_change':
             return self._pending_patch is not None
         if action == 'apply_change':
@@ -578,6 +583,10 @@ class QueryTextArea(DraftTextArea):
             self._line_cache.clear()
             self.refresh_bindings()
             self.refresh()
+
+    def action_leave_proposal(self) -> None:
+        if self.leave_proposal and self._pending_patch:
+            self.leave_proposal()
 
     def action_next_change(self) -> None:
         patch = self._pending_patch
@@ -1079,7 +1088,7 @@ class QueryTextArea(DraftTextArea):
         button = Style(color=ink.get_contrast_text(1).rich_color, bgcolor=ink.rich_color,
                        bold=True, underline=selected)
         base = self.rich_style
-        label = '> Apply <' if selected else _APPLY_LABEL
+        label = '>Apply edit<' if selected else _APPLY_LABEL
         assert self._pending_patch is not None
         count = len(self._pending_patch.hunks)
         return Strip([Segment(' ' * self.gutter_width, base), Segment(label, button),

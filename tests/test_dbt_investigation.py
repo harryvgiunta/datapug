@@ -11,7 +11,7 @@ from uuid import uuid4
 
 import pytest
 import yaml
-from textual.widgets import Button, DataTable, OptionList, Select, Static
+from textual.widgets import Button, DataTable, OptionList, Static
 
 from datapug import dbt_run as dbt
 from datapug.dbt import DbtError
@@ -224,6 +224,22 @@ async def open_report(pilot, app, run, result):
     return app.screen
 
 
+def test_open_stage_requires_exact_source_not_a_name_in_compiled_output(tmp_path):
+    from datapug.dbt_files import file_revision
+    from datapug.tui.dbt_investigation import CapturedEvidence, ModelVisit
+
+    _, _, evidence, _ = report(tmp_path)
+    sql = "-- base is also mentioned here\nwith\n  base as (select 1 as id)\nselect * from base"
+    model = replace(evidence.models[0], sql=sql, revision=file_revision(sql))
+    observation = CapturedEvidence(TEST_ID, "", Sample(("id",), ((1,),)), (0, 0), None)
+    visit = ModelVisit(model, "base", observation)
+    assert visit.source_row() == 2
+    assert replace(visit, cte="").source_row() is None
+    assert replace(visit, cte="absent").source_row() is None
+    template = "{{ config(materialized='view') }}\n" + sql
+    assert replace(visit, model=replace(model, revision=file_revision(template))).source_row() is None
+
+
 @async_test
 async def test_pilot_disconnected_report_is_inspectable_without_read(tmp_path):
     run, result, _, _ = report(tmp_path, stored=False)
@@ -231,6 +247,15 @@ async def test_pilot_disconnected_report_is_inspectable_without_read(tmp_path):
     app = DataPugApp(session)
     async with app.run_test(size=(140, 50)) as pilot:
         screen = await open_report(pilot, app, run, result)
+        assert not screen.query_one("#invest-cancel").display and not screen.query_one("#invest-compare").display
+        assert not screen.query_one("#invest-rows").display
+        await pilot.resize_terminal(40, 28)
+        await pilot.pause()
+        for name in ('stored', 'fresh', 'copy', 'regression', 'close'):
+            button = screen.query_one('#invest-' + name, Button)
+            assert button.region.width >= len(str(button.label))
+        await pilot.resize_terminal(140, 50)
+        await pilot.pause()
         assert screen.query_one("#invest-stored", Button).disabled and screen.query_one("#invest-fresh", Button).disabled
         assert await pilot.click("#invest-copy")
         assert "No row inspection captured" in app.clipboard and "private_arg" not in app.clipboard
@@ -299,6 +324,7 @@ async def test_postgres_pilot_stored_fresh_and_key_grain_comparison(tmp_path, po
         async with app.run_test(size=(144, 54)) as pilot:
             screen = await open_report(pilot, app, run, result)
             assert screen.sample is None and not session.history
+            assert not screen.query_one("#invest-compare").display and not screen.query_one("#invest-cancel").display
             async def read_button(name):
                 assert await pilot.click("#invest-" + name)
                 async with asyncio.timeout(4):
@@ -307,17 +333,26 @@ async def test_postgres_pilot_stored_fresh_and_key_grain_comparison(tmp_path, po
                 await pilot.pause()
             await read_button("stored")
             assert screen.sample.rows == (("stored-private-value",),), screen.query_one("#invest-status", Static).content
+            assert not screen.query_one("#invest-compare").display
+            assert await pilot.click("#invest-change")
             await read_button("fresh")
             assert screen.sample.rows == ((KEY,), (None,)) and "Fresh" in screen.origin
             grid = screen.query_one("#invest-rows", DataTable)
             grid.focus()
             await pilot.press("enter")
             screen.query_one("#invest-column").value = "id"  # relationships exposes from_field, not the model column
-            screen.query_one("#invest-stage", Select).value = "cte:base"
+            stages = screen.query_one("#invest-stage", OptionList)
+            stages.highlighted = stages.get_option_index("cte:base")
+            await pilot.pause()
+            assert screen.before is None and screen.query_one("#invest-after", Button).disabled
             await read_button("before")
-            screen.query_one("#invest-stage", Select).value = "output"
+            stages.highlighted = stages.get_option_index("output")
+            await pilot.pause()
+            assert screen.after is None and '1 match' in str(stages.get_option('cte:base').prompt)
             await read_button("after")
             assert screen.before.count == 1 and screen.after.count == 2
+            assert '2 matches' in str(stages.get_option('output').prompt)
+            assert not screen.query_one("#invest-cancel").display
             assert await pilot.click("#invest-copy")
             assert "Match-count change: +1" in app.clipboard and "1 extra at grain" in app.clipboard
             assert KEY not in app.clipboard and "private_arg" not in app.clipboard
@@ -329,8 +364,23 @@ async def test_postgres_pilot_stored_fresh_and_key_grain_comparison(tmp_path, po
             assert screen.before.null and screen.before.count == 2
             assert not session.history
             execute_sql(source, f"INSERT INTO {relation} SELECT 'bounded' FROM generate_series(1, 26)")
+            assert await pilot.click("#invest-change")
             await read_button("stored")
             assert len(screen.sample.rows) == 25 and screen.sample.count == "25+"
+            assert not screen.query_one("#invest-compare").display and screen.before is None
+            grid.focus()
+            await pilot.press('enter')
+            assert await pilot.click('#invest-open')
+            await pilot.pause()
+            assert app._dbt_file['path'] == 'models/orders.sql' and app.editor.text == MODEL
+            (run.root / 'models/orders.sql').write_text('select 0 as id', encoding='utf8')
+            app.runs.invalidate(str(run.root))
+            await pilot.press('alt+3')
+            assert await pilot.click('#runs-return')
+            await pilot.pause()
+            assert 'Historical' in str(app.screen.query_one('#capture-status', Static).content)
+            assert app.screen.query_one('#invest-rows', DataTable).row_count == 25
+            assert not app.screen.query('#invest-fresh, #invest-before, #invest-regression') and not session.history
     finally:
         if source.con is not None:
             execute_sql(source, f"DROP TABLE {relation}")

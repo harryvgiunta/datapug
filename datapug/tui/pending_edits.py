@@ -1,7 +1,7 @@
 """Present guarded chat edits on the authored file, never in its document text."""
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, Self
+from typing import TYPE_CHECKING, Self, cast
 
 from textual import events, on
 from textual.app import ComposeResult
@@ -50,31 +50,68 @@ class ApplyFileButton(ReviewButton["LinePatch | FileDiff"]):
         return self
 
 
-class FileReviewBar(Horizontal):
+class FileReviewBar(Vertical):
+    BINDINGS = [Binding("escape", "skip", "Skip for now", show=False),
+                Binding("alt+j", "next_edit", "Next edit", show=False)]
+    warning = ""
+
     DEFAULT_CSS = """
-    FileReviewBar { display: none; height: 1; background: $panel; }
-    FileReviewBar Static { width: 1fr; padding: 0 1; text-wrap: nowrap; text-overflow: ellipsis; }
-    FileReviewBar Button { width: auto; min-width: 11; }
+    FileReviewBar { display: none; height: auto; background: $panel; }
+    FileReviewBar Static { padding: 0 1; }
+    FileReviewBar #proposal-scope { color: $accent; text-style: bold; height: 1;
+        text-wrap: nowrap; text-overflow: ellipsis; }
+    FileReviewBar #proposal-warning { color: $warning; height: auto; }
+    FileReviewBar Horizontal { height: 1; padding: 0 1; }
+    FileReviewBar Button { width: auto; min-width: 0; padding: 0; margin-right: 1; }
     """
 
     def compose(self) -> ComposeResult:
-        yield Static(markup=False)
-        yield ApplyFileButton("Apply All", id="apply-file", variant="success", compact=True,
-                              tooltip="Apply all remaining edits to this file only")
+        yield Static(id="proposal-scope", markup=False)
+        yield Static(id="proposal-warning", markup=False)
+        with Horizontal():
+            yield ApplyFileButton("Apply this file", id="apply-file", variant="success", compact=True,
+                                  tooltip="Apply all remaining edits to this file only")
+            yield Button("Skip for now", id="proposal-skip", compact=True,
+                         tooltip="Leave this proposal pending without writing it (Esc)")
+            yield Button("Next edit", id="proposal-next", compact=True,
+                         tooltip="Select the next edit (Alt+J), then Alt+A to apply it")
 
-    def show_patch(self, patch: LinePatch | None, label: str = "", warning: bool = False) -> None:
+    def show_patch(self, patch: LinePatch | None, label: str = "", *, position: int = 1,
+                   total: int = 1, warning: str = "", page: bool = False) -> None:
         self.display = patch is not None
-        self.query_one(ApplyFileButton).patch = patch
+        self.warning = warning
+        button = self.query_one(ApplyFileButton)
+        button.patch = patch
         if patch is not None:
             count = len(patch.hunks)
-            caption = f"{label} · {count} pending {'edit' if count == 1 else 'edits'}"
-            if warning:
-                caption += " · SQL check failed"
-            self.query_one(Static).update(caption)
+            unit = "draft" if page else "file"
+            button.label = f"Apply this {unit}"
+            button.tooltip = f"Apply all remaining edits to this {unit} only"
+            scope = f"{unit} {position} of {total}" if total > 1 else unit
+            caption = f"PROPOSED · NOT WRITTEN · {scope} · {count} {'edit' if count == 1 else 'edits'} · {label}"
+            self.query_one("#proposal-scope", Static).update(caption)
+            note = self.query_one("#proposal-warning", Static)
+            note.display = bool(warning)
+            note.update(warning)
+
+    @on(Button.Pressed, "#proposal-skip")
+    def action_skip(self) -> None:
+        if isinstance(self.screen, NewFileReview):
+            self.screen.action_back()
+        else:
+            cast("DataPugApp", self.app).pending_edits.skip()
+
+    @on(Button.Pressed, "#proposal-next")
+    def action_next_edit(self) -> None:
+        viewer = (self.screen.query_one(QueryTextArea) if isinstance(self.screen, NewFileReview)
+                  else cast("DataPugApp", self.app).editor)
+        if viewer.pending_patch is self.query_one(ApplyFileButton).patch:
+            viewer.focus()
+            viewer.action_next_change()
 
 
 class NewFileReview(ModalScreen[bool]):
-    """Review a staged file without opening a Page or changing the authored draft."""
+    """Review a proposed file without opening a Page or changing the authored draft."""
 
     BINDINGS = [Binding("escape", "back", "Back")]
     DEFAULT_CSS = """
@@ -113,9 +150,27 @@ class PendingEdits:
     def __init__(self, ide: DataPugApp) -> None:
         self.ide = ide
         self.current: tuple[AIChat, str | None, LinePatch] | None = None
+        self._skipped: LinePatch | None = None
+
+    def show_written(self, path: str) -> None:
+        chat = self.ide.ai_panel.chat
+        if chat and (patch := chat.file_patches().get(path)) is not None:
+            self._skipped = patch
+            self.sync()
+
+    def skip(self) -> None:
+        if self.current is None:
+            return
+        self._skipped = self.current[2]
+        self.sync()
+        self.ide.editor.focus()
+        self.ide._set_status("Skipped for now. Reopen the proposal to review it. Nothing was written.")
 
     def _available(self, chat: AIChat) -> bool:
         ide, target = self.ide, chat.target
+        manager = ide.diff_controller.cached_manager()
+        if manager and manager.mode == DiffMode.BRANCH_COMPARE:
+            return False
         # Selection is per scope (workspace, new-model folder, ...). Only the
         # panel's current chat owns the review, even with the sidebar hidden.
         return bool(chat is ide.ai_panel.chat and target and not target.unavailable
@@ -132,9 +187,6 @@ class PendingEdits:
         chat = ide.ai_panel.chat
         if (not ide.lineage.visible or not chat or not chat.target or not chat.proposal
                 or chat.target.dbt_home != ide._dbt_home or not self._available(chat)):
-            return {}
-        manager = ide.diff_controller.cached_manager()
-        if manager is not None and manager.mode == DiffMode.BRANCH_COMPARE:
             return {}
         return {path: patch for path, patch in chat.file_patches().items() if path and patch.hunks}
 
@@ -154,11 +206,29 @@ class PendingEdits:
         if link and target.dbt_home != link['project_dir']:
             return None
         patch = chat.file_patches().get(path)
-        if patch and patch.hunks and patch.before == ide._page_document(ide.editor.text):
+        if patch and patch is not self._skipped and patch.hunks and patch.before == ide._page_document(ide.editor.text):
             return chat, path, patch
         return None
 
-    def sync(self) -> None:
+    def _warning(self, chat: AIChat, path: str | None) -> str:
+        session = self.ide.session
+        notes = []
+        if chat.query_warning:
+            notes.append("SQL check failed")
+        if (chat.proposal and chat.proposal.kind == "dbt" and chat.target and chat.target.dbt_home
+                and session.ai_dbt_hooks_authorized and session.ai_post_hooks):
+            notes.append("Authorized dbt hooks after final Apply: " + " → ".join(session.ai_post_hooks))
+        manager = self.ide.diff_controller.cached_manager()
+        if path and manager and manager.is_locked(path):
+            notes.append(manager.external_warnings.get(path) or "Earlier edits are on disk · review locked")
+        return " · ".join(notes)
+
+    def _show(self, bar: FileReviewBar, chat: AIChat, path: str | None, patch: LinePatch) -> None:
+        paths = tuple(chat.file_patches())
+        bar.show_patch(patch, path or chat.target_label, position=paths.index(path) + 1, total=len(paths),
+                       warning=self._warning(chat, path), page=path is None)
+
+    def sync(self, *, refresh_diff: bool = True) -> None:
         ide = self.ide
         if not ide._workspace_ready or ide._closing:
             return
@@ -172,15 +242,27 @@ class PendingEdits:
                 viewer.file_format = "yaml" if screen.path.lower().endswith((".yml", ".yaml")) else "sql"
                 viewer.load_text(patch.before)
             viewer.set_pending_patch(patch)
-            screen.query_one(FileReviewBar).show_patch(patch, screen.path)
+            modal_bar = screen.query_one(FileReviewBar)
+            if patch is not None:
+                self._show(modal_bar, screen.chat, screen.path, patch)
+            else:
+                modal_bar.show_patch(None)
         current = self._open_file()
         editor = ide.editor
         patch = current[2] if current else None
-        if current != self.current or editor.pending_patch is not patch:
-            self.current = current
-            editor.set_pending_patch(patch)
-            label = (current[1] or current[0].target_label) if current else ""
-            ide.query_one(FileReviewBar).show_patch(patch, label, bool(current and current[0].query_warning))
+        if patch is None and self.current is None and editor.pending_patch is None:
+            return
+        bar = ide.screen_stack[0].query_one(FileReviewBar)
+        changed = editor.pending_patch is not patch or (self.current is not None and current is None)
+        self.current = current
+        editor.leave_proposal = self.skip if current else None
+        editor.set_pending_patch(patch)
+        if current:
+            self._show(bar, *current)
+        elif bar.display:
+            bar.show_patch(None)
+        if changed and refresh_diff:
+            ide.diff_controller.sync_editor()
 
     def displayed(self, chat: AIChat, path: str | None, patch: LinePatch) -> bool:
         ide = self.ide
@@ -214,15 +296,29 @@ class PendingEdits:
             return
         if not self.displayed(chat, path, patch):
             return
+        if popup is None or isinstance(screen, NewFileReview):
+            bar = screen.query_one(FileReviewBar)
+            if bar.warning != self._warning(chat, path):
+                self.sync()
+                ide._set_status("Review the updated Apply consequences before continuing.")
+                return
         ok = ide.ai_chats.apply(chat, ide.ai_panel, path=path, patch=patch, hunk=hunk)
         self.sync()
+        status = chat.status_text
+        if not ok and chat.validation_error and path:
+            status = f"{path} not written. {chat.validation_error}"
+            if chat.context and chat.proposal:
+                applied = [draft.path for draft in chat.proposal.dbt_drafts
+                           if draft.path != path and chat.context.publication_draft(draft).before != draft.before]
+                if applied:
+                    status = f"Already applied: {', '.join(applied)}. {status}"
         if isinstance(screen, NewFileReview):
             if ok and path not in chat.file_patches():
                 screen.dismiss(True)
             else:
-                screen.query_one('#review-status', Static).update(chat.status_text)
+                screen.query_one('#review-status', Static).update(status)
         elif not ok:
-            ide._set_status(chat.status_text)
+            ide._set_status(status)
         elif popup is not None:
             remaining = chat.file_patches().get(path)
             if remaining is None:
@@ -235,6 +331,7 @@ class PendingEdits:
         target, proposal = chat.target, chat.proposal
         if not target or not proposal or not self._available(chat) or path not in chat.file_patches():
             return
+        self._skipped = None
         if path is None:
             if target.identity[1] != ide._document_identity:
                 ide.open_page(target.identity[1])

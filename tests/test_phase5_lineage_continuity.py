@@ -29,6 +29,7 @@ from datapug.tui.session import Session
 from tests.test_dbt_analysis import feedback_ready
 from tests.test_dbt_exchange import project, put
 from tests.test_dbt_run import _event
+from tests.test_lineage_canvas import choose_view
 from tests.test_lineage_workspace import choose_lineage_action
 from tests.test_native_tui import async_test
 
@@ -405,14 +406,15 @@ async def test_phase5_and_6_execution_scope_modal_evidence_inspector_and_influen
         await pilot.press("escape")
         await pilot.pause()
 
-        # Phase 6: Opt-in Influence Mode toggle via toolbar button stays off by default & toggles cleanly.
+        # Influence is an opt-in display mode independent of the resolved scope.
         assert canvas.influence_mode is False
-        await pilot.click("#lineage-influence")
+        await choose_view(app, pilot, 'influence')
         await pilot.pause()
         assert canvas.influence_mode is True
-        await pilot.click("#lineage-influence")
+        await choose_view(app, pilot, 'influence')
         await pilot.pause()
         assert canvas.influence_mode is False
+        assert canvas.execution_scope is not None and stg_key in canvas.execution_scope.selected_keys
 
 
 @async_test

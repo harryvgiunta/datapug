@@ -31,15 +31,16 @@ still shows the project's indexed resources. Check **Problems** for indexing war
 Switching SQL tabs and returning to Lineage keeps your dragged card positions,
 pan, zoom, focused node, and column trace for the current project and source.
 Dragged cards keep their positions across filters and restarts for that project and
-source. **Reset layout** returns all cards, including hidden cards, to automatic placement.
+source. **View → Reset layout** returns all cards, including hidden cards, to automatic placement.
 
 The graph flows left to right. The selector accepts `model`, `+model`, `model+`,
 `+model+`, bounded forms such as `2+model+1`, and `All`. These are literal names
 and depth operators, not dbt's complete wildcard/set-expression language.
-Use a qualified identity when a name is ambiguous. **Tests**, **Sources**, and
-**Exposures** control visibility; **Columns** expands the column lists.
+Use a qualified identity when a name is ambiguous. Open **View** for **Tests**,
+**Sources**, **Exposures**, **All columns**, branch controls, zoom and layout.
+The graph lists active filters and visibility changes above the cards.
 
-**Inspector** follows the focused card. Drag its left edge to resize it. In a narrow
+**Details** follows the focused card. Drag its left edge to resize it. In a narrow
 terminal it overlays the graph. Select a dependency to navigate, or a column to trace it.
 
 **Focus** isolates one card. Click its left **[+N]** to show direct upstream nodes or
@@ -47,7 +48,7 @@ its right **[+N]** to show direct downstream nodes. Repeat on another card to fo
 branch. **[−N]** collapses it; shared nodes stay visible if another open branch reaches
 them. **Back** returns to your selector and filters.
 
-**Failed**, **Stale**, **Modified**, **Impacted** and **AI pending** narrow the display
+**View → Failed**, **Stale**, **Modified**, **Impacted** and **AI pending** narrow the display
 within the selector. Multiple filters show matches for *any* active filter. Stale
 includes successful runs on older revisions and overdue sources. **Clear filters**
 restores the selector. Exploring a branch can temporarily reveal extra context.
@@ -67,7 +68,10 @@ different card uses only that card and keeps your selection intact.
 | **Enter** | Open the focused resource's authored file |
 | **C** | Expand/collapse the focused card's columns |
 | **A** | Open actions for the selected column on an expanded model card |
-| **T** | Enter/exit column trace mode |
+| **T** | Start a trace at the column cursor or end the pinned trace |
+| **W** | Open View; use arrows and Enter to choose an option |
+| **R** | Review models from the pinned trace |
+| **Space** | Pick or unpick the focused resource |
 | **I** | Show or hide the graph inspector |
 | **Z** | Focus the current card or return to the previous view |
 | **U**, **D** | Toggle the current card's upstream or downstream branch |
@@ -106,6 +110,32 @@ the precise known column ports. The trace bar has clickable hops; branches are
 shown as branches rather than pretending to form a single path. Transformation
 details distinguish passthrough, renamed, derived, and aggregated values.
 
+The **›** cursor moves without changing the pinned **TRACE**. Follow a card,
+click a highlighted port or hop, use Find or Details, or temporarily filter down
+to no matches. Clear the filter to see the path again. A hidden endpoint still
+counts as evidence. Click an unrelated column to start a different trace, or
+end the trace with **T** or **Escape** before tracing from another highlighted port.
+
+### Review known consumers without starting a build
+
+1. Trace `stg_payments.amount`. Suppose `fct_daily` sums the amount and `refunds`
+   renames it. **Review 3 models…** picks those two models and `stg_payments`,
+   even if the cursor moved. A separate `count(*)` is not a value consumer.
+   Upstream inputs, sources, exposures and tests are not proposed as models.
+2. Already made picks? **Keep** returns to the graph unchanged. **Merge** adds
+   the proposed models once each. **Replace** drops the old picks. Check hidden
+   counts before choosing. The resulting picks remain on the graph after closing Scope.
+3. In **Scope**, widen the model review with **Downstream +** when evidence is
+   partial or when row counts, joins or grain could change. Use **Influence** to
+   investigate those effects separately. To use a named selector instead of
+   picks, choose **Load selectors.yml…** and then select a name.
+4. Choose **Resolve via dbt ls** to list resources from the saved project, not
+   unsaved edits. Check the target, direct resources, indirect tests and exclusions.
+   **Highlight on Graph** marks the result without running a build. **SEL** means
+   picked; **EXEC**, **IND-T** and **EXCL** mark the resolved scope, not run results.
+   Changing picks or refreshing the graph clears the overlay. After editing and
+   saving, resolve again. **Run Selection** is a separate action.
+
 **Actions** on a focused node (or right-click) groups the available dbt scopes
 under **Build**, **Run** and **Test**. It also offers **Open SQL**, **Open in Split**,
 **Query Built Relation**, **Compile & Preview Current Draft**,
@@ -130,7 +160,7 @@ protected; edit their entries instead. Deletion never runs tests or changes data
 
 ## Add a test to a model column
 
-1. Expand the model with **C** or turn on **Columns**. Hover over the column and
+1. Expand the model with **C** or turn on **View → All columns**. Hover over the column and
    click the **⋮** that appears at the end of its row. Clicking the name still
    traces the column. With the keyboard, select the row with **Up/Down** and press **A**.
 2. Choose **Add Test…**. Scroll through the built-in tests, your project's generic
@@ -148,10 +178,10 @@ Adding a test does not run dbt or execute SQL.
 
 ## Multi-select, execution scope, diffs, and row influence
 
-- **Multi-select & authoritative scope:** Press **Space** or **Shift+click** nodes to select several resources, then open **Execution Scope (`dbt ls`)** to preview the exact nodes (including indirect tests and `--exclude` rules) that dbt itself will execute before running.
+- **Multi-select & scope:** Press **Space** or **Shift+click** nodes to pick several resources. **Scope (N)** counts picks, including hidden picks. Without picks, Scope uses the focused resource unless you choose a filter or named selector.
 - **Diff & impact overlays:** Overlay Git changes, branch comparisons, or pending AI edits directly on the graph to see added, modified, deleted, and downstream-impacted models and columns.
 - **Run & freshness badges:** Recent run pass/fail/stale states and `dbt source freshness` statuses appear on cards, with direct jump-to-investigation actions on failed nodes.
-- **Row/filter influence:** Toggle **Influence** to inspect join fanout risks, filters, and grain-changing aggregations separately from value-origin column edges.
+- **Row/filter influence:** Toggle **View → Influence** to inspect join fanout risks, filters, and grain-changing aggregations separately from value-origin column edges.
 
 ## Read partial evidence
 
@@ -162,8 +192,9 @@ not proof that none exists elsewhere; unknown types remain unknown. `count(*)`
 counts rows and does not invent a value edge from a particular column.
 
 Column analysis is bounded around the active/focused model. **Partial column
-evidence** means the shown trace is not complete; focusing another card requests
-nearby offline evidence. Model-level scope is independent of that column budget.
+evidence** means a branch may be unresolved. While tracing, navigation keeps
+the analysis anchored. End the trace to request nearby evidence around another
+card. Model-level scope is independent of that column budget.
 Files changed outside DataPug? **dbt → Files → Refresh** refreshes the project and,
 when connected, the catalog; it does not run dbt or your draft.
 

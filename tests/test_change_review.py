@@ -4,8 +4,8 @@ from __future__ import annotations
 from textual.widgets import Button, Input, OptionList, Static, Tab, Tabs, TextArea
 
 from datapug.diff_state import DiffMode
-from datapug.tui.diff_view import BranchCompareScreen, DbtBuildSelectorScreen
-from datapug.tui.pending_edits import NewFileReview
+from datapug.tui.diff_view import BranchCompareScreen, DbtBuildSelectorScreen, UnifiedDiffBar
+from datapug.tui.pending_edits import FileReviewBar, NewFileReview
 from tests.omp_test_support import project_app, script_steps, send_chat
 from tests.test_lineage_diff_and_selector import _git, _make_dbt_repo
 from tests.test_native_tui import async_test
@@ -96,17 +96,19 @@ async def test_git_list_survives_tab_switches_and_reviews_all_layers_without_inl
         assert {"dim_rollup", "new_orders", "fct_legacy_report"} <= set(plan.selectors)
         assert "stg_legacy" not in plan.selectors and "notes" not in plan.selectors
         await pilot.press("escape")
-        await _open_item(app, pilot, removed)
+        await _open_item(app, pilot, removed.rsplit('/', 1)[-1])
         assert "old_id" in app.screen.query_one("#dbt-diff-text", TextArea).text
         assert not (repo / removed).exists()
         await pilot.press("escape")
-        await _open_item(app, pilot, edited)
+        await _open_item(app, pilot, edited.rsplit('/', 1)[-1])
         assert app._dbt_file and app._dbt_file["path"] == edited and "select 30" in app.editor.text
         assert app.diff_controller.git_diff_enabled
         assert await pilot.click("#review-diff")
         await _settle(app, pilot)
         diff = app.screen.query_one("#dbt-diff-text", TextArea).text
         assert "+select 20" in diff and "-select 20" in diff and "+select 30" in diff
+        assert diff.index('GIT · STAGED · HEAD → index') < diff.index('+select 20')
+        assert diff.index('-select 20') > diff.index('GIT · UNSTAGED · index → working tree')
         await pilot.press("escape")
         assert _git(repo, "status", "--porcelain") == before
         _git(repo, "add", "-A")
@@ -152,10 +154,19 @@ async def test_pending_and_published_ai_changes_are_independent_of_git_and_chat_
         assert app.ai_panel.chat is owner and app.editor.pending_patch is owner.file_patches()[orders]
         assert app.query_one("#sidebar-tabs", Tabs).active_tab is ai
         assert app.query_one("#ai-edit-files").is_on_screen and not app.ai_panel.is_on_screen
+        assert "PROPOSED · NOT WRITTEN" in str(app.query_one("#proposal-scope", Static).content)
+        assert "of 2" in str(app.query_one("#proposal-scope", Static).content)
+        assert not app.query_one(UnifiedDiffBar).display
+        assert await pilot.click("#proposal-skip")
+        assert not app.editor.pending_patch and (repo / orders).read_text() == original
+        assert set(owner.file_patches()) == {orders, schema}
+        await _open_item(app, pilot, orders)
         assert await pilot.click("#apply-file")
         await _settle(app, pilot)
         manager = app.diff_controller.active_manager()
         assert manager and manager.is_locked(orders) and str(ai.label) == "AI Edits (2)"
+        assert not app.query_one(FileReviewBar).display and app.query_one(UnifiedDiffBar).display
+        assert "1 file" in str(app.query_one("#diff-bulk", Button).label)
         assert await pilot.click("#sidebar-git")
         await _settle(app, pilot)
         assert await pilot.click("#review-selector")
@@ -171,6 +182,7 @@ async def test_pending_and_published_ai_changes_are_independent_of_git_and_chat_
         assert await pilot.click("#diff-accept-hunk")
         await _settle(app, pilot)
         assert not manager.is_locked(orders) and str(ai.label) == "AI Edits (1)"
+        assert not _git(repo, "diff", "--cached", "--name-only")
         assert await pilot.click("#review-selector")
         assert isinstance(app.screen, DbtBuildSelectorScreen)
         assert set(app.screen.plan.selectors) == {"stg_legacy"}
@@ -209,7 +221,7 @@ async def test_review_tabs_share_one_strip_and_reopen_without_starting_a_chat(tm
         assert app.editor.is_on_screen and app.editor.has_focus
         assert await pilot.click("#show-sidebar")
         assert tabs.active_tab is peers[3] and app.query_one("#review-files").is_on_screen
-        await _open_item(app, pilot, path)
+        await _open_item(app, pilot, "stg_orders.sql")
         assert app.editor.is_on_screen and app.editor.has_focus and "123" in app.editor.text
         assert await pilot.click("#show-sidebar")
         assert await pilot.click(peers[2])
@@ -240,3 +252,51 @@ async def test_new_file_link_is_review_only_and_non_git_is_not_reported_clean(tm
         assert isinstance(app.screen, NewFileReview)
         await pilot.press("escape")
         assert not (home / path).exists() and not app.session.history
+
+
+@async_test
+async def test_partial_apply_switches_comparison_and_stale_companion_cannot_run_hooks(tmp_path):
+    repo = _make_dbt_repo(tmp_path / "shop")
+    orders = "models/staging/stg_orders.sql"
+    schema = "models/staging/schema.yml"
+    original = (repo / orders).read_text(encoding="utf-8")
+    partial = "-- reviewed first\n" + original
+    final = partial + "-- still pending\n"
+    turn = script_steps([
+        ("write_file", {"path": orders, "content": final}),
+        ("edit_file", {"path": schema, "old_text": "Unchanged sibling model", "new_text": "Older orders"}),
+    ])
+    app = project_app(tmp_path, repo, turn, auto_accept=False)
+    app.session.update_settings(ai_post_hooks=("compile", "test"), ai_dbt_hooks_authorized=True)
+    async with app.run_test(size=(165, 60)) as pilot:
+        app.open_dbt_file(str(repo), orders)
+        await send_chat(app, pilot, "Annotate orders and document the legacy sibling")
+        chat = app.ai_panel.chat
+        assert chat and app.editor.pending_patch and len(app.editor.pending_patch.hunks) == 2
+        assert "compile → test" in str(app.query_one("#proposal-warning", Static).content)
+        assert await pilot.click("#proposal-next")
+        assert (repo / orders).read_text() == original
+        await pilot.press("alt+a")
+        await _settle(app, pilot)
+        assert (repo / orders).read_text() == partial
+        assert app.editor.diff_lock_reason and app.editor.pending_patch is chat.file_patches()[orders]
+        assert app.query_one(FileReviewBar).display and not app.query_one(UnifiedDiffBar).display
+        app.editor.focus()
+        await pilot.press("escape")
+        assert not app.query_one(FileReviewBar).display and app.query_one(UnifiedDiffBar).display
+        assert app.editor.diff_lock_reason and (repo / orders).read_text() == partial
+        app.pending_edits.open(chat, orders)
+        await pilot.pause()
+        assert not app.query_one(UnifiedDiffBar).display
+        assert await pilot.click("#apply-file")
+        await _settle(app, pilot)
+        assert (repo / orders).read_text() == final and set(chat.file_patches()) == {schema}
+        app.pending_edits.open(chat, schema)
+        await pilot.pause()
+        external = (repo / schema).read_bytes() + b"\n# teammate edit\n"
+        (repo / schema).write_bytes(external)
+        assert await pilot.click("#apply-file")
+        await _settle(app, pilot)
+        assert (repo / schema).read_bytes() == external and (repo / orders).read_text() == final
+        assert chat.validation_error and not app.query_one(FileReviewBar).display
+        assert not app.session.history and not app.runs.records

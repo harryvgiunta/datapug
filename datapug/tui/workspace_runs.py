@@ -12,6 +12,8 @@ from uuid import uuid4
 from datapug.dbt_run_status import RunFailureItem, RunFixRequest, is_failed_node_status
 from datapug.command_runner import CommandResult, CommandRunnerError, CommandSpec, FingerprintDiff, run_command_streaming
 from datapug.dbt import DbtError
+from datapug.dbt_files import DbtFiles, file_revision
+from datapug.dbt_investigation import verify_inputs, verify_target
 from datapug.dbt_profiles import DbtTarget, route_fingerprint
 from datapug.dbt_run import (
     DBT_STARTUP_MESSAGES,
@@ -24,6 +26,7 @@ from datapug.run_history import MAX_NODES, MAX_RECORDS, RunHistory, RunNode, Run
 
 if TYPE_CHECKING:
     from .app import DataPugApp
+    from .dbt_investigation import CapturedEvidence, ModelVisit
 
 
 @dataclass
@@ -48,6 +51,7 @@ class WorkspaceRuns:
         self._task: asyncio.Task | None = None
         self._started = self._cancelling = False
         self._generation = 0
+        self._capture: tuple[RunRecord, CapturedEvidence] | None = None
 
     def _context(self) -> tuple[str, str]:
         s = self.ide.session
@@ -78,6 +82,7 @@ class WorkspaceRuns:
         if self._scope == scope:
             return
         self._scope = scope
+        self._capture = None
         self._generation += 1
         generation = self._generation
         recent = [r for r in self._unsaved.values() if (r.workspace, r.project) == scope]
@@ -556,17 +561,80 @@ class WorkspaceRuns:
             fix_all=True,
         )
 
+    def failure_description(self, run_id: str, node_id: str) -> str:
+        action = self._actions.get(run_id)
+        result = action.evidence.get(node_id) if action and action.current() else None
+        evidence = result.evidence if result else None
+        if evidence is None:
+            return ''
+        rule = {'unique': 'Expected unique values', 'not_null': 'Expected non-null values',
+                'relationships': 'Expected matching keys', 'accepted_values': 'Expected allowed values'}
+        metric = f'Reported: {evidence.failures} · ' if evidence.failures is not None else ''
+        return metric + rule.get(evidence.kind, 'Data test')
+
+    def has_capture(self, run_id: str, node_id: str) -> bool:
+        return bool(self._capture and self._capture[0] is self.run_record(run_id)
+                    and self._capture[1].node_id == node_id)
+
+    def return_to_evidence(self, run_id: str, node_id: str) -> None:
+        if self._capture and self.has_capture(run_id, node_id):
+            from .dbt_investigation import CapturedEvidenceScreen
+            self.ide.push_screen(CapturedEvidenceScreen(self._capture[1]))
+
+    def _open_model(self, record: RunRecord, run: DbtRun, node: DbtNodeResult, current: Callable[[], bool],
+                    connection: object, visit: ModelVisit) -> None:
+        app = self.ide
+        model, capture = visit.model, visit.capture
+        evidence = node.evidence
+        if (app._modal_open() or self.run_record(record.id) is not record or capture.node_id != node.unique_id
+                or evidence is None or evidence.invocation != record.invocation_id or model not in evidence.models):
+            return
+        # Only the bounded observations survive navigation. Never keep the screen, revalidated plan or guard.
+        self._capture = record, capture
+        app.action_runs()
+        app.runs_panel.select_run_node(record.id, node.unique_id)
+        home = record.project
+        try:
+            if not current() or str(run.root) != home:
+                raise DbtError('Workspace changed.')
+            verify_inputs(run, evidence, model)
+            verify_target(run, evidence, app.session.source, connection)
+            if app.session.dbt_target_settings(home).resolve(run.root, DbtFiles(home).config) != run.target:
+                raise DbtError('Target changed.')
+            for _, link, text in app._linked_dbt_pages(home):
+                if link['path'] == model.path and (link['revision'] != model.revision or file_revision(text) != model.revision):
+                    raise DbtError('The editor contains a different draft or SQL view.')
+        except (DbtError, OSError):
+            app._set_status('Model, draft or context changed. Historical evidence retained; source not opened.')
+            return
+        row = visit.source_row()
+        if app.open_dbt_file(home, model.path, row=row):
+            if app.workspace_layout.compact:
+                app.hide_runs()
+            where = f'{model.path}:{row + 1}' if row is not None else f'{model.path} (file only)'
+            app._set_status(f'{where} · Alt+3 → Return to evidence')
+
     def investigate(self, run_id: str, node_id: str) -> None:
         if self.can_investigate(run_id, node_id):
             from .dbt_investigation import InvestigationScreen
             app, action = self.ide, self._actions[run_id]
-            if action.plan is None:
+            record, plan = self.run_record(run_id), action.plan
+            if plan is None or record is None:
                 return
             session = app.session
-            app.push_screen(InvestigationScreen(action.plan, action.evidence[node_id], session.source,
-                                                app._query_runner, action.current,
-                                                session.dbt_target_settings(str(action.plan.root)),
-                                                min(10, session.query_timeout(session.source))))
+            node, connection = action.evidence[node_id], session.source.con
+
+            def current() -> bool:
+                return (self._actions.get(run_id) is action and action.current() and self.run_record(run_id) is record
+                        and session.source.con is connection)
+
+            def opened(visit: ModelVisit | None) -> None:
+                if visit:
+                    self._open_model(record, plan, node, current, connection, visit)
+
+            app.push_screen(InvestigationScreen(plan, node, session.source, app._query_runner, current,
+                                                session.dbt_target_settings(str(plan.root)),
+                                                min(10, session.query_timeout(session.source))), opened)
 
     def can_revalidate(self, run_id: str) -> bool:
         record = self.run_record(run_id)
@@ -583,6 +651,7 @@ class WorkspaceRuns:
         session = app.session
         scope = self._context()
         source = session.source
+        connection = source.con
         target = app._destination_target
         settings = session.dbt_target_settings(record.project)
         runtime_path = session.dbt_runtime_path
@@ -592,6 +661,7 @@ class WorkspaceRuns:
                 not app._closing
                 and scope == self._context()
                 and source is session.source
+                and source.con is connection and self.run_record(run_id) is record
                 and target == app._destination_target
                 and (settings, runtime_path) == (session.dbt_target_settings(record.project), session.dbt_runtime_path)
             )
@@ -602,6 +672,13 @@ class WorkspaceRuns:
             runtime_path=runtime_path,
             source=source,
         )
+
+        def opened(visit: ModelVisit | None) -> None:
+            if visit and inspection.revalidated_run:
+                node = inspection.revalidated_evidence.get(inspection.preferred_node_id(node_id))
+                if node:
+                    self._open_model(record, inspection.revalidated_run, node, current, connection, visit)
+
         app.push_screen(
             RunRevalidateScreen(
                 inspection,
@@ -611,7 +688,7 @@ class WorkspaceRuns:
                 current=current,
                 settings=settings,
                 timeout=min(10, session.query_timeout(source)),
-            )
+            ), opened,
         )
 
     def find_failed_node(

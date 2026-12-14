@@ -9,14 +9,15 @@ layers:
 from __future__ import annotations
 
 import asyncio
+from dataclasses import dataclass, replace
 from pathlib import Path
-from typing import TYPE_CHECKING, cast
+from typing import TYPE_CHECKING, Self, cast
 
 from rich.text import Text
 from textual import events, on
 from textual.app import ComposeResult
 from textual.binding import Binding
-from textual.containers import Horizontal, Vertical, VerticalScroll
+from textual.containers import Horizontal, HorizontalScroll, Vertical, VerticalScroll
 from textual.content import Content
 from textual.message import Message
 from textual.screen import ModalScreen
@@ -24,7 +25,7 @@ from textual.widgets import Button, Checkbox, DataTable, Input, Select, Static, 
 
 from datapug.ai.overlay import OverlayError, PublicationJournal, RollbackReport
 from datapug.dbt import DbtError
-from datapug.dbt_files import DbtFiles
+from datapug.dbt_files import DbtFiles, file_revision
 from datapug.dbt_index import DbtIndex
 from datapug.dbt_profiles import DbtTarget, DbtTargetSettings
 from datapug.dbt_run import prepare_dbt_run
@@ -40,6 +41,7 @@ from datapug.lineage_diff import (
     analyze_lineage_diff,
 )
 from datapug.shadow_git import (
+    DiffHunk,
     ExternalEditConflict,
     FileDiff,
     GitInitResult,
@@ -51,6 +53,7 @@ from datapug.shadow_git import (
 from datapug.yaml_review import EntryKey
 
 from .dbt import DbtDialog
+from .pending_edits import ReviewButton
 
 if TYPE_CHECKING:
     from .app import DataPugApp
@@ -77,6 +80,8 @@ def render_file_diff_text(
         "renamed": "bold cyan",
     }
     badge = f"[{file_diff.status.upper()}]"
+    if mode == DiffMode.AI_REVIEW:
+        out.append("ON DISK · REVIEW LOCK  ", style="bold yellow")
     out.append(badge + " ", style=status_styles.get(file_diff.status, "bold"))
     if file_diff.status == "renamed" and file_diff.old_path != file_diff.path:
         out.append(f"{file_diff.old_path} → {file_diff.path}", style="bold")
@@ -98,7 +103,7 @@ def render_file_diff_text(
 
     if file_diff.binary:
         out.append(
-            f"Binary file ({file_diff.status}) — inline hunks omitted. Use file-level Accept/Revert.\n",
+            f"Binary file ({file_diff.status}) — inline edits omitted.\n",
             style="italic yellow",
         )
         return out
@@ -185,11 +190,63 @@ class UnifiedDiffRenderer(VerticalScroll):
             self.query_one("#unified-diff-content", Static).update(rendered)
 
 
+@dataclass(frozen=True, slots=True)
+class _Comparison:
+    """The comparison, not the widget reused for the next file, owns a press."""
+
+    manager: DiffStateManager
+    workspace: str
+    mode: DiffMode
+    path: str
+    file: FileDiff | None
+    hunk: int
+    revision: int
+    badge: str
+    files: dict[str, FileDiff]
+    locked: frozenset[str]
+
+
+@dataclass(frozen=True, slots=True)
+class _ReviewAction:
+    name: str
+    comparison: _Comparison
+
+    def matches(self, current: _Comparison) -> bool:
+        shown = self.comparison
+        if shown == current:
+            return True
+        if self.name == "revert-git-hunk" and shown.mode == DiffMode.GIT_DIFF:
+            # The renderer can swap a normalized draft for Git's CRLF patch.
+            # Check the *pressed* hunk against disk in _verify_git_revert.
+            return replace(current, file=shown.file) == shown
+        if self.name not in {"revert-hunk", "revert-all"} or shown.mode != DiffMode.AI_REVIEW:
+            return False
+        # An external write detected between paint and click must reach the
+        # conflict dialog. Never transfer the click to another review or scope.
+        return (replace(current, file=shown.file, files=shown.files) == shown
+                and current.files.keys() == shown.files.keys()
+                and all(diff == shown.files[name] or diff.externally_modified
+                        for name, diff in current.files.items()))
+
+
+class _DiffButton(ReviewButton[_Comparison]):
+    def press(self) -> Self:
+        if self.id and self.patch is not None and self.is_on_screen and not self.disabled:
+            action = _ReviewAction(self.id.removeprefix("diff-"), self.patch)
+            self.post_message(UnifiedDiffBar.ActionRequested(action))
+        return self
+
+
 class UnifiedDiffBar(Vertical):
     """Mode-aware inline diff action bar docked above the editor."""
 
+    BINDINGS = [Binding("escape", "back", "Back", show=False),
+                Binding("tab,right", "step(1)", "Next action", show=False),
+                Binding("shift+tab,left", "step(-1)", "Previous action", show=False)]
+    comparison: _Comparison | None = None
+
     class ActionRequested(Message):
-        def __init__(self, action: str) -> None:
+        def __init__(self, action: _ReviewAction) -> None:
             super().__init__()
             self.action = action
 
@@ -206,9 +263,10 @@ class UnifiedDiffBar(Vertical):
     UnifiedDiffBar.mode-branch {
         border-bottom: solid $accent;
     }
-    #diff-bar-row {
+    #diff-bar-row, #diff-scope, #diff-bulk-row {
         height: 1;
         width: 100%;
+        scrollbar-size-horizontal: 0;
     }
     #diff-mode-badge {
         width: 1fr;
@@ -225,15 +283,18 @@ class UnifiedDiffBar(Vertical):
         padding: 0 1;
         color: $text-muted;
     }
-    #diff-bar-row Button {
+    UnifiedDiffBar Button {
         width: auto;
         min-width: 3;
+        padding: 0;
         height: 1;
         margin: 0 0 0 1;
     }
+    #diff-keep-hint { height: auto; padding: 0 1; color: $text-muted; }
+    #diff-bulk-row { display: none; background: $warning 12%; }
     #diff-external-warning {
         display: none;
-        height: 1;
+        height: auto;
         padding: 0 1;
         background: $warning 25%;
         color: $warning;
@@ -242,33 +303,38 @@ class UnifiedDiffBar(Vertical):
     """
 
     def compose(self) -> ComposeResult:
-        with Horizontal(id="diff-bar-row"):
+        with Horizontal(id="diff-scope"):
             yield Static("", id="diff-mode-badge", markup=False)
             yield Static("", id="diff-hunk-label", markup=False)
-            yield Button("◀", id="diff-prev-hunk", compact=True, tooltip="Previous hunk")
-            yield Button("▶", id="diff-next-hunk", compact=True, tooltip="Next hunk")
-            yield Button("Accept Hunk", id="diff-accept-hunk", variant="success", compact=True,
-                         tooltip="Accept current AI hunk")
-            yield Button("Revert Hunk", id="diff-revert-hunk", variant="error", compact=True,
-                         tooltip="Revert current AI hunk to pre-AI baseline")
-            yield Button("Follow Up", id="diff-follow-up", variant="primary", compact=True,
-                         tooltip="Send this hunk + context back to AI while keeping shadow baseline fixed")
-            yield Button("Accept All", id="diff-accept-all", compact=True,
-                         tooltip="Accept all AI edits and transition to Git Diff")
-            yield Button("Revert All", id="diff-revert-all", compact=True,
-                         tooltip="Revert all AI edits back to pre-AI baseline")
-            yield Button("Revert Git Hunk", id="diff-revert-git-hunk", variant="warning", compact=True,
-                         tooltip="Revert current hunk back to baseline")
-            yield Button("Reset Baseline", id="diff-reset-baseline", compact=True,
-                         tooltip="Checkpoint current working tree as the new shadow baseline (no .git created)")
-            yield Button("Init Git", id="diff-init-git", variant="success", compact=True,
-                         tooltip="Initialize a Git repository here for full Git history and Branch Compare")
-            yield Button("Switch Refs", id="diff-switch-refs", compact=True,
-                         tooltip="Set diff baseline (e.g. main) or compare Git refs")
-            yield Button("dbt Build", id="diff-open-selector", variant="primary", compact=True,
-                         tooltip="Generate dbt build --select command")
-            yield Button("Exit Compare", id="diff-exit-compare", compact=True,
-                         tooltip="Return to local workspace mode")
+        yield Static("Keep resolves review. It does not stage the edit.", id="diff-keep-hint")
+        with HorizontalScroll(id="diff-bar-row"):
+            yield _DiffButton("◀", id="diff-prev-hunk", compact=True, tooltip="Previous edit")
+            yield _DiffButton("▶", id="diff-next-hunk", compact=True, tooltip="Next edit")
+            yield _DiffButton("Keep edit", id="diff-accept-hunk", variant="success", compact=True,
+                              tooltip="Resolve this edit without staging it")
+            yield _DiffButton("Revert edit", id="diff-revert-hunk", variant="error", compact=True,
+                              tooltip="Restore this edit from the pre-AI baseline")
+            yield _DiffButton("Follow up", id="diff-follow-up", variant="primary", compact=True,
+                              tooltip="Send this edit back to AI while keeping the baseline fixed")
+            yield Button("All files ▾", id="diff-bulk", compact=True)
+            yield _DiffButton("Revert Git Hunk", id="diff-revert-git-hunk", variant="warning", compact=True,
+                              tooltip="Revert current hunk back to baseline")
+            yield _DiffButton("Reset Baseline", id="diff-reset-baseline", compact=True,
+                              tooltip="Checkpoint current working tree as the new shadow baseline (no .git created)")
+            yield _DiffButton("Init Git", id="diff-init-git", variant="success", compact=True,
+                              tooltip="Initialize a Git repository here for full Git history and Branch Compare")
+            yield _DiffButton("Switch Refs", id="diff-switch-refs", compact=True,
+                              tooltip="Set diff baseline (e.g. main) or compare Git refs")
+            yield _DiffButton("dbt Build", id="diff-open-selector", variant="primary", compact=True,
+                              tooltip="Generate dbt build --select command")
+            yield _DiffButton("Exit Compare", id="diff-exit-compare", compact=True,
+                              tooltip="Return to local workspace mode")
+        with HorizontalScroll(id="diff-bulk-row"):
+            yield _DiffButton("Keep", id="diff-accept-all", compact=True,
+                              tooltip="Resolve every on-disk review without staging")
+            yield _DiffButton("Revert", id="diff-revert-all", variant="error", compact=True,
+                              tooltip="Restore every locked file to its pre-AI baseline, deleting additions")
+            yield Button("Back", id="diff-bulk-back", compact=True)
         yield Static("", id="diff-external-warning", markup=False)
 
     def on_mount(self) -> None:
@@ -278,34 +344,37 @@ class UnifiedDiffBar(Vertical):
     def update_state(
         self,
         *,
-        visible: bool,
-        mode: DiffMode,
-        badge: str,
-        file_diff: FileDiff | None,
-        active_hunk: int,
+        comparison: _Comparison | None,
         external_warning: str = "",
         is_real_git: bool = True,
     ) -> None:
-        self.display = visible
-        self.set_class(mode == DiffMode.AI_REVIEW, "mode-ai")
+        if comparison != self.comparison:
+            self.comparison = comparison
+            self.query_one("#diff-bulk-row").display = False
+            for button in self.query(_DiffButton):
+                button.patch = comparison
+        self.display = comparison is not None
+        if comparison is None:
+            return
+        mode, file_diff, active_hunk = comparison.mode, comparison.file, comparison.hunk
+        is_ai = mode == DiffMode.AI_REVIEW
+        self.set_class(is_ai, "mode-ai")
         self.set_class(mode == DiffMode.GIT_DIFF, "mode-git")
         self.set_class(mode == DiffMode.BRANCH_COMPARE, "mode-branch")
-        if not visible:
-            return
+        badge = "ON DISK · REVIEW LOCK · Before AI → working tree" if is_ai else comparison.badge
         self.query_one("#diff-mode-badge", Static).update(badge)
         hunks = file_diff.hunks if file_diff else ()
         has_hunks = bool(hunks)
         if file_diff and file_diff.binary:
             hunk_text = f"Binary ({file_diff.status})"
         elif has_hunks:
-            hunk_text = f"Hunk {min(active_hunk + 1, len(hunks))}/{len(hunks)}"
+            hunk_text = f"{'Edit' if is_ai else 'Hunk'} {min(active_hunk + 1, len(hunks))}/{len(hunks)}"
         elif file_diff:
             hunk_text = f"({file_diff.status})"
         else:
             hunk_text = ""
         self.query_one("#diff-hunk-label", Static).update(hunk_text)
 
-        is_ai = mode == DiffMode.AI_REVIEW
         is_git = mode == DiffMode.GIT_DIFF
         is_branch = mode == DiffMode.BRANCH_COMPARE
         nav_visible = len(hunks) > 1
@@ -315,8 +384,18 @@ class UnifiedDiffBar(Vertical):
         self.query_one("#diff-accept-hunk").display = is_ai and file_diff is not None
         self.query_one("#diff-revert-hunk").display = is_ai and file_diff is not None
         self.query_one("#diff-follow-up").display = is_ai and file_diff is not None
-        self.query_one("#diff-accept-all").display = is_ai
-        self.query_one("#diff-revert-all").display = is_ai
+        self.query_one("#diff-keep-hint").display = is_ai
+        bulk = self.query_one("#diff-bulk", Button)
+        bulk.display = is_ai
+        if is_ai:
+            count = len(comparison.locked)
+            scope = f"{count} file{'s' if count != 1 else ''}"
+            bulk.label = f"All {scope} ▾" if count > 1 else "1 file ▾"
+            self.query_one("#diff-accept-all", Button).label = f"Keep {scope}"
+            self.query_one("#diff-revert-all", Button).label = f"Revert {scope}"
+            whole_file = file_diff and (file_diff.binary or file_diff.status in {"added", "deleted"})
+            self.query_one("#diff-accept-hunk", Button).label = "Keep file" if whole_file else "Keep edit"
+            self.query_one("#diff-revert-hunk", Button).label = "Revert file" if whole_file else "Revert edit"
 
         self.query_one("#diff-revert-git-hunk").display = is_git and file_diff is not None and (has_hunks or file_diff.status in {"added", "deleted"})
         self.query_one("#diff-reset-baseline").display = is_git and not is_real_git and file_diff is not None
@@ -333,11 +412,36 @@ class UnifiedDiffBar(Vertical):
         if external_warning:
             warn.update("⚠ " + external_warning)
 
-    @on(Button.Pressed)
-    def _pressed(self, event: Button.Pressed) -> None:
-        if event.button.id and event.button.id.startswith("diff-"):
-            event.stop()
-            self.post_message(self.ActionRequested(event.button.id.removeprefix("diff-")))
+    def action_step(self, direction: int) -> None:
+        buttons = [button for button in self.query(Button) if button.is_on_screen and not button.disabled]
+        focused = self.app.focused
+        if isinstance(focused, Button) and focused in buttons:
+            buttons[(buttons.index(focused) + direction) % len(buttons)].focus()
+
+    @on(Button.Pressed, "#diff-bulk")
+    def _toggle_bulk(self, event: Button.Pressed) -> None:
+        event.stop()
+        row = self.query_one("#diff-bulk-row")
+        row.display = not row.display
+
+    @on(Button.Pressed, "#diff-bulk-back")
+    def action_back(self) -> None:
+        row = self.query_one("#diff-bulk-row")
+        if row.display:
+            row.display = False
+            self.query_one("#diff-bulk").focus()
+        else:
+            cast("DataPugApp", self.app).editor.focus()
+
+
+def label_git_layers(diff: str) -> str:
+    """Label git_change_diff sections without touching any +/- or context lines."""
+    if diff.startswith("Staged\n"):
+        diff = diff.replace("Staged\n", "GIT · STAGED · HEAD → index · next commit\n", 1)
+    working = "GIT · UNSTAGED · index → working tree\n"
+    if diff.startswith("Working tree\n"):
+        return working + diff.removeprefix("Working tree\n")
+    return diff.replace("\n\nWorking tree\n", "\n\n" + working, 1)
 
 
 class BranchCompareScreen(ModalScreen[tuple[str, str, bool] | tuple[str, str, str, bool] | str | None]):
@@ -676,9 +780,11 @@ class RevertConflictScreen(DbtDialog):
     def compose(self) -> ComposeResult:
         plan = self._plan
         if plan.path is None:
-            effect = 'Revert All restores every pending file to its review baseline and deletes files added since then.'
+            count = len(plan.revisions)
+            effect = (f"Reverting {count} file{'s' if count != 1 else ''} restores the pre-AI baseline "
+                      "and deletes files added since then.")
         elif plan.hunk is not None:
-            effect = f'Reverting hunk {plan.hunk.index + 1} discards the changes shown below.'
+            effect = f'Reverting edit {plan.hunk.index + 1} discards the changes shown below.'
         else:
             effect = 'Reverting restores the entire file to its review baseline or deletes it if it was added.'
         with Vertical(classes='dbt-dialog'):
@@ -1436,6 +1542,14 @@ class DiffController:
         self._active_hunks[key] = idx
         return idx
 
+    def _comparison(self, mgr: DiffStateManager, path: str) -> _Comparison:
+        ai = mgr.mode == DiffMode.AI_REVIEW
+        file = mgr.file_diff(path)
+        return _Comparison(mgr, self.ide._workspace_key, mgr.mode, path, file,
+                           self._active_hunk_index(mgr, path, file), self.ide.editor.draft_revision,
+                           mgr.mode_badge(), mgr.all_diffs() if ai else {},
+                           mgr.locked_ai_paths() if ai else frozenset())
+
     def _apply_editor_overlay(self, mgr: DiffStateManager, path: str) -> None:
         ide = self.ide
         if not ide.is_mounted or ide._closing or not ide._workspace_ready:
@@ -1448,9 +1562,11 @@ class DiffController:
         editor = ide.editor
         fdiff = mgr.file_diff(path)
         locked_reason = mgr.lock_reason(path)
-        editor.set_diff_lock(locked_reason)
+        editor.set_diff_lock(locked_reason.replace("Accept or Revert", "Keep or Revert"))
+        if editor.pending_patch is not None or bar.has_class("mode-branch"):
+            ide.pending_edits.sync(refresh_diff=False)
 
-        show_overlay = (
+        show_overlay = editor.pending_patch is None and (
             (mgr.mode == DiffMode.AI_REVIEW and fdiff is not None)
             or mgr.mode == DiffMode.BRANCH_COMPARE
             or (mgr.mode == DiffMode.GIT_DIFF and self._git_diff_active(mgr) and fdiff is not None)
@@ -1460,16 +1576,9 @@ class DiffController:
         cursor_was_visible = editor.cursor_is_visible()
         external_warning = mgr.external_warnings.get(path, "")
         if show_overlay:
-            active_idx = self._active_hunk_index(mgr, path, fdiff)
-            inline = file_diff_to_inline_changes(fdiff)
-            if editor.pending_patch is None:
-                editor.set_inline_diff(inline)
+            editor.set_inline_diff(file_diff_to_inline_changes(fdiff))
             bar.update_state(
-                visible=True,
-                mode=mgr.mode,
-                badge=mgr.mode_badge(),
-                file_diff=fdiff,
-                active_hunk=active_idx,
+                comparison=self._comparison(mgr, path),
                 external_warning=external_warning,
                 is_real_git=mgr.is_real_git,
             )
@@ -1479,7 +1588,7 @@ class DiffController:
         else:
             if not (ide.inline_git and ide.inline_git.enabled):
                 editor.set_inline_diff(None)
-            bar.update_state(visible=False, mode=mgr.mode, badge="", file_diff=None, active_hunk=0)
+            bar.update_state(comparison=None)
         ide._sync_git_diff_toggle()
 
     def sync_editor(self, *, check_external: bool = False, defer_git_diff: bool = False) -> None:
@@ -1500,7 +1609,7 @@ class DiffController:
             editor.set_diff_lock("")
             if not (ide.inline_git and ide.inline_git.enabled):
                 editor.set_inline_diff(None)
-            bar.update_state(visible=False, mode=DiffMode.GIT_DIFF, badge="", file_diff=None, active_hunk=0)
+            bar.update_state(comparison=None)
             ide._sync_git_diff_toggle()
             return
         mgr = self.manager_for(home)
@@ -1508,7 +1617,7 @@ class DiffController:
             self._cancel_draft_timer()
             self._last_synced_draft = None
             editor.set_diff_lock("")
-            bar.update_state(visible=False, mode=DiffMode.GIT_DIFF, badge="", file_diff=None, active_hunk=0)
+            bar.update_state(comparison=None)
             ide._sync_git_diff_toggle()
             return
 
@@ -1524,6 +1633,8 @@ class DiffController:
                 and self._draft_target == (home, path)
             ):
                 editor.set_diff_lock("")
+                if editor.pending_patch is not None or (bar.comparison and bar.comparison.path != path):
+                    bar.update_state(comparison=None)
                 ide._sync_git_diff_toggle()
                 return
             self._cancel_draft_timer()
@@ -1762,6 +1873,49 @@ class DiffController:
         finally:
             self._impact_busy = False
 
+    def _protect_drafts(self, home: str, paths: frozenset[str], *, ai: bool) -> None:
+        """A confirmed disk revert is not consent to overwrite a newer Page."""
+        journal = self.active_journal(home) if ai else None
+        for _, link, draft in self.ide._dbt_page_drafts(home, all_sources=True):
+            path = link["path"]
+            if path not in paths or not draft.dirty:
+                continue
+            # An AI deletion opens a blank placeholder, not an authored empty file.
+            if ai and not link["revision"] and not draft.authored and not draft.edited_preview:
+                manager = self.cached_manager()
+                if manager and (deleted := manager.file_diff(path)) and deleted.status == "deleted":
+                    continue
+            # A just-published editor may still have its pre-write Page revision.
+            if journal and not draft.edited_preview:
+                record = journal.record["entries"].get(path)
+                if record and record.get("after_sha256") == file_revision(draft.authored):
+                    continue
+                # TextArea can normalize CRLF at load time.
+                disk = DbtFiles(home).read(path, missing=True)
+                if disk.revision and disk.text.replace("\r\n", "\n") == draft.authored.replace("\r\n", "\n"):
+                    continue
+            raise DbtError(f"{path} has an unsaved draft. Resolve it before reverting. Nothing was reverted.")
+
+    def _verify_git_revert(self, mgr: DiffStateManager, path: str, reviewed: FileDiff | None, idx: int) -> None:
+        # A draft preview may use difflib. Git's real patch must target the same
+        # lines, not merely the same ordinal after a save or a change to HEAD.
+        live = mgr.shadow.diff_working_tree(path, base_commit=mgr.effective_base_commit())
+        if reviewed and len(live) == 1 and live[0].status == reviewed.status:
+            if reviewed.status in {"added", "deleted"} and live[0] == reviewed:
+                return
+            if reviewed.status == "modified" and idx < min(len(live[0].hunks), len(reviewed.hunks)):
+                before, after = reviewed.hunks[idx], live[0].hunks[idx]
+                # Git may mark all CRLF lines as replaced while the draft diff
+                # normalizes line endings. Require identical old AND new slices.
+                def slices(hunk: DiffHunk):
+                    return (hunk.old_start, hunk.new_start,
+                            [(line.text, line.no_newline) for line in hunk.lines if line.kind != "added"],
+                            [(line.text, line.no_newline) for line in hunk.lines if line.kind != "removed"])
+
+                if before == after or slices(before) == slices(after):
+                    return
+        raise DbtError("The Git comparison changed. Refresh before reverting this edit.")
+
     def _reload_paths_into_editor(self, home: str, paths: tuple[str, ...]) -> None:
         if not paths:
             return
@@ -1790,12 +1944,26 @@ class DiffController:
             ide.dbt_authoring.invalidate()
             ide.git_badge.request_status()
 
-    def handle_bar_action(self, action: str, *, reviewed: FileDiff | None = None,
+    def handle_bar_action(self, action: str | _ReviewAction, *, reviewed: FileDiff | None = None,
                           entry: EntryKey | None = None, confirmation: RevertConfirmation | None = None) -> None:
         mgr = self.active_manager()
         home = self.ide._dbt_home
         path = reviewed.path if reviewed else self.current_path()
         if mgr is None or not home:
+            return
+        request = action
+        if isinstance(action, _ReviewAction):
+            bar = self.ide.screen_stack[0].query_one(UnifiedDiffBar)
+            if (not bar.display or self.ide.editor.pending_patch is not None
+                    or (confirmation is None and (self.ide._modal_open() or not bar.is_on_screen
+                                                   or bar.comparison is not action.comparison))
+                    or not action.matches(self._comparison(mgr, path))):
+                self.ide._set_status("Review changed. Check the current comparison before continuing.")
+                return
+            action = action.name
+            if action in {"accept-all", "revert-all"}:
+                bar.query_one("#diff-bulk-row").display = False
+        if reviewed is None and self.ide.editor.pending_patch is not None:
             return
         fdiff = mgr.file_diff(path) if path else None
         idx = self._active_hunk_index(mgr, path, fdiff) if path else 0
@@ -1808,10 +1976,24 @@ class DiffController:
                 self.ide.editor.move_cursor((min(row, max(0, self.ide.editor.document.line_count - 1)), 0))
                 self._apply_editor_overlay(mgr, path)
                 return
+            if action in {"accept-all", "revert-all", "accept-hunk", "revert-hunk", "follow-up"}:
+                if mgr.mode != DiffMode.AI_REVIEW or not fdiff:
+                    return
+                bulk = action in {"accept-all", "revert-all"}
+                paths = mgr.locked_ai_paths() if bulk else frozenset((path,))
+                if bulk and paths != frozenset(mgr.shadow.tracked_ai_paths()):
+                    raise ShadowGitError("The files under review changed. Review the current scope first.")
+                if action in {"revert-hunk", "revert-all"}:
+                    self._protect_drafts(home, paths, ai=True)
+                else:
+                    live = mgr.shadow.diff_ai_review(None if bulk else path)
+                    expected = mgr.all_diffs() if bulk else {path: fdiff}
+                    if {item.path: item for item in live} != expected:
+                        raise ShadowGitError("The file changed on disk. Review the updated comparison first.")
             if action == "accept-hunk" and path:
                 tr = mgr.accept_hunk(path, idx)
                 self._git_diff_dismissed.discard(str(mgr.workspace))
-                self.ide._set_status(tr.message)
+                self.ide._set_status(tr.message.replace("Accepted", "Kept").replace("AI hunk", "AI edit"))
             elif action == "accept-file" and reviewed is not None:
                 if (mgr.mode != DiffMode.AI_REVIEW or fdiff != reviewed
                         or (entry is None and mgr.shadow.diff_ai_review(path) != [reviewed])):
@@ -1824,17 +2006,20 @@ class DiffController:
             elif action == "accept-all":
                 tr = mgr.accept_all()
                 self._git_diff_dismissed.discard(str(mgr.workspace))
-                self.ide._set_status(tr.message)
+                self.ide._set_status(tr.message.replace("Accepted", "Kept"))
             elif action == "revert-hunk" and path:
                 tr = mgr.revert_hunk(path, idx, confirmation=confirmation)
                 self._reload_paths_into_editor(home, tr.reloaded_paths)
-                self.ide._set_status(tr.message)
+                self.ide._set_status(tr.message.replace("AI hunk", "AI edit"))
             elif action == "revert-all":
                 tr = mgr.revert_all(confirmation=confirmation)
                 self._reload_paths_into_editor(home, tr.reloaded_paths)
                 self.ide._set_status(tr.message)
             elif action == "revert-git-hunk" and path:
                 self.ide._flush_workspace()
+                self._protect_drafts(home, frozenset((path,)), ai=False)
+                displayed = request.comparison.file if isinstance(request, _ReviewAction) else fdiff
+                self._verify_git_revert(mgr, path, displayed, idx)
                 tr = mgr.revert_git_hunk(path, idx)
                 self._reload_paths_into_editor(home, tr.reloaded_paths)
                 self.ide._set_status(tr.message)
@@ -1849,7 +2034,7 @@ class DiffController:
             elif action == "follow-up" and path:
                 fu = mgr.follow_up_context(path, idx)
                 self.ide.ai_panel.start_follow_up(fu.formatted_prompt)
-                self.ide._set_status(f"Follow Up loaded for {path} (hunk {fu.hunk_index + 1}) — baseline stays fixed.")
+                self.ide._set_status(f"Follow up loaded for {path} (edit {fu.hunk_index + 1}) — baseline stays fixed.")
                 return
             elif action == "switch-refs":
                 self.open_branch_compare()
@@ -1869,14 +2054,14 @@ class DiffController:
                 if self.ide._closing or home != self.ide._dbt_home or mgr is not self.active_manager():
                     return
                 if ok and mgr.mode == DiffMode.AI_REVIEW and self.current_path() == path:
-                    self.handle_bar_action(action, confirmation=plan)
+                    self.handle_bar_action(request, confirmation=plan)
                 else:
                     self.sync_editor(check_external=True)
 
             self.ide.push_screen(RevertConflictScreen(plan), confirmed)
             return
         except (ShadowGitError, DbtError) as exc:
-            if confirmation is not None:
+            if mgr.mode == DiffMode.AI_REVIEW:
                 self.sync_editor(check_external=True)
             self.ide._set_status(str(exc))
             return

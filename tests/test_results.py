@@ -9,7 +9,7 @@ from datetime import date
 from decimal import Decimal
 
 from textual.app import App, ComposeResult
-from textual.widgets import Button, Input, Select, Static
+from textual.widgets import Button, Input, RadioButton, Static
 
 from datapug.tui.results import DEFAULT_COLUMN_CAP, ExportModal, ResultsTable
 from datapug.tui.session import PREVIEW_ROW_CAP, RunOutcome, Session
@@ -45,6 +45,9 @@ class ResultsApp(App):
         table = self.query_one(ResultsTable)
         table.show_result(self.result)
         table.focus()
+
+    def on_results_table_selection_changed(self, event: ResultsTable.SelectionChanged) -> None:
+        self.selection = event.control.selection_size, bool(event.control.selected_rows)
 
 
 def run_grid(scenario, result: RunOutcome | None = None, *, session: Session | None = None) -> None:
@@ -235,6 +238,45 @@ def test_range_scrolls_and_stays_within_buffer_then_resets():
     run_grid(scenario, result)
 
 
+def test_selection_size_tracks_rectangle_disjoint_rows_and_reset():
+    async def scenario(app, pilot, table):
+        await pilot.press("right", "shift+down", "shift+right")
+        assert app.selection == ((2, 2), False)
+        await pilot.press("left")
+        assert app.selection == ((0, 0), False)
+        await pilot.press("space", "down", "down", "space")
+        assert app.selection == ((2, 3), True)
+        await pilot.press("escape")
+        assert app.selection == ((0, 0), False)
+        await pilot.click(table, offset=cell_offset(table, -1, 1))
+        assert app.selection == ((4, 1), False)
+        table.show_result(RunOutcome(ok=True, columns=["new"], rows=[[1]], total=1))
+        await pilot.pause()
+        assert app.selection == ((0, 0), False)
+
+    run_grid(scenario)
+
+
+def test_reversed_rectangle_exports_only_marked_fields_with_headers(tmp_path):
+    result = outcome()
+    # Duplicate names cannot be used to identify the selected columns.
+    result.columns[0] = "day"
+
+    async def scenario(app, pilot, table):
+        await pilot.press("down", "right", "right", "shift+left", "shift+up")
+        table.action_export()
+        await pilot.pause()
+        modal = app.screen
+        assert modal.query_one("#export-cells", RadioButton).value
+        assert "amount, day" in str(modal.query_one("#export-summary", Static).content)
+        destination = tmp_path / "rectangle.csv"
+        modal.query_one("#export-path", Input).value = str(destination)
+        await save(pilot, app)
+        assert read_csv(destination) == [["amount", "day"], ["1.20", "2026-09-24"], ["", "2026-09-25"]]
+
+    run_grid(scenario, result)
+
+
 def test_export_selected_and_all_scopes_use_raw_values(tmp_path):
     result = outcome()
 
@@ -245,7 +287,9 @@ def test_export_selected_and_all_scopes_use_raw_values(tmp_path):
         modal = app.screen
         assert isinstance(modal, ExportModal)
         summary = str(modal.query_one("#export-summary", Static).content)
-        assert "2 selected row(s)" in summary
+        assert not list(modal.query("#export-cells"))
+        assert modal.query_one("#export-selected", RadioButton).value
+        assert "2 rows × all 3 fields" in summary
         selected_path = tmp_path / "selected.csv"
         modal.query_one("#export-path", Input).value = str(selected_path)
         await pilot.pause()
@@ -256,10 +300,10 @@ def test_export_selected_and_all_scopes_use_raw_values(tmp_path):
         table.action_export()
         await pilot.pause()
         modal = app.screen
-        modal.query_one("#export-scope", Select).value = "all"
+        await pilot.press("tab", "down", "space")
         modal.query_one("#export-path", Input).value = str(tmp_path / "all.csv")
         await pilot.pause()
-        assert "4 all row(s)" in str(modal.query_one("#export-summary", Static).content)
+        assert "4 rows × all 3 fields" in str(modal.query_one("#export-summary", Static).content)
         await save(pilot, app)
         assert read_csv(tmp_path / "all.csv") == serialized_rows(result, range(4))
 
@@ -267,13 +311,16 @@ def test_export_selected_and_all_scopes_use_raw_values(tmp_path):
 
 
 def test_open_export_keeps_snapshot_when_result_and_nested_values_change(tmp_path):
-    result = RunOutcome(ok=True, columns=["value"], rows=[[[1, 2]]], total=1)
+    result = RunOutcome(ok=True, columns=["private", "value"], rows=[["omit", [1, 2]]], total=1)
 
     async def scenario(app, pilot, table):
+        await pilot.click(table, offset=cell_offset(table, 0, 1))
+        await pilot.press("ctrl+c")
+        assert app.clipboard == "[1, 2]"  # Single-cell copy has no header; CSV does.
         table.action_export()
         await pilot.pause()
         modal = app.screen
-        result.rows[0][0].append(3)
+        result.rows[0][1].append(3)
         table.show_result(RunOutcome(ok=True, columns=["new"], rows=[[99]], total=1))
         destination = tmp_path / "snapshot.csv"
         modal.query_one("#export-path", Input).value = str(destination)
@@ -347,7 +394,8 @@ def test_export_errors_stay_in_modal_and_header_only_result_can_be_exported(tmp_
         table.action_export()
         await pilot.pause()
         modal = app.screen
-        assert "0 all row(s)" in str(modal.query_one("#export-summary", Static).content)
+        assert "Headers only" in str(modal.query_one("#export-summary", Static).content)
+        assert [option.id for option in modal.query(RadioButton)] == ["export-all"]
         modal.query_one("#export-path", Input).value = str(tmp_path / "missing" / "out.csv")
         await pilot.pause()
         await save(pilot, app)
@@ -377,7 +425,10 @@ def test_full_export_failing_on_later_page_preserves_destination(tmp_path, d1_so
         table.action_export()
         await pilot.pause()
         modal = app.screen
-        modal.query_one("#export-scope", Select).value = "full"
+        assert modal.query_one("#export-all", RadioButton).value
+        await pilot.click("#export-full")
+        summary = str(modal.query_one("#export-summary", Static).content)
+        assert "LIMIT and OFFSET" in summary and "data may have changed" in summary and "ORDER BY" in summary
         modal.query_one("#export-path", Input).value = str(destination)
         await pilot.pause()
         await save(pilot, app)
@@ -394,6 +445,36 @@ def test_full_export_failing_on_later_page_preserves_destination(tmp_path, d1_so
         assert table.raw_rows == ((1, None),)
 
     run_grid(scenario, result, session=session)
+
+
+def test_full_export_checks_original_source_and_busy_state_again_before_writing(
+    tmp_path, d1_source, d1_harness, parquet_source,
+):
+    session = Session({d1_source.id: d1_source})
+    result = session.run("SELECT id FROM records ORDER BY id")
+    destination = tmp_path / "busy.csv"
+    requests = len(d1_harness.requests)
+
+    async def busy(app, pilot, table):
+        table.action_export()
+        await pilot.pause()
+        app.screen.query_one("#export-path", Input).value = str(destination)
+        await pilot.click("#export-full")
+        session.busy = "Query running"
+        await save(pilot, app)
+        assert "Query running" in str(app.screen.query_one("#export-message", Static).content)
+        assert session.busy == "Query running" and not destination.exists()
+        await pilot.press("escape")
+
+    async def different_connection(app, pilot, table):
+        table.action_export()
+        await pilot.pause()
+        assert not list(app.screen.query("#export-full"))
+        await pilot.press("escape")
+
+    run_grid(busy, result, session=session)
+    run_grid(different_connection, result, session=Session({parquet_source.id: parquet_source}))
+    assert len(d1_harness.requests) == requests
 
 
 def test_no_result_has_no_export_and_copy_does_not_destroy_clipboard():

@@ -375,6 +375,7 @@ async def test_pending_ai_review_badge_pre_apply_and_post_apply_across_views(tmp
         await pilot.pause()
 
         # 3) Accepting all AI edits transitions to GIT_DIFF -> [AI] clears and [GIT~] appears!
+        assert await pilot.click("#diff-bulk")
         assert await pilot.click("#diff-accept-all")
         await pilot.pause(0.3)
         await app.workers.wait_for_complete()
@@ -607,9 +608,7 @@ async def test_native_source_schema_badges_strip_cleanly_when_dbt_disabled_and_b
     app = DataPugApp(session)
     async with app.run_test(size=(150, 48)) as pilot:
         assert app.set_dbt_enabled(True) and app.set_dbt_project_dir(str(repo))
-        await pilot.pause(0.4)
-        await app.workers.wait_for_complete()
-        await pilot.pause(0.2)
+        await _wait_for_condition(pilot, lambda: "[GIT~]" in _schema_label(app, "records"))
 
         schema_btn = app.query_one("#schema-diff-baseline", Button)
         assert schema_btn.display

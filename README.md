@@ -13,7 +13,7 @@ uv tool install --python 3.13 git+https://github.com/harryvgiunta/datapug.git
 datapug .
 ```
 
-No project yet? [Use the standalone Pagila dbt template](https://github.com/harryvgiunta/pagila-analytics/generate), clone your copy and run `datapug .` inside it. Or run `datapug --setup` and choose **Choose example project → sqlite (no docker required)** to [download a local copy](docs/examples.md#sqlite-dbt-example). No database credentials needed. To open DataPug without a project, run `datapug` without the dot.
+No project yet? Run `datapug --setup` and choose **Try DataPug** to [download a local SQLite example](docs/examples.md#sqlite-dbt-example). No database credentials needed. Or [use the standalone Pagila dbt template](https://github.com/harryvgiunta/pagila-analytics/generate), clone your copy and run `datapug .` inside it. To open DataPug without a project, run `datapug` without the dot.
 
 DataPug checks for [updates](docs/install.md#upgrade-datapug) on startup. To install one now, close DataPug and run `datapug upgrade`. You can also enable automatic updates in **Settings → General**.
 
@@ -25,7 +25,7 @@ DataPug checks for [updates](docs/install.md#upgrade-datapug) on startup. To ins
 | See where a model or column gets its data | [Trace lineage, step by step](docs/lineage.md) |
 | Check what depends on a model before editing it | [Review the impact of a change](docs/lineage.md#review-the-impact-of-a-change) |
 | Find where a failing key was lost or duplicated | [Investigate a failed test](docs/investigate-tests.md) · [Watch the walkthrough](assets/investigate-order-grain.gif) |
-| Run SQL | [Run a query](docs/sql.md#run-a-query): **Ctrl+Shift+Enter** runs the statement at the caret; **Ctrl+Enter** runs the selection or script. |
+| Run SQL | [Run a query](docs/sql.md#run-a-query): **Ctrl+Enter** runs the selection or script. **Ctrl+Shift+Enter** invokes the selected toolbar action. Use `\run-statement` for only the statement at the caret. |
 | Find a shortcut or use a small terminal | [Workspace and keys](docs/workspace.md) |
 
 For installation, dbt editing, AI, and settings, see the [user guide](GUIDE.md).
