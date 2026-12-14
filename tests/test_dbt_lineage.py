@@ -8,7 +8,11 @@ import pytest
 from datapug.dbt_analysis import ColumnDefinition, ColumnLineage, ColumnOrigin, DbtAnalysis, analyze_file
 from datapug.dbt_files import DbtFiles
 from datapug.dbt_index import DbtIndex
-from datapug.dbt_lineage import LineageGraph, compact_type, layer_badge, parse_selector
+from datapug.dbt_lineage import (
+    LineageGraph, compact_type, format_selector_expression, layer_badge, parse_selector,
+    parse_selector_expression, selector_excludes_node, selector_with_exclusions,
+    selector_without_exclusion, selector_without_exclusions,
+)
 from datapug.sql import ColumnDef, SchemaContext, TableDef
 from tests.test_dbt_exchange import manifest, node, project, put
 
@@ -412,3 +416,131 @@ def test_layer_badge(layer, badge):
 ])
 def test_compact_type_keeps_unknowns_unknown(type_name, badge):
     assert compact_type(type_name) == badge
+
+
+def test_parse_selector_expression_and_invalid_exclusions():
+    expr = parse_selector_expression('+survey_invite+ --exclude stg_noisy rpt_legacy+')
+    assert expr.include_tokens == ('+survey_invite+',)
+    assert expr.exclude_tokens == ('stg_noisy', 'rpt_legacy+')
+    assert len(expr.include) == 1 and expr.include[0].name == 'survey_invite'
+    assert expr.include[0].upstream is None and expr.include[0].downstream is None
+    assert [(s.name, s.upstream, s.downstream) for s in expr.exclude] == [
+        ('stg_noisy', 0, 0),
+        ('rpt_legacy', 0, None),
+    ]
+
+    exclude_only = parse_selector_expression('--exclude stg_noisy')
+    assert len(exclude_only.include) == 1 and exclude_only.include[0].all
+    assert exclude_only.include_tokens == ()
+    assert exclude_only.exclude_tokens == ('stg_noisy',)
+
+    with_select_flag = parse_selector_expression('--select +a+ b --exclude +c --exclude d+')
+    assert with_select_flag.include_tokens == ('+a+', 'b')
+    assert with_select_flag.exclude_tokens == ('+c', 'd+')
+
+    assert format_selector_expression(('+survey_invite+',), ('a', 'b', 'a')) == '+survey_invite+ --exclude a b'
+    assert format_selector_expression((), ('a',)) == 'All --exclude a'
+    assert format_selector_expression(('+survey_invite+',), ()) == '+survey_invite+'
+
+    for bad in (
+        '', '   ', '--exclude', '+a+ --exclude', 'All --exclude --exclude a',
+        'All --exclude --select a', '--select', 'All --unknown a',
+        '+a+ --exclude ++bad', '+a+ --exclude All+', 'a\nb',
+        'a ' * 130, 'a' * 4097,
+    ):
+        with pytest.raises(ValueError) as error:
+            parse_selector_expression(bad)
+        assert 'Invalid selector' in str(error.value) and len(str(error.value)) < 200
+
+
+def test_graph_select_with_exclusions_and_tests_toggle(tmp_path):
+    index = diamond(tmp_path)
+    graph = LineageGraph(index, {}, (key(index, 'd'),))
+    assert graph.select('+d+ --exclude b') == keys(index, 'a', 'c', 'd', 'e', 'joiner')
+    assert graph.select('+d+ --exclude +b') == keys(index, 'c', 'd', 'e', 'joiner')
+    assert graph.select('+d+ --exclude d+') == keys(index, 'a', 'b', 'c')
+    assert graph.select('+d+ --exclude b c') == keys(index, 'a', 'd', 'e', 'joiner')
+    assert graph.select('--exclude sibling other') == keys(index, 'a', 'b', 'c', 'd', 'e', 'joiner')
+    assert graph.select('b c --exclude c') == keys(index, 'b')
+    assert graph.select('d --exclude d') == frozenset()
+    with pytest.raises(ValueError, match='No resource matches'):
+        graph.select('+d+ --exclude missing')
+
+    # Tests excluded when Tests On remain valid no-ops when Tests Off; excluding an owner hides owner-only tests.
+    tests_dir = tmp_path / 'tests_proj'
+    tests_dir.mkdir()
+    test_index = indexed(tests_dir, {'orders': 'select 1 as id', 'customers': 'select 1 as id'}, properties='''
+version: 2
+models:
+  - name: orders
+    columns:
+      - name: id
+        data_tests: [not_null]
+  - name: customers
+    columns:
+      - name: id
+        data_tests: [not_null]
+''', files={'tests/order_check.sql': "select o.id from {{ ref('orders') }} o cross join {{ ref('customers') }} c"})
+    tgraph = LineageGraph(test_index, {})
+    orders, customers = key(test_index, 'orders'), key(test_index, 'customers')
+    singular = next(r.key for r in test_index.resources.values() if r.path == 'tests/order_check.sql')
+    order_only_tests = {t.key for t in test_index.tests[orders]} - {singular}
+    customer_tests = {t.key for t in test_index.tests[customers]}
+    assert tgraph.select('All --exclude orders', tests=True) == {customers} | customer_tests
+    assert not (tgraph.select('All --exclude orders', tests=True) & order_only_tests)
+    assert singular not in tgraph.select('All --exclude order_check', tests=True)
+    assert tgraph.select('All --exclude order_check', tests=False) == {orders, customers}
+
+
+def test_selector_token_and_exclusion_mutation_helpers(tmp_path):
+    index = indexed(tmp_path, {
+        'orders': "select id from {{ source('landing', 'orders') }}",
+        'stg_a': "select id from {{ ref('orders') }}",
+        'fct_b': "select id from {{ ref('stg_a') }}",
+    }, properties='''
+version: 2
+sources:
+  - name: landing
+    tables: [{name: orders, columns: [{name: id}]}]
+models:
+  - name: orders
+    columns: [{name: id, data_tests: [not_null]}]
+''', files={'tests/check_orders.sql': "select * from {{ ref('orders') }}"})
+    graph = LineageGraph(index, {})
+    orders = key(index, 'orders')
+    stg_a = key(index, 'stg_a')
+    fct_b = key(index, 'fct_b')
+    src = index.resolve('source', ('landing', 'orders'), {}).key
+    singular = next(r.key for r in index.resources.values() if r.path == 'tests/check_orders.sql')
+    generic = next(t.key for t in index.tests[orders] if t.type == 'not_null')
+
+    assert graph.selector_token(stg_a) == 'stg_a'
+    # Model `orders` shares its bare display name with source `landing.orders`, so it disambiguates.
+    assert graph.selector_token(orders) == 'demo.orders'
+    assert graph.selector_token(src) == 'landing.orders'
+    assert graph.select('All --exclude demo.orders') == {src, stg_a, fct_b}
+    assert graph.selector_token(singular) == 'check_orders'
+    assert graph.selector_token(generic) is None
+
+    sel = selector_with_exclusions(graph, '+stg_a+', ((fct_b, False, False),))
+    assert sel == '+stg_a+ --exclude fct_b'
+    assert selector_excludes_node(graph, sel, fct_b)
+    assert not selector_excludes_node(graph, sel, src)
+
+    # Second exclusion appends; duplicate is ignored; broader direction upgrades cleanly.
+    sel = selector_with_exclusions(graph, sel, ((src, False, False), (fct_b, False, False)))
+    assert sel == '+stg_a+ --exclude fct_b landing.orders'
+    sel = selector_with_exclusions(graph, sel, ((fct_b, False, True),))
+    assert sel == '+stg_a+ --exclude landing.orders fct_b+'
+    sel = selector_with_exclusions(graph, sel, ((fct_b, True, False),))
+    assert sel == '+stg_a+ --exclude landing.orders +fct_b+'
+
+    # Removing one exclusion preserves the other; clearing drops --exclude altogether.
+    sel = selector_without_exclusion(graph, sel, fct_b)
+    assert sel == '+stg_a+ --exclude landing.orders'
+    assert selector_without_exclusion(graph, sel, src) == '+stg_a+'
+    assert selector_without_exclusions(graph, '+stg_a+ --exclude fct_b landing.orders') == '+stg_a+'
+    assert selector_without_exclusions(graph, '--exclude fct_b') == 'All'
+
+    with pytest.raises(ValueError, match='no literal selector'):
+        selector_with_exclusions(graph, 'All', ((generic, False, False),))

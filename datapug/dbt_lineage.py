@@ -36,6 +36,8 @@ _MAX_MODEL_EDGES = 40_000
 _MAX_COLUMN_EDGES = 8192
 _MAX_COLUMNS = 512
 _MAX_SELECTOR = 1024
+_MAX_SELECTOR_EXPR = 4096
+_MAX_SELECTOR_TOKENS = 128
 _SELECTOR = re.compile(r'(?:(\d*)\+)?([^+\s,]+?)(?:\+(\d*))?\Z')
 _KEY_SELECTOR = re.compile(r'(?:(\d*)\+)?(.+?)(?:\+(\d*))?\Z')
 _NEWLINE = re.compile(r'\r\n?|\n')
@@ -135,6 +137,16 @@ class LineageSelector:
     all: bool = False
 
 
+@dataclass(frozen=True, slots=True)
+class LineageSelectorExpression:
+    """Parsed lineage selector bar expression supporting unions and ``--exclude``."""
+
+    include: tuple[LineageSelector, ...]
+    exclude: tuple[LineageSelector, ...] = ()
+    include_tokens: tuple[str, ...] = ()
+    exclude_tokens: tuple[str, ...] = ()
+
+
 def parse_selector(selector: str, *, known_keys: Collection[str] = ()) -> LineageSelector:
     """Parse literal dbt identities and directional selection syntax.
 
@@ -165,6 +177,87 @@ def parse_selector(selector: str, *, known_keys: Collection[str] = ()) -> Lineag
         raise ValueError('Invalid selector; All cannot have depth operators and identities need nonempty parts.')
 
     return LineageSelector(name, depth(before), depth(after))
+
+
+def parse_selector_expression(selector: str, *, known_keys: Collection[str] = ()) -> LineageSelectorExpression:
+    """Parse a space-separated lineage selector expression with optional ``--exclude`` terms.
+
+    Accepted examples:
+      ``All``, ``+orders+``, ``+orders+ --exclude stg_noisy``,
+      ``+orders+ --exclude stg_noisy rpt_legacy+``, ``--exclude stg_noisy``,
+      ``stg_a stg_b --exclude stg_b``.
+    Opaque internal keys (including spaces) are preserved when matched verbatim.
+    """
+    if not isinstance(selector, str) or len(selector) > _MAX_SELECTOR_EXPR:
+        raise ValueError(f'Invalid selector; expression must be at most {_MAX_SELECTOR_EXPR} characters.')
+    if any(ord(c) < 32 for c in selector):
+        raise ValueError('Invalid selector; control characters are not allowed.')
+    raw = selector.strip()
+    if not raw:
+        raise ValueError('Invalid selector; use a resource name, +name+, --exclude name, or All.')
+    if raw in known_keys:
+        parsed = LineageSelector(raw)
+        return LineageSelectorExpression((parsed,), (), (raw,), ())
+    keyed = _KEY_SELECTOR.fullmatch(raw)
+    if keyed is not None and keyed[2] in known_keys:
+        parsed = parse_selector(raw, known_keys=known_keys)
+        return LineageSelectorExpression((parsed,), (), (raw,), ())
+
+    tokens = raw.split()
+    if len(tokens) > _MAX_SELECTOR_TOKENS:
+        raise ValueError(f'Invalid selector; at most {_MAX_SELECTOR_TOKENS} selector terms are supported.')
+    include: list[LineageSelector] = []
+    exclude: list[LineageSelector] = []
+    include_tokens: list[str] = []
+    exclude_tokens: list[str] = []
+    mode = 'include'
+    expecting_operand = False
+    flag_name = ''
+    for token in tokens:
+        if token == '--exclude':
+            if expecting_operand:
+                raise ValueError(f'Invalid selector; {flag_name} requires at least one resource.')
+            mode = 'exclude'
+            expecting_operand = True
+            flag_name = token
+            continue
+        if token in {'--select', '-s'}:
+            if expecting_operand:
+                raise ValueError(f'Invalid selector; {flag_name} requires at least one resource.')
+            mode = 'include'
+            expecting_operand = True
+            flag_name = token
+            continue
+        if token.startswith('--'):
+            raise ValueError(f'Invalid selector; unknown option {token[:40]!r} (use --exclude).')
+        parsed = parse_selector(token, known_keys=known_keys)
+        expecting_operand = False
+        if mode == 'exclude':
+            exclude.append(parsed)
+            exclude_tokens.append(token)
+        else:
+            include.append(parsed)
+            include_tokens.append(token)
+    if expecting_operand:
+        raise ValueError(f'Invalid selector; {flag_name} requires at least one resource.')
+    if not include:
+        include.append(LineageSelector('', all=True))
+    return LineageSelectorExpression(
+        tuple(include), tuple(exclude), tuple(include_tokens), tuple(exclude_tokens),
+    )
+
+
+def format_selector_expression(
+    include_tokens: Iterable[str],
+    exclude_tokens: Iterable[str] = (),
+) -> str:
+    """Render include and exclude tokens into a canonical lineage selector string."""
+    inc = tuple(tok for tok in (t.strip() for t in include_tokens) if tok)
+    exc = tuple(dict.fromkeys(tok for tok in (t.strip() for t in exclude_tokens) if tok))
+    base = ' '.join(inc) if inc else 'All'
+    if not exc:
+        return base
+    return f'{base} --exclude ' + ' '.join(exc)
 
 
 def compact_type(type_name: str) -> str:
@@ -659,34 +752,137 @@ class LineageGraph:
             raise ValueError(f'Ambiguous resource selector {name[:120]!r}; use a full resource key.')
         return next(iter(matches))
 
+    def _resolve_exclude(self, name: str, tests: bool = False) -> str | None:
+        """Resolve an exclude target; when tests are hidden, a unique test match is a no-op."""
+        if name in self.nodes:
+            return name
+        if name in self.test_nodes:
+            return name if tests else None
+        all_matches = self._aliases.get(name, frozenset())
+        if tests:
+            if not all_matches:
+                raise ValueError(f'No resource matches selector {name[:120]!r}; tests are hidden unless enabled.')
+            if len(all_matches) != 1:
+                raise ValueError(f'Ambiguous resource selector {name[:120]!r}; use a full resource key.')
+            return next(iter(all_matches))
+        structural = all_matches.intersection(self.nodes)
+        if len(structural) == 1:
+            return next(iter(structural))
+        if len(structural) > 1:
+            raise ValueError(f'Ambiguous resource selector {name[:120]!r}; use a full resource key.')
+        test_matches = all_matches.intersection(self.test_nodes)
+        if len(test_matches) == 1:
+            return None
+        if len(test_matches) > 1:
+            raise ValueError(f'Ambiguous resource selector {name[:120]!r}; use a full resource key.')
+        raise ValueError(f'No resource matches selector {name[:120]!r}; tests are hidden unless enabled.')
+
+    def selector_token(self, key: str) -> str | None:
+        """Return the shortest readable, unambiguous, whitespace-free selector token for one node."""
+        if key not in self._node_keys:
+            return None
+        node = self.node(key)
+        resource = self.index.resources.get(key)
+        candidates: list[str] = []
+        if resource is not None:
+            base = f'{resource.source}.{resource.name}' if resource.source else resource.name
+            version = f'.v{resource.version}' if resource.version else ''
+            qualified = f'{resource.package}.{base}' if resource.package else base
+            if version:
+                candidates.extend((base + version, qualified + version, f'{resource.kind}.{qualified}{version}'))
+            else:
+                candidates.append(base)
+                if node.display_name != base:
+                    candidates.append(node.display_name)
+                candidates.extend((qualified, f'{resource.kind}.{qualified}'))
+            # Allow clean manifest unique_ids, never opaque local kind:path:row:(...) keys.
+            if ':' not in key:
+                candidates.append(key)
+        else:
+            if node.relation:
+                candidates.append(node.relation)
+            candidates.extend((node.display_name, key))
+
+        in_tests = key in self.test_nodes
+
+        def accepts(token: str, *, include_tests: bool) -> bool:
+            if not token or token in {'All', '--exclude', '--select', '-s'} or token.startswith('--'):
+                return False
+            if any(ch.isspace() for ch in token):
+                return False
+            try:
+                parsed = parse_selector(token, known_keys=self._node_keys)
+            except ValueError:
+                return False
+            if parsed.all or parsed.upstream != 0 or parsed.downstream != 0:
+                return False
+            try:
+                return self._resolve(parsed.name, tests=include_tests) == key
+            except ValueError:
+                return False
+
+        for token in dict.fromkeys(candidates):
+            if accepts(token, include_tests=True):
+                return token
+        if not in_tests:
+            for token in dict.fromkeys(candidates):
+                if accepts(token, include_tests=False):
+                    return token
+        return None
+
+    def _expand_structural(self, parsed: LineageSelector, key: str) -> set[str]:
+        selected = {key}
+        for adjacency, depth in ((self.upstream, parsed.upstream), (self.downstream, parsed.downstream)):
+            visited = {key}
+            pending = deque([(key, 0)])
+            while pending:
+                current, distance = pending.popleft()
+                if depth is not None and distance >= depth:
+                    continue
+                for neighbor in adjacency.get(current, ()):
+                    if neighbor not in visited:
+                        visited.add(neighbor)
+                        selected.add(neighbor)
+                        pending.append((neighbor, distance + 1))
+        return selected
+
     def select(self, selector: str, *, tests: bool = False, sources: bool = True,
                exposures: bool = True) -> frozenset[str]:
-        parsed = parse_selector(selector, known_keys=self._node_keys)
-        if parsed.all:
-            selected = set(self.nodes)
-        else:
-            key = self._resolve(parsed.name, tests)
-            selected = {key}
-            for adjacency, depth in ((self.upstream, parsed.upstream), (self.downstream, parsed.downstream)):
-                visited = {key}
-                pending = deque([(key, 0)])
-                while pending:
-                    current, distance = pending.popleft()
-                    if depth is not None and distance >= depth:
-                        continue
-                    for neighbor in adjacency.get(current, ()):
-                        if neighbor not in visited:
-                            visited.add(neighbor)
-                            selected.add(neighbor)
-                            pending.append((neighbor, distance + 1))
+        expr = parse_selector_expression(selector, known_keys=self._node_keys)
+        selected: set[str] = set()
+        include_all = False
+        for parsed in expr.include:
+            if parsed.all:
+                include_all = True
+                selected.update(self.nodes)
+            else:
+                key = self._resolve(parsed.name, tests)
+                selected.update(self._expand_structural(parsed, key))
+
+        excluded: set[str] = set()
+        exclude_all = False
+        for parsed in expr.exclude:
+            if parsed.all:
+                exclude_all = True
+                excluded.update(self.nodes)
+                if tests:
+                    excluded.update(self.test_nodes)
+            else:
+                key = self._resolve_exclude(parsed.name, tests)
+                if key is not None:
+                    excluded.update(self._expand_structural(parsed, key))
+
+        selected.difference_update(excluded)
         selected = {key for key in selected
                     if (sources or self.node(key).kind != 'source')
                     and (exposures or self.node(key).kind != 'exposure')}
-        if tests:
-            if parsed.all:
-                selected.update(self.test_nodes)
-            else:
-                selected.update(test for owner in tuple(selected) for test in self._owner_tests.get(owner, ()))
+        if tests and not exclude_all:
+            selected_tests = {test for owner in tuple(selected) for test in self._owner_tests.get(owner, ())}
+            if include_all:
+                owned_tests = {test for _, test in self.test_edges}
+                selected_tests.update(self.test_nodes.keys() - owned_tests)
+            selected_tests.difference_update(excluded)
+            selected.update(selected_tests)
         return frozenset(selected)
 
     def trace(self, model: str, column: str) -> ColumnTrace:
@@ -716,6 +912,117 @@ class LineageGraph:
                         visited.add(neighbor)
                         pending.append(neighbor)
         return ColumnTrace(frozenset(columns), tuple(self.column_edges[position] for position in sorted(positions)))
+
+
+def _depth_covers(existing: int | None, wanted: int | None) -> bool:
+    if existing is None:
+        return True
+    if wanted is None:
+        return False
+    return existing >= wanted
+
+
+def _normalize_include_tokens(graph: LineageGraph, expr: LineageSelectorExpression) -> list[str]:
+    tokens: list[str] = []
+    for tok in expr.include_tokens:
+        if any(ch.isspace() for ch in tok):
+            parsed = parse_selector(tok, known_keys=graph._node_keys)
+            replacement = graph.selector_token(parsed.name)
+            if not replacement:
+                raise ValueError('Cannot append exclusions to an opaque selector key.')
+            up = '' if parsed.upstream == 0 else ('+' if parsed.upstream is None else f'{parsed.upstream}+')
+            down = '' if parsed.downstream == 0 else ('+' if parsed.downstream is None else f'+{parsed.downstream}')
+            tokens.append(f'{up}{replacement}{down}')
+        else:
+            tokens.append(tok)
+    return tokens
+
+
+def _resolve_exclude_key(graph: LineageGraph, parsed: LineageSelector) -> str | None:
+    if parsed.all:
+        return None
+    try:
+        return graph._resolve_exclude(parsed.name, tests=True)
+    except ValueError:
+        return None
+
+
+def selector_excludes_node(graph: LineageGraph, current_selector: str, key: str) -> bool:
+    """Return True if ``current_selector`` explicitly names ``key`` in ``--exclude``."""
+    if key not in graph._node_keys:
+        return False
+    try:
+        expr = parse_selector_expression(current_selector, known_keys=graph._node_keys)
+    except ValueError:
+        return False
+    return any(_resolve_exclude_key(graph, parsed) == key for parsed in expr.exclude)
+
+
+def selector_with_exclusions(
+    graph: LineageGraph,
+    current_selector: str,
+    exclusions: Iterable[tuple[str, bool, bool]],
+) -> str:
+    """Append ``(key, upstream, downstream)`` exclusions to a lineage selector string."""
+    expr = parse_selector_expression(current_selector, known_keys=graph._node_keys)
+    inc = _normalize_include_tokens(graph, expr)
+    entries: list[tuple[str, LineageSelector, str | None]] = [
+        (tok, parsed, _resolve_exclude_key(graph, parsed))
+        for tok, parsed in zip(expr.exclude_tokens, expr.exclude)
+    ]
+    for key, upstream, downstream in exclusions:
+        token = graph.selector_token(key)
+        if not token:
+            name = graph.node(key).display_name if key in graph._node_keys else key
+            raise ValueError(f'Cannot exclude {name!r}: no literal selector.')
+        want_up: int | None = None if upstream else 0
+        want_down: int | None = None if downstream else 0
+        if any(
+            resolved == key
+            and _depth_covers(parsed.upstream, want_up)
+            and _depth_covers(parsed.downstream, want_down)
+            for _, parsed, resolved in entries
+        ):
+            continue
+        if want_up is None and want_down == 0 and any(
+            resolved == key and parsed.upstream == 0 and parsed.downstream is None
+            for _, parsed, resolved in entries
+        ):
+            want_down = None
+        elif want_down is None and want_up == 0 and any(
+            resolved == key and parsed.upstream is None and parsed.downstream == 0
+            for _, parsed, resolved in entries
+        ):
+            want_up = None
+        entries = [
+            entry for entry in entries
+            if not (
+                entry[2] == key
+                and _depth_covers(want_up, entry[1].upstream)
+                and _depth_covers(want_down, entry[1].downstream)
+            )
+        ]
+        formatted = f'{"+" if want_up is None else ""}{token}{"+" if want_down is None else ""}'
+        entries.append((formatted, LineageSelector(token, want_up, want_down), key))
+    return format_selector_expression(inc, (tok for tok, _, _ in entries))
+
+
+def selector_without_exclusion(graph: LineageGraph, current_selector: str, key: str) -> str:
+    """Remove exclude tokens targeting ``key`` from a lineage selector string."""
+    expr = parse_selector_expression(current_selector, known_keys=graph._node_keys)
+    inc = _normalize_include_tokens(graph, expr)
+    kept = [
+        tok for tok, parsed in zip(expr.exclude_tokens, expr.exclude)
+        if _resolve_exclude_key(graph, parsed) != key
+    ]
+    return format_selector_expression(inc, kept)
+
+
+def selector_without_exclusions(graph: LineageGraph, current_selector: str) -> str:
+    """Keep the include portion of a lineage selector and drop all ``--exclude`` terms."""
+    expr = parse_selector_expression(current_selector, known_keys=graph._node_keys)
+    inc = _normalize_include_tokens(graph, expr)
+    return format_selector_expression(inc)
 
 
 @dataclass(frozen=True, slots=True)

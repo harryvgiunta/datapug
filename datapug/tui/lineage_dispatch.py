@@ -21,6 +21,8 @@ _RELATION_KINDS = frozenset({'model', 'source', 'seed', 'snapshot'})
 _GRAPH_LOCAL = frozenset({
     'show', 'edit', 'open', 'split', 'copy', 'toggle-select', 'explain-evidence',
     'inspect-diff', 'inspect-overview',
+    'exclude-selector', 'exclude-selector-up', 'exclude-selector-down',
+    'exclude-selector-both', 'exclude-selector-selection', 'unexclude-selector',
 })
 
 if TYPE_CHECKING:
@@ -57,6 +59,7 @@ class GraphActionTarget:
     has_diff: bool = False
     can_edit_exposure: bool = False
     hidden_selected: int = 0
+    excluded_in_selector: bool = False
 
     @property
     def creation_keys(self) -> tuple[str, ...]:
@@ -110,6 +113,7 @@ def build_graph_action_target(ide: DataPugApp, workspace: LineageWorkspace, key:
         failed_run=failed_run,
         has_diff=workspace.impact_report is not None,
         can_edit_exposure=can_edit_exposure,
+        excluded_in_selector=canvas.is_excluded_in_selector(key),
     )
 
 
@@ -179,6 +183,34 @@ def available_graph_actions(ide: DataPugApp, graph: LineageGraph, target: GraphA
             manage.append(GraphActionItem('edit-exposure', 'Edit / Delete Exposure…',
                                           busy if target.can_edit_exposure else 'no exposure file'))
         items.append(scope)
+
+    kind_name = node.kind.replace('_', ' ')
+    kind_label = kind_name.title()
+    exclude_token = graph.selector_token(target.key)
+    if exclude_token is None:
+        items.append(GraphActionItem('exclude-selector', f'Exclude {kind_label} from Selector', 'no literal selector'))
+    else:
+        has_up = bool(graph.upstream.get(target.key))
+        has_down = bool(graph.downstream.get(target.key))
+        selectable_creation = tuple(k for k in target.creation_keys if graph.selector_token(k) is not None)
+        exclude_commands: list[GraphActionItem] = []
+        if target.excluded_in_selector:
+            exclude_commands.append(GraphActionItem('unexclude-selector', 'Remove from Exclusions'))
+        exclude_commands.append(GraphActionItem('exclude-selector', f'This {kind_name} only'))
+        if has_up:
+            exclude_commands.append(GraphActionItem('exclude-selector-up', 'Exclude with predecessors (+)'))
+        if has_down:
+            exclude_commands.append(GraphActionItem('exclude-selector-down', 'Exclude with successors (+)'))
+        if has_up and has_down:
+            exclude_commands.append(GraphActionItem('exclude-selector-both', 'Exclude predecessors & successors'))
+        if len(selectable_creation) > 1:
+            exclude_commands.append(
+                GraphActionItem('exclude-selector-selection', f'Exclude Selection ({len(selectable_creation)} selected)')
+            )
+        if len(exclude_commands) == 1:
+            items.append(GraphActionItem('exclude-selector', f'Exclude {kind_label} from Selector'))
+        else:
+            items.append(GraphActionItem('group-exclude', 'Exclude from Selector', children=tuple(exclude_commands)))
 
     count = len(target.selected_keys)
     selection = 'Remove from Multi-Selection' if target.key in target.selected_keys else (
@@ -366,6 +398,34 @@ def dispatch_graph_action(ide: DataPugApp, workspace: LineageWorkspace,
         deps = _exposure_deps_for_target(graph, target)
         ide.action_dbt_new_exposure(preselected_deps=deps)
         return True
+    if action_id in {'exclude-selector', 'exclude-selector-up', 'exclude-selector-down', 'exclude-selector-both'}:
+        ok = workspace.canvas.exclude_from_selector(
+            key,
+            upstream=action_id in {'exclude-selector-up', 'exclude-selector-both'},
+            downstream=action_id in {'exclude-selector-down', 'exclude-selector-both'},
+        )
+        if ok:
+            workspace.canvas.focus_view()
+            ide._set_status(f'Selector: {workspace.canvas.selector}')
+        return ok
+    if action_id == 'exclude-selector-selection':
+        picks = tuple(
+            (k, False, False) for k in target.creation_keys
+            if k in graph._node_keys and graph.selector_token(k) is not None
+        )
+        if not picks:
+            return False
+        ok = workspace.canvas.exclude_nodes_from_selector(picks)
+        if ok:
+            workspace.canvas.focus_view()
+            ide._set_status(f'Selector: {workspace.canvas.selector}')
+        return ok
+    if action_id == 'unexclude-selector':
+        ok = workspace.canvas.remove_from_selector_exclusions(key)
+        if ok:
+            workspace.canvas.focus_view()
+            ide._set_status(f'Selector: {workspace.canvas.selector}')
+        return ok
     if action_id == 'toggle-select':
         workspace.canvas.toggle_multi_select(key)
         return True

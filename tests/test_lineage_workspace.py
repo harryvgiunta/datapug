@@ -1243,3 +1243,89 @@ async def test_node_run_test_build_scopes_for_models_and_sources(tmp_path, monke
         assert menu.has_focus and len(calls) == before_len
         await pilot.press('left', 'escape')
         assert app.lineage.visible and app.lineage.canvas.view.has_focus
+
+
+@async_test
+async def test_lineage_menu_exclude_from_selector_directional_multi_and_remove(tmp_path):
+    from textual.widgets import Input
+
+    root, _ = lineage_project(tmp_path)
+    put(root, 'models/standalone.sql', 'select 1 as id')
+    app = DataPugApp(Session(dbt_root=root, data_dir=tmp_path / 'workspace'))
+    async with app.run_test(size=(160, 54)) as pilot:
+        app.open_dbt_file(str(root), 'models/marts/fct_shutdown_scenarios.sql')
+        await pilot.press('alt+l')
+        await feedback_ready(app, pilot)
+        canvas = app.lineage.canvas
+        graph = app.lineage.graph
+        assert graph is not None
+
+        raw_orders = next(k for k, n in graph.nodes.items() if n.kind == 'source')
+        stg_orders = next(k for k, n in graph.nodes.items() if n.display_name == 'stg_orders')
+        fct_model = next(k for k, n in graph.nodes.items() if n.display_name == 'fct_shutdown_scenarios')
+        report = next(k for k, n in graph.nodes.items() if n.display_name == 'report')
+        exposure = next(k for k, n in graph.nodes.items() if n.kind == 'exposure')
+        standalone = next(k for k, n in graph.nodes.items() if n.display_name == 'standalone')
+        field = canvas.query_one('#lineage-selector', Input)
+
+        # Start with +fct_shutdown_scenarios+ in the top selector bar.
+        assert canvas.apply_selector('+fct_shutdown_scenarios+')
+        assert field.value == '+fct_shutdown_scenarios+'
+        assert {raw_orders, stg_orders, fct_model, report, exposure} == canvas.visible_keys
+
+        # Mid-graph model exposes directional exclude submenu; excluding with successors hides subtree.
+        app.lineage.menu(fct_model)
+        await pilot.pause()
+        menu = app.screen.query_one(OptionList)
+        menu.highlighted = menu.get_option_index('group-exclude')
+        await pilot.press('enter')
+        assert {opt.id for opt in menu.options} == {
+            'back', 'exclude-selector', 'exclude-selector-up',
+            'exclude-selector-down', 'exclude-selector-both',
+        }
+        await pilot.press('left', 'escape')
+
+        await choose_lineage_action(app, pilot, fct_model, 'group-exclude', 'exclude-selector-down')
+        assert canvas.selector == '+fct_shutdown_scenarios+ --exclude fct_shutdown_scenarios+'
+        assert field.value == '+fct_shutdown_scenarios+ --exclude fct_shutdown_scenarios+'
+        assert canvas.visible_keys == {raw_orders, stg_orders}
+        assert canvas.view.has_focus
+
+        # Source exposes only single + successors (never predecessors).
+        app.lineage.menu(raw_orders)
+        await pilot.pause()
+        menu = app.screen.query_one(OptionList)
+        menu.highlighted = menu.get_option_index('group-exclude')
+        await pilot.press('enter')
+        assert {opt.id for opt in menu.options} == {'back', 'exclude-selector', 'exclude-selector-down'}
+        await pilot.press('left', 'escape')
+
+        # Temporarily revealing an excluded model offers Remove from Exclusions in its menu.
+        canvas.focus_node(fct_model)
+        await pilot.pause()
+        await choose_lineage_action(app, pilot, fct_model, 'group-exclude', 'unexclude-selector')
+        assert canvas.selector == '+fct_shutdown_scenarios+'
+        assert field.value == '+fct_shutdown_scenarios+'
+        assert canvas.visible_keys == {raw_orders, stg_orders, fct_model, report, exposure}
+
+        # Isolated node with no upstream/downstream offers a direct flat 1-click Exclude action.
+        assert canvas.apply_selector('All')
+        app.lineage.menu(standalone)
+        await pilot.pause()
+        menu = app.screen.query_one(OptionList)
+        root_ids = {opt.id for opt in menu.options}
+        assert 'exclude-selector' in root_ids and 'group-exclude' not in root_ids
+        menu.highlighted = menu.get_option_index('exclude-selector')
+        await pilot.press('enter')
+        await pilot.pause()
+        assert canvas.selector == 'All --exclude standalone'
+        assert standalone not in canvas.visible_keys
+
+        # Multi-selecting nodes offers Exclude Selection (N selected) in the submenu.
+        canvas.toggle_multi_select(report)
+        canvas.toggle_multi_select(exposure)
+        await pilot.pause()
+        await choose_lineage_action(app, pilot, report, 'group-exclude', 'exclude-selector-selection')
+        assert canvas.selector == 'All --exclude standalone refund_dashboard report'
+        assert report not in canvas.visible_keys and exposure not in canvas.visible_keys
+        assert not app.session.history
