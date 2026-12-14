@@ -247,9 +247,10 @@ def create_client(config: AIConfig) -> httpx.AsyncClient:
 
 def _request_headers(config: AIConfig, accept: str) -> dict[str, str]:
     headers = parse_headers(config.headers)
-    headers["Accept"] = accept
     if config.api_key:
-        headers["Authorization"] = f"Bearer {config.api_key}"
+        # Match a manually supplied `authorization: Bearer …` even on the wire.
+        headers["authorization"] = f"Bearer {config.api_key}"
+    headers["Accept"] = accept
     return headers
 
 

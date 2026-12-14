@@ -8,6 +8,7 @@ import json
 
 import httpx
 import pytest
+from textual import events
 from textual.widgets import Button, Checkbox, Input, Link, OptionList, Select, Static, TextArea
 
 from datapug import credentials
@@ -292,6 +293,41 @@ def test_new_provider_never_inherits_old_key_when_remember_is_off(credential_bac
     assert Session().ai_config == replace(new, api_key="")
     assert not credential_backend.values
     assert "synthetic-" not in session.settings_path.read_text(encoding="utf-8")
+
+
+@async_test
+async def test_populate_models_pasted_key_matches_explicit_bearer_without_extra_headers(parquet_source, monkeypatch):
+    requests = []
+
+    def respond(request):
+        requests.append(request)
+        return httpx.Response(200, json={"data": [{"id": "team-model"}]})
+
+    monkeypatch.setattr(client, "create_client", lambda config: httpx.AsyncClient(transport=httpx.MockTransport(respond)))
+    token = "synthetic-" + "h3Y.A8R+/1_=" * 35
+    app = DataPugApp(Session({parquet_source.id: parquet_source}))
+    async with app.run_test(size=(120, 45)) as pilot:
+        form = AIProviderScreen(app)
+        app.push_screen(form)
+        await pilot.pause()
+        form.query_one("#ai-base-url", Input).value = "https://gateway.invalid/v1"
+        key = form.query_one("#ai-api-key", Input)
+        headers = form.query_one("#ai-headers", TextArea)
+        for field, value in ((key, token), (headers, f"authorization: Bearer {token}")):
+            key.value = ""
+            field.focus()
+            await pilot.pause()
+            app.post_message(events.Paste(value))
+            await pilot.pause()
+            form.query_one("#ai-models-populate", Button).focus()
+            await pilot.press("enter")
+            await app.workers.wait_for_complete()
+            await pilot.pause()
+            assert not form.query_one("#ai-settings-error", Static).content
+
+        generated, manual = requests
+        assert generated.headers.get_list("authorization") == [f"Bearer {token}"]
+        assert generated.headers.raw == manual.headers.raw
 
 
 @async_test
