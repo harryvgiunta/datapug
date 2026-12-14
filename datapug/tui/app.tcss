@@ -1200,6 +1200,31 @@ AIPanel #ai-status {
     margin: 0;
 }
 
+AIPanel #ai-activity {
+    height: 1;
+    text-wrap: nowrap;
+    text-overflow: ellipsis;
+    color: $text-accent;
+}
+
+AIPanel #ai-stream-box {
+    display: none;
+    height: auto;
+    max-height: 7;
+    border-left: solid $accent 50%;
+    padding: 0 1;
+    margin: 0;
+    background: $surface;
+    scrollbar-size-vertical: 1;
+}
+
+AIPanel #ai-stream {
+    height: auto;
+    color: $text-muted;
+}
+
+AIPanel #ai-activity-toggle { width: auto; max-width: 14; }
+
 AIPanel #ai-question {
     display: none;
     height: auto;
