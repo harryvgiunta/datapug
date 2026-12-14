@@ -7,6 +7,7 @@ from textual import events
 
 from datapug.tui.app import DataPugApp
 from datapug.tui.palette import view_for
+from tests.test_completion_live_popup import until
 from tests.test_completion_tui import async_test
 from tests.test_dbt_analysis import feedback_ready
 from tests.test_dbt_exchange import project, put
@@ -85,6 +86,10 @@ async def test_bare_left_join_opens_a_dbt_relation_slot_after_long_model(tmp_pat
         # The new relation's column metadata can reorder ON suggestions during navigation.
         await feedback_ready(app, pilot)
         app.palette.flush_sync()
+        # The inline diff can shrink the editor after metadata arrives. Wait for
+        # Textual to scroll the last line back into view and place the popup.
+        await until(pilot, lambda: editor.cursor_screen_offset in editor.content_region
+                    and app.palette.suggestions_visible and editor.content_region.contains_region(app.palette.region))
         await trace.choose('ON')
         assert editor.text.rstrip(' ') == joined + ' ON'
         await pilot.press('ctrl+z')
