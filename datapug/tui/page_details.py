@@ -240,7 +240,7 @@ class GitDiffToggle(Horizontal):
             Button("On", name="on", id="git-diff-on", compact=True, tooltip=on_tooltip),
             Button("Off", name="off", id="git-diff-off", compact=True, tooltip=off_tooltip),
         )
-        super().__init__(Static("Diff"), *self._buttons, id="git-diff-controls")
+        super().__init__(Static("Git diffs"), *self._buttons, id="git-diff-controls")
         self._enabled: bool | None = None
         self.sync(True)
 

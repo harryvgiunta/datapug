@@ -4723,10 +4723,11 @@ class DataPugApp(App):
             return
         target = self._inline_git_target()
         mgr = self.diff_controller.cached_manager() if target is not None else None
-        toggle.display = bool(target and (mgr is None or mgr.mode == DiffMode.GIT_DIFF)
-                              and (self.model_badges.for_file(target[-1]).git_status
-                                   or (mgr and mgr.file_diff(target[-1]))))
-        if toggle.display:
+        visible = target is not None and (mgr is None or mgr.mode == DiffMode.GIT_DIFF)
+        if toggle.display != visible:
+            toggle.display = visible
+            self.query_one(QueryToolbar).fit()
+        if visible:
             toggle.sync(self._git_diff_toggle_active())
 
     def _sync_inline_git(self) -> None:

@@ -154,9 +154,19 @@ def test_inline_toggle_displays_head_changes_only_on_linked_page(tmp_path, git_p
             await app.workers.wait_for_complete()
             assert app.editor.render_line(0).text.strip().endswith('select 2')
             assert 'select 1' not in app.editor.render_line(0).text
+            # A clean file still offers the toggle before the next edit, even in a narrow editor.
+            await pilot.resize_terminal(48, 24)
+            await pilot.pause()
+            view = app.query_one("#dbt-view-controls")
+            toggle = app.query_one("#git-diff-controls")
+            assert toggle.is_on_screen and toggle.region.y == view.region.y and view.region.right <= toggle.region.x
+            assert toggle.query_one(Static).render_line(0).text.strip() == "Git diffs"
             await pilot.press("alt+shift+g")
+            assert app.query_one("#git-diff-off", Button).has_class("selected")
             assert "select 2" in app.editor.render_line(0).text and app.editor.text == "select 2\n"
             assert await inline_label() == off_label
+            assert await pilot.click("#git-diff-on")
+            assert app.query_one("#git-diff-on", Button).has_class("selected") and app.editor.has_focus
 
     asyncio.run(scenario())
 

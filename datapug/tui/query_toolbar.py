@@ -314,8 +314,10 @@ class QueryToolbar(HorizontalScroll):
     QueryToolbar.stacked #run-tools, QueryToolbar.stacked #query-tools { width: 100%; }
     QueryToolbar.stacked #editor-actions { width: 1fr; align-horizontal: right; }
     QueryToolbar.project #editor-actions Button { padding: 0; }
-    QueryToolbar.narrow #format-query, QueryToolbar.hide-find #open-find,
-    QueryToolbar.narrow #git-diff-controls { display: none; }
+    QueryToolbar.narrow #format-query, QueryToolbar.hide-find #open-find { display: none; }
+    QueryToolbar.wrap-actions #query-tools, QueryToolbar.wrap-actions.hide-find #document-tools {
+        layout: vertical; height: auto;
+    }
     QueryToolbar.narrow #editor-actions Button { padding: 0; margin-left: 1; }
     QueryToolbar.narrow #run-split Button { padding: 0; }
     QueryToolbar.narrow #run-split #run-arrow { min-width: 3; }
@@ -339,7 +341,12 @@ class QueryToolbar(HorizontalScroll):
             tools.display = not tiny and self.query_one("#run-tools").display
         self.set_class(width < 72, "narrow")
         self.set_class(split.target.display, "project")
-        self.set_class(not tiny and width < (82 if split.target.display else 46), "stacked")
+        toggle = self.query_one_optional("#git-diff-controls")
+        git = toggle is not None and toggle.display
+        stacked_width = 87 if git else 82 if split.target.display else 46
+        self.set_class(not tiny and width < stacked_width, "stacked")
+        # View and Git diffs take 35 cells; Find and Actions need another 17.
+        self.set_class(not tiny and git and width < 52, "wrap-actions")
         if actions := self.query_one_optional("#query-actions", Button):
             actions.label = "More" if tiny else "Actions"
         split.fit()

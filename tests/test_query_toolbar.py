@@ -160,6 +160,8 @@ async def test_sqlite_controls_follow_editor_and_side_panes(sqlite_project):
         await pilot.resize_terminal(60, 28)
         await pilot.pause()
         narrow = assert_toolbar_above_editor(app)
+        assert app.query_one("#git-diff-controls").is_on_screen
+        assert app.query_one("#git-diff-off", Button).render_line(0).text.strip() == "Off"
         assert tabs.active == "tab-dbt" and app.query_one("#explorer-slot").region.right <= narrow.x
         assert arrow.is_on_screen
         arrow.focus()
