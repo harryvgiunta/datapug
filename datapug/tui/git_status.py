@@ -1198,6 +1198,12 @@ class GitStatusButton(Button):
         self.operation_busy = False
         self.status_ready = False
         self._refreshed = asyncio.Event()
+        self._pending_open: tuple[
+            tuple[str, str],
+            Callable[[Path, bool], object] | None,
+            Callable[[Path, str], None] | None,
+            Callable[[], tuple[str, ...]] | None,
+        ] | None = None
 
     def on_mount(self) -> None:
         self.set_interval(15, self.request_status)
@@ -1248,6 +1254,8 @@ class GitStatusButton(Button):
             self._refreshed.set()
 
     def _publish(self, status: GitStatus | None, error: str, *, project_switch: bool = False) -> None:
+        if project_switch:
+            self._pending_open = None
         previous, previous_error = self._snapshot
         first_read = not self.status_ready and not project_switch
         self.status_ready = not project_switch
@@ -1273,6 +1281,22 @@ class GitStatusButton(Button):
             self.label = Content(f"Git: {'dirty' if dirty else 'clean'} · {_display(status.branch)}{ab}")
         elif error:
             self.label = Content("Git: status unavailable")
+        if not project_switch and self._pending_open is not None:
+            pending, self._pending_open = self._pending_open, None
+            target, reconcile, open_terminal, unsaved_drafts = pending
+            if (self.is_mounted and target is self._target and not self.operation_busy
+                    and self.app.screen is self.screen):
+                if status is not None:
+                    self.app.push_screen(GitStatusScreen(
+                        target[0], status,
+                        publish=self._publish,
+                        current=lambda: self.is_mounted and target is self._target,
+                        reconcile=reconcile,
+                        open_terminal=open_terminal,
+                        unsaved_drafts=unsaved_drafts,
+                    ))
+                elif error:
+                    self.notify(error, title="Git status", severity="warning")
 
     def open_status(
         self,
@@ -1291,7 +1315,13 @@ class GitStatusButton(Button):
         if status is None:
             if error:
                 self.notify(error, title="Git status", severity="warning")
-            self.request_status()
+                self.request_status()
+            elif not self.status_ready:
+                self._pending_open = (target, reconcile, open_terminal, unsaved_drafts)
+                if not self._reading:
+                    self.request_status()
+            else:
+                self.request_status()
             return
         self.app.push_screen(GitStatusScreen(
             target[0], status,

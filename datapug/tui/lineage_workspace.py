@@ -1024,8 +1024,9 @@ class LineageWorkspace:
             return
         requested, column = pending
         # Never replay a delayed SQL command on a different page or draft. A
-        # refresh of badges or the bounded neighborhood doesn't change the SQL.
-        if replace(requested, dirty_paths=site.dirty_paths, graph_focus=site.graph_focus) != site or not self.current:
+        # refresh of badges, cached schema snapshot, or the bounded neighborhood doesn't change the SQL.
+        if (replace(requested, dirty_paths=site.dirty_paths, graph_focus=site.graph_focus,
+                    schema_id=site.schema_id) != site or not self.current):
             self.ide._set_status('Draft changed · choose the output column again.')
             return
         graph = self.graph

@@ -11,7 +11,7 @@ from __future__ import annotations
 import asyncio
 from dataclasses import dataclass, replace
 from pathlib import Path
-from typing import TYPE_CHECKING, Self, cast
+from typing import TYPE_CHECKING, Any, Self, cast
 
 from rich.text import Text
 from textual import events, on
@@ -244,6 +244,9 @@ class UnifiedDiffBar(Vertical):
                 Binding("tab,right", "step(1)", "Next action", show=False),
                 Binding("shift+tab,left", "step(-1)", "Previous action", show=False)]
     comparison: _Comparison | None = None
+    _last_state: tuple[_Comparison | None, str, bool] | None = None
+    _diff_buttons: tuple[_DiffButton, ...] = ()
+    _widgets: dict[str, Any] | None = None
 
     class ActionRequested(Message):
         def __init__(self, action: _ReviewAction) -> None:
@@ -341,6 +344,27 @@ class UnifiedDiffBar(Vertical):
     def on_mount(self) -> None:
         for btn in self.query(Button):
             btn.active_effect_duration = 0
+        self._diff_buttons = tuple(self.query(_DiffButton))
+        self._widgets = {
+            "mode_badge": self.query_one("#diff-mode-badge", Static),
+            "hunk_label": self.query_one("#diff-hunk-label", Static),
+            "prev_hunk": self.query_one("#diff-prev-hunk"),
+            "next_hunk": self.query_one("#diff-next-hunk"),
+            "accept_hunk": self.query_one("#diff-accept-hunk", Button),
+            "revert_hunk": self.query_one("#diff-revert-hunk", Button),
+            "follow_up": self.query_one("#diff-follow-up"),
+            "keep_hint": self.query_one("#diff-keep-hint"),
+            "bulk": self.query_one("#diff-bulk", Button),
+            "accept_all": self.query_one("#diff-accept-all", Button),
+            "revert_all": self.query_one("#diff-revert-all", Button),
+            "revert_git_hunk": self.query_one("#diff-revert-git-hunk"),
+            "reset_baseline": self.query_one("#diff-reset-baseline"),
+            "init_git": self.query_one("#diff-init-git"),
+            "switch_refs": self.query_one("#diff-switch-refs", Button),
+            "open_selector": self.query_one("#diff-open-selector"),
+            "exit_compare": self.query_one("#diff-exit-compare"),
+            "external_warning": self.query_one("#diff-external-warning", Static),
+        }
 
     def update_state(
         self,
@@ -349,21 +373,27 @@ class UnifiedDiffBar(Vertical):
         external_warning: str = "",
         is_real_git: bool = True,
     ) -> None:
+        state_key = (comparison, external_warning, is_real_git)
+        want_display = comparison is not None
+        if self._last_state == state_key and self.display == want_display:
+            return
+        self._last_state = state_key
         if comparison != self.comparison:
             self.comparison = comparison
             self.close_group()
-            for button in self.query(_DiffButton):
+            for button in (self._diff_buttons or self.query(_DiffButton)):
                 button.patch = comparison
-        self.display = comparison is not None
+        self.display = want_display
         if comparison is None:
             return
+        w = self._widgets
         mode, file_diff, active_hunk = comparison.mode, comparison.file, comparison.hunk
         is_ai = mode == DiffMode.AI_REVIEW
         self.set_class(is_ai, "mode-ai")
         self.set_class(mode == DiffMode.GIT_DIFF, "mode-git")
         self.set_class(mode == DiffMode.BRANCH_COMPARE, "mode-branch")
         badge = "ON DISK · REVIEW LOCK · Before AI → working tree" if is_ai else comparison.badge
-        self.query_one("#diff-mode-badge", Static).update(badge)
+        (w["mode_badge"] if w else self.query_one("#diff-mode-badge", Static)).update(badge)
         hunks = file_diff.hunks if file_diff else ()
         has_hunks = bool(hunks)
         if file_diff and file_diff.binary:
@@ -374,41 +404,43 @@ class UnifiedDiffBar(Vertical):
             hunk_text = f"({file_diff.status})"
         else:
             hunk_text = ""
-        self.query_one("#diff-hunk-label", Static).update(hunk_text)
+        (w["hunk_label"] if w else self.query_one("#diff-hunk-label", Static)).update(hunk_text)
 
         is_git = mode == DiffMode.GIT_DIFF
         is_branch = mode == DiffMode.BRANCH_COMPARE
         nav_visible = len(hunks) > 1
-        self.query_one("#diff-prev-hunk").display = nav_visible
-        self.query_one("#diff-next-hunk").display = nav_visible
+        (w["prev_hunk"] if w else self.query_one("#diff-prev-hunk")).display = nav_visible
+        (w["next_hunk"] if w else self.query_one("#diff-next-hunk")).display = nav_visible
 
-        self.query_one("#diff-accept-hunk").display = is_ai and file_diff is not None
-        self.query_one("#diff-revert-hunk").display = is_ai and file_diff is not None
-        self.query_one("#diff-follow-up").display = is_ai and file_diff is not None
-        self.query_one("#diff-keep-hint").display = is_ai
-        bulk = self.query_one("#diff-bulk", Button)
+        accept_hunk = w["accept_hunk"] if w else self.query_one("#diff-accept-hunk", Button)
+        revert_hunk = w["revert_hunk"] if w else self.query_one("#diff-revert-hunk", Button)
+        accept_hunk.display = is_ai and file_diff is not None
+        revert_hunk.display = is_ai and file_diff is not None
+        (w["follow_up"] if w else self.query_one("#diff-follow-up")).display = is_ai and file_diff is not None
+        (w["keep_hint"] if w else self.query_one("#diff-keep-hint")).display = is_ai
+        bulk = w["bulk"] if w else self.query_one("#diff-bulk", Button)
         bulk.display = is_ai
         if is_ai:
             count = len(comparison.locked)
             scope = f"{count} file{'s' if count != 1 else ''}"
             bulk.label = f"All {scope} ▾" if count > 1 else "1 file ▾"
-            self.query_one("#diff-accept-all", Button).label = f"Keep {scope}"
-            self.query_one("#diff-revert-all", Button).label = f"Revert {scope}…"
+            (w["accept_all"] if w else self.query_one("#diff-accept-all", Button)).label = f"Keep {scope}"
+            (w["revert_all"] if w else self.query_one("#diff-revert-all", Button)).label = f"Revert {scope}…"
             whole_file = file_diff and (file_diff.binary or file_diff.status in {"added", "deleted"})
-            self.query_one("#diff-accept-hunk", Button).label = "Keep file" if whole_file else "Keep edit"
-            self.query_one("#diff-revert-hunk", Button).label = "Revert file…" if whole_file else "Revert edit…"
+            accept_hunk.label = "Keep file" if whole_file else "Keep edit"
+            revert_hunk.label = "Revert file…" if whole_file else "Revert edit…"
 
-        self.query_one("#diff-revert-git-hunk").display = is_git and file_diff is not None and (has_hunks or file_diff.status in {"added", "deleted"})
-        self.query_one("#diff-reset-baseline").display = is_git and not is_real_git and file_diff is not None
-        self.query_one("#diff-init-git").display = is_git and not is_real_git and file_diff is not None
+        (w["revert_git_hunk"] if w else self.query_one("#diff-revert-git-hunk")).display = is_git and file_diff is not None and (has_hunks or file_diff.status in {"added", "deleted"})
+        (w["reset_baseline"] if w else self.query_one("#diff-reset-baseline")).display = is_git and not is_real_git and file_diff is not None
+        (w["init_git"] if w else self.query_one("#diff-init-git")).display = is_git and not is_real_git and file_diff is not None
 
-        switch_btn = self.query_one("#diff-switch-refs", Button)
+        switch_btn = w["switch_refs"] if w else self.query_one("#diff-switch-refs", Button)
         switch_btn.display = is_branch or (is_git and is_real_git)
         switch_btn.label = "Switch Refs" if is_branch else "Baseline / Refs"
-        self.query_one("#diff-open-selector").display = is_branch or (is_git and file_diff is not None)
-        self.query_one("#diff-exit-compare").display = is_branch
+        (w["open_selector"] if w else self.query_one("#diff-open-selector")).display = is_branch or (is_git and file_diff is not None)
+        (w["exit_compare"] if w else self.query_one("#diff-exit-compare")).display = is_branch
 
-        warn = self.query_one("#diff-external-warning", Static)
+        warn = w["external_warning"] if w else self.query_one("#diff-external-warning", Static)
         warn.display = bool(external_warning)
         if external_warning:
             warn.update("⚠ " + external_warning)
@@ -1498,8 +1530,8 @@ class DiffController:
         self._cancel_draft_timer()
         self._last_synced_draft = None
         self.sync_editor()
-        self.refresh_lineage_impact()
-        self._notify_badges()
+        if self.refresh_lineage_impact(refresh_diffs=False) is None:
+            self._notify_badges()
 
     def check_orphaned_on_open(self, home: str) -> None:
         if not home or self.ide._closing:
@@ -2116,11 +2148,11 @@ class DiffController:
             return
         self._cancel_draft_timer()
         self._last_synced_draft = None
-        self.refresh_lineage_impact()
+        self.refresh_lineage_impact(refresh_diffs=(action == "reset-baseline"))
         self.sync_editor()
         self._notify_badges()
 
-    def refresh_lineage_impact(self) -> LineageImpactReport | None:
+    def refresh_lineage_impact(self, *, refresh_diffs: bool = True) -> LineageImpactReport | None:
         self._cancel_impact_timer()
         self._impact_pending = False
         self._impact_epoch += 1
@@ -2139,7 +2171,8 @@ class DiffController:
         index = graph.index if graph is not None else self.ide.dbt_authoring._index
         target_settings = self.ide.session.dbt_target_settings(home)
         try:
-            mgr.refresh(drafts=drafts)
+            if refresh_diffs or (mgr.mode == DiffMode.GIT_DIFF and drafts):
+                mgr.refresh(drafts=drafts)
             report = analyze_lineage_diff(
                 mgr,
                 index=index,

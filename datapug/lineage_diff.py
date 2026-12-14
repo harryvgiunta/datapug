@@ -11,6 +11,7 @@ from collections import deque
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from enum import Enum
+from functools import lru_cache
 import json
 from pathlib import Path
 import re
@@ -265,11 +266,14 @@ class LineageImpactReport:
         return file
 
 
+_YAML_LOADER = getattr(yaml, "CSafeLoader", yaml.SafeLoader)
+
+
 def _safe_yaml_dict(text: str | None) -> dict[str, Any]:
     if not text or not text.strip():
         return {}
     try:
-        loaded = yaml.safe_load(text)
+        loaded = yaml.load(text, Loader=_YAML_LOADER)
         return loaded if isinstance(loaded, dict) else {}
     except (yaml.YAMLError, RecursionError, ValueError, TypeError):
         return {}
@@ -351,13 +355,8 @@ def _has_select_wildcard(sql: str, *, dialect: str = "postgres") -> bool:
     return False
 
 
-def extract_sql_columns(sql: str | None, *, dialect: str = "postgres") -> tuple[dict[str, ColumnSpec], bool]:
-    """Extract projected output columns from a SQL model offline.
-
-    Returns ``(columns_by_folded_name, projection_complete)``.
-    """
-    if not sql or not sql.strip():
-        return {}, False
+@lru_cache(maxsize=512)
+def _extract_sql_columns_lru(sql: str, dialect: str) -> tuple[tuple[tuple[str, ColumnSpec], ...], bool]:
     cleaned = _strip_jinja_for_projection(sql)
     result: dict[str, ColumnSpec] = {}
     has_star = _has_select_wildcard(cleaned, dialect=dialect)
@@ -376,7 +375,18 @@ def extract_sql_columns(sql: str | None, *, dialect: str = "postgres") -> tuple[
             )
     except Exception:
         pass
-    return result, bool(result) and not has_star
+    return tuple(result.items()), bool(result) and not has_star
+
+
+def extract_sql_columns(sql: str | None, *, dialect: str = "postgres") -> tuple[dict[str, ColumnSpec], bool]:
+    """Extract projected output columns from a SQL model offline.
+
+    Returns ``(columns_by_folded_name, projection_complete)``.
+    """
+    if not sql or not sql.strip():
+        return {}, False
+    items, complete = _extract_sql_columns_lru(sql, dialect)
+    return dict(items), complete
 
 
 def merge_column_specs(
@@ -552,9 +562,8 @@ def _stringify_field(value: Any) -> str:
     return str(value)
 
 
-def _extract_sources_map(text: str | None) -> tuple[dict[str, dict[str, Any]], dict[tuple[str, str], dict[str, Any]]]:
-    """Return ``(group_configs, table_entries)`` from a dbt sources YAML document."""
-    data = _safe_yaml_dict(text)
+def _extract_sources_map_from_doc(data: Mapping[str, Any]) -> tuple[dict[str, dict[str, Any]], dict[tuple[str, str], dict[str, Any]]]:
+    """Return ``(group_configs, table_entries)`` from a parsed dbt sources YAML mapping."""
     raw_sources = data.get("sources")
     if not isinstance(raw_sources, list):
         return {}, {}
@@ -588,10 +597,22 @@ def _extract_sources_map(text: str | None) -> tuple[dict[str, dict[str, Any]], d
     return groups, tables
 
 
-def diff_sources_yaml(path: str, old_text: str | None, new_text: str | None) -> tuple[SourceDiff, ...]:
+def _extract_sources_map(text: str | None) -> tuple[dict[str, dict[str, Any]], dict[tuple[str, str], dict[str, Any]]]:
+    """Return ``(group_configs, table_entries)`` from a dbt sources YAML document."""
+    return _extract_sources_map_from_doc(_safe_yaml_dict(text))
+
+
+def diff_sources_yaml(
+    path: str,
+    old_text: str | None,
+    new_text: str | None,
+    *,
+    _old_doc: Mapping[str, Any] | None = None,
+    _new_doc: Mapping[str, Any] | None = None,
+) -> tuple[SourceDiff, ...]:
     """Parse changes in a dbt ``sources`` YAML file."""
-    old_groups, old_tables = _extract_sources_map(old_text)
-    new_groups, new_tables = _extract_sources_map(new_text)
+    old_groups, old_tables = _extract_sources_map_from_doc(_old_doc) if _old_doc is not None else _extract_sources_map(old_text)
+    new_groups, new_tables = _extract_sources_map_from_doc(_new_doc) if _new_doc is not None else _extract_sources_map(new_text)
     if not old_groups and not new_groups:
         return ()
 
@@ -685,14 +706,17 @@ def diff_sources_yaml(path: str, old_text: str | None, new_text: str | None) -> 
 def diff_yaml_schema_blocks(
     old_text: str | None,
     new_text: str | None,
+    *,
+    _old_doc: Mapping[str, Any] | None = None,
+    _new_doc: Mapping[str, Any] | None = None,
 ) -> tuple[tuple[str, str, str], ...]:
     """Identify which specific resource entries changed inside a dbt YAML file.
 
     Returns tuples of ``(group, name, status)`` where ``group`` is one of
     ``models``, ``seeds``, ``snapshots``, ``unit_tests``, ``data_tests``, ``analyses``.
     """
-    old_doc = _safe_yaml_dict(old_text)
-    new_doc = _safe_yaml_dict(new_text)
+    old_doc = _old_doc if _old_doc is not None else _safe_yaml_dict(old_text)
+    new_doc = _new_doc if _new_doc is not None else _safe_yaml_dict(new_text)
     groups = ("models", "seeds", "snapshots", "unit_tests", "data_tests", "analyses")
     changed: list[tuple[str, str, str]] = []
     for group in groups:
@@ -906,18 +930,30 @@ def analyze_lineage_diff(
     file_diffs = review.files if review else state.all_diffs()
     base_ref, target_ref = state.baseline_label()
 
+    base_text_cache: dict[str, str | None] = {}
+    target_text_cache: dict[str, str | None] = {}
+    base_ref_for_batch: str | None = None
+    target_ref_for_batch: str | None = None
+
     if mode == DiffMode.BRANCH_COMPARE and state.comparison is not None:
         base_commit = state.comparison.base_commit
         target_commit = state.comparison.target_commit
+        base_ref_for_batch = base_commit
+        target_ref_for_batch = target_commit
         label = state.comparison.label
 
         def read_base(path: str) -> str | None:
-            return shadow.show_ref_file(base_commit, path)
+            if path not in base_text_cache:
+                base_text_cache[path] = shadow.show_ref_file(base_commit, path)
+            return base_text_cache[path]
 
         def read_target(path: str) -> str | None:
-            return shadow.show_ref_file(target_commit, path)
+            if path not in target_text_cache:
+                target_text_cache[path] = shadow.show_ref_file(target_commit, path)
+            return target_text_cache[path]
     elif mode == DiffMode.AI_REVIEW:
         base_commit = shadow.ai_base_commit()
+        base_ref_for_batch = base_commit
         if review:
             base_ref, target_ref = "before AI", "pending AI edits"
             label = "AI Edits"
@@ -925,17 +961,27 @@ def analyze_lineage_diff(
             label = "refs/ide/ai-base → working tree"
 
         def read_base(path: str) -> str | None:
+            if path in base_text_cache:
+                return base_text_cache[path]
             if review and (patch := review.proposals.get(path)) is not None:
-                return patch.before
-            return shadow.show_ref_file(base_commit, path) if base_commit else None
+                val: str | None = patch.before
+            else:
+                val = shadow.show_ref_file(base_commit, path) if base_commit else None
+            base_text_cache[path] = val
+            return val
 
         def read_target(path: str) -> str | None:
+            if path in target_text_cache:
+                return target_text_cache[path]
             if review and (patch := review.proposals.get(path)) is not None:
-                return patch.after
-            if drafts and path in drafts:
-                return drafts[path]
-            fp = state.workspace / path
-            return fp.read_text(encoding='utf-8-sig', errors='replace', newline='') if fp.is_file() else None
+                val: str | None = patch.after
+            elif drafts and path in drafts:
+                val = drafts[path]
+            else:
+                fp = state.workspace / path
+                val = fp.read_text(encoding='utf-8-sig', errors='replace', newline='') if fp.is_file() else None
+            target_text_cache[path] = val
+            return val
     else:
         if review:
             head = shadow.base_commit()
@@ -944,18 +990,43 @@ def analyze_lineage_diff(
         else:
             head = state.effective_base_commit()
             label = state.working_baseline_label()
+        base_ref_for_batch = head
 
         def read_base(path: str) -> str | None:
-            return shadow.show_ref_file(head, path) if head else None
+            if path not in base_text_cache:
+                base_text_cache[path] = shadow.show_ref_file(head, path) if head else None
+            return base_text_cache[path]
 
         def read_target(path: str) -> str | None:
+            if path in target_text_cache:
+                return target_text_cache[path]
             if drafts and path in drafts:
-                return drafts[path]
-            fp = state.workspace / path
-            return fp.read_text(encoding="utf-8", errors="replace") if fp.is_file() else None
+                val: str | None = drafts[path]
+            else:
+                fp = state.workspace / path
+                val = fp.read_text(encoding="utf-8", errors="replace") if fp.is_file() else None
+            target_text_cache[path] = val
+            return val
 
     if index is None and graph is not None:
         index = graph.index
+
+    def _prefetch_base(paths_to_load: list[str]) -> None:
+        if not base_ref_for_batch or not paths_to_load:
+            return
+        missing = [
+            p for p in dict.fromkeys(paths_to_load)
+            if p and p not in base_text_cache and not (review and p in review.proposals)
+        ]
+        if missing:
+            base_text_cache.update(shadow.show_ref_files(base_ref_for_batch, missing))
+
+    def _prefetch_target(paths_to_load: list[str]) -> None:
+        if not target_ref_for_batch or not paths_to_load:
+            return
+        missing = [p for p in dict.fromkeys(paths_to_load) if p and p not in target_text_cache]
+        if missing:
+            target_text_cache.update(shadow.show_ref_files(target_ref_for_batch, missing))
 
     project_text = read_target("dbt_project.yml") or read_base("dbt_project.yml")
     path_roots = _load_project_paths(project_text)
@@ -981,6 +1052,22 @@ def analyze_lineage_diff(
             if res.kind == "source":
                 res_by_source[(res.source, res.name)] = res
 
+    # Batch-prefetch base (and PR target) file contents for all changed paths + associated properties files.
+    initial_base_paths: list[str] = []
+    initial_target_paths: list[str] = []
+    for p, fd in file_diffs.items():
+        initial_base_paths.append(fd.old_path if fd.status == "renamed" else p)
+        initial_target_paths.append(p)
+        for res in res_by_path.get(p, ()):
+            if res.properties_path:
+                initial_base_paths.append(res.properties_path)
+                initial_target_paths.append(res.properties_path)
+            if res.path:
+                initial_base_paths.append(res.path)
+                initial_target_paths.append(res.path)
+    _prefetch_base(initial_base_paths)
+    _prefetch_target(initial_target_paths)
+
     direct_impacts: dict[str, NodeImpact] = {}
     deleted_nodes: list[NodeImpact] = []
     source_diffs: list[SourceDiff] = []
@@ -990,8 +1077,41 @@ def analyze_lineage_diff(
     config_files_changed: list[str] = []
     deleted_model_names: set[str] = set()
 
-    # Collect schema YAML texts for models to enrich SQL column diffs.
+    # Collect schema YAML texts, parsed docs, and SQL column analyses once per unique text.
     yaml_prop_cache: dict[str, tuple[str | None, str | None]] = {}
+    yaml_doc_cache: dict[str, dict[str, Any]] = {}
+    yaml_group_index_cache: dict[tuple[int, str], dict[str, dict[str, Any]]] = {}
+    sql_cols_cache: dict[str, tuple[dict[str, ColumnSpec], bool]] = {}
+
+    def _parsed_yaml(text: str | None) -> dict[str, Any]:
+        if not text:
+            return {}
+        doc = yaml_doc_cache.get(text)
+        if doc is None:
+            doc = _safe_yaml_dict(text)
+            yaml_doc_cache[text] = doc
+        return doc
+
+    def _yaml_model_columns_cached(text: str | None, group: str, name: str) -> dict[str, ColumnSpec]:
+        if not text:
+            return {}
+        doc = _parsed_yaml(text)
+        gkey = (id(doc), group)
+        entries = yaml_group_index_cache.get(gkey)
+        if entries is None:
+            entries = _named_entries(doc.get(group))
+            yaml_group_index_cache[gkey] = entries
+        entry = entries.get(name)
+        return _extract_column_specs_from_yaml(entry) if entry else {}
+
+    def _sql_columns_cached(sql: str | None) -> tuple[dict[str, ColumnSpec], bool]:
+        if not sql or not sql.strip():
+            return {}, False
+        cached = sql_cols_cache.get(sql)
+        if cached is None:
+            cached = extract_sql_columns(sql, dialect=dialect)
+            sql_cols_cache[sql] = cached
+        return cached
 
     def _prop_texts(prop_path: str) -> tuple[str | None, str | None]:
         if not prop_path:
@@ -1010,16 +1130,16 @@ def analyze_lineage_diff(
         old_sql = read_base(old_sql_path or sql_path) if sql_path else None
         new_sql = read_target(sql_path) if sql_path else None
         old_yml, new_yml = _prop_texts(prop_path)
-        old_sql_cols, old_complete = extract_sql_columns(old_sql, dialect=dialect)
-        new_sql_cols, new_complete = extract_sql_columns(new_sql, dialect=dialect)
+        old_sql_cols, old_complete = _sql_columns_cached(old_sql)
+        new_sql_cols, new_complete = _sql_columns_cached(new_sql)
         old_cols = merge_column_specs(
             old_sql_cols,
-            _extract_yaml_model_columns(old_yml, group, name),
+            _yaml_model_columns_cached(old_yml, group, name),
             sql_has_star=not old_complete,
         )
         new_cols = merge_column_specs(
             new_sql_cols,
-            _extract_yaml_model_columns(new_yml, group, name),
+            _yaml_model_columns_cached(new_yml, group, name),
             sql_has_star=not new_complete,
         )
         if not old_cols and not new_cols:
@@ -1028,6 +1148,16 @@ def analyze_lineage_diff(
 
     # First pass: track all deleted model names and map changed YAML schema files to resource names.
     yaml_prop_by_entry: dict[tuple[str, str], str] = {}
+    yaml_blocks_by_path: dict[str, tuple[tuple[str, str, str], ...]] = {}
+    yaml_model_sql_paths: list[str] = []
+    group_to_kind = {
+        "models": "model",
+        "seeds": "seed",
+        "snapshots": "snapshot",
+        "unit_tests": "unit_test",
+        "data_tests": "test",
+        "analyses": "analysis",
+    }
     for path, fdiff in file_diffs.items():
         classified = _classify_path(path, path_roots)
         if fdiff.status == "deleted" and classified == "model":
@@ -1040,8 +1170,16 @@ def analyze_lineage_diff(
                     and not fdiff.binary and not fdiff.externally_modified and new_t is not None
                     and (fdiff.status == 'added' or old_t is not None)):
                 ai_yaml_entries[path] = changed_entries((old_t or '').removeprefix('\ufeff'), new_t)
-            for grp, ename, _ in diff_yaml_schema_blocks(old_t, new_t):
+            blocks = diff_yaml_schema_blocks(old_t, new_t, _old_doc=_parsed_yaml(old_t), _new_doc=_parsed_yaml(new_t))
+            yaml_blocks_by_path[path] = blocks
+            for grp, ename, _ in blocks:
                 yaml_prop_by_entry[(grp, ename)] = path
+                res_kind = group_to_kind.get(grp, "model")
+                for res in res_by_name_kind.get((res_kind, ename), ()):
+                    if res.path:
+                        yaml_model_sql_paths.append(res.path)
+    _prefetch_base(yaml_model_sql_paths)
+    _prefetch_target(yaml_model_sql_paths)
 
     for path, fdiff in sorted(file_diffs.items()):
         kind = _classify_path(path, path_roots)
@@ -1060,8 +1198,14 @@ def analyze_lineage_diff(
 
         if kind == "yaml":
             old_text, new_text = _prop_texts(path)
+            old_doc = _parsed_yaml(old_text)
+            new_doc = _parsed_yaml(new_text)
             # 1) Source diffs inside this YAML file.
-            sdiffs = diff_sources_yaml(path, old_text, new_text)
+            sdiffs = (
+                diff_sources_yaml(path, old_text, new_text, _old_doc=old_doc, _new_doc=new_doc)
+                if ("sources" in old_doc or "sources" in new_doc)
+                else ()
+            )
             for sdiff in sdiffs:
                 res = res_by_source.get((sdiff.source_name, sdiff.table_name))
                 ds_keys: tuple[str, ...] = ()
@@ -1112,17 +1256,11 @@ def analyze_lineage_diff(
                     )
 
             # 2) Specific model/seed/snapshot/test blocks changed inside this YAML file.
-            changed_blocks = diff_yaml_schema_blocks(old_text, new_text)
+            changed_blocks = yaml_blocks_by_path.get(path)
+            if changed_blocks is None:
+                changed_blocks = diff_yaml_schema_blocks(old_text, new_text, _old_doc=old_doc, _new_doc=new_doc)
             if changed_blocks:
                 yaml_changed_entries[path] = changed_blocks
-            group_to_kind = {
-                "models": "model",
-                "seeds": "seed",
-                "snapshots": "snapshot",
-                "unit_tests": "unit_test",
-                "data_tests": "test",
-                "analyses": "analysis",
-            }
             for group, entry_name, entry_status in changed_blocks:
                 res_kind = group_to_kind.get(group, "model")
                 matches = res_by_name_kind.get((res_kind, entry_name), [])

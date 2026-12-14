@@ -2977,7 +2977,9 @@ class DataPugApp(App):
         if action == "compile":
             return self._workspace_ready and not self._modal_open()
         if action == "git_status":
-            return self._workspace_ready and not self._modal_open() and self.git_badge.display
+            return (self._workspace_ready and not self._modal_open()
+                    and (self.git_badge.display
+                         or (self.git_badge._target is not None and not self.git_badge.status_ready)))
         if action == "inline_git_diff":
             return self._workspace_ready and not self._modal_open() and self._inline_git_target() is not None
         if action == "cycle_pinned":
@@ -4660,7 +4662,8 @@ class DataPugApp(App):
                 file_path.update(Content.assemble((directory + slash, "$text-muted"), (name, "bold")))
             file_path.tooltip = Content(str(Path(project_file["project_dir"]) / path))
             state = self.query_one("#dbt-file-state", Static)
-            state.update(mode)
+            if str(state.content) != mode:
+                state.update(mode)
             state.set_class(mode == "✓ Saved", "saved")
             details = self.query_one("#page-details", PageDetails)
             details.display = False
@@ -4693,7 +4696,7 @@ class DataPugApp(App):
                 form.clear_document()
         self.query_one("#open-find", Button).disabled = show
         self._sync_inline_git()
-        self.pending_edits.sync()
+        self.pending_edits.sync(refresh_diff=False)
         self.diff_controller.sync_editor(defer_git_diff=defer_diff)
 
     def _inline_git_target(self) -> tuple[str, str, str, str] | None:

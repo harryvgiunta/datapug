@@ -629,6 +629,8 @@ class QueryTextArea(DraftTextArea):
         return self._diff_lock_reason
 
     def set_diff_lock(self, reason: str) -> None:
+        if reason == self._diff_lock_reason:
+            return
         self._diff_lock_reason = reason
         if self.is_mounted:
             self.set_class(bool(reason), "diff-locked")
