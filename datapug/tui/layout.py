@@ -163,7 +163,7 @@ class WorkspaceLayout:
                 laid_out = ((brand_mark.outer_size.width if brand_mark.display else 0)
                             + (brand_tools.outer_size.width if brand_tools.display else 0))
                 if laid_out == 0:
-                    brand_w = 11 if not header.has_class("single-line") else 3
+                    brand_w = 13 if not header.has_class("single-line") else 3
                 else:
                     mark_w = (brand_mark.outer_size.width + brand_mark.styles.margin.width) if brand_mark.display else 0
                     tools_w = (brand_tools.outer_size.width + brand_tools.styles.margin.width) if brand_tools.display else 0
@@ -177,7 +177,7 @@ class WorkspaceLayout:
             pin_bar.styles.margin = margin
         if fn_heading.styles.margin != margin:
             fn_heading.styles.margin = margin
-        available = app.size.width - offset - (0 if header.has_class("narrow") else 11)
+        available = app.size.width - offset - (0 if header.has_class("narrow") else 13)
         new = app.query_one("#tab-new", Button)
         new.label = "+ Query" if available >= 66 else "+"
         links = app.query_one("#workspace-links")

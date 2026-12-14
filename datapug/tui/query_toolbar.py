@@ -11,6 +11,7 @@ from textual.binding import Binding
 from textual.containers import Horizontal, HorizontalScroll
 from textual.content import Content
 from textual.screen import ModalScreen
+from textual.widget import Widget
 from textual.widgets import Button, OptionList, Static
 from textual.widgets._select import SelectOverlay
 from textual.widgets.option_list import Option
@@ -367,7 +368,7 @@ class QueryActions(ModalScreen[str | None]):
     LIST_ID = "query-action-list"
     MENU_TITLE = "Actions"
 
-    def __init__(self, options: list[Option], anchor: Button, *, selected: str = "",
+    def __init__(self, options: list[Option], anchor: Widget, *, selected: str = "",
                  title: str = "", aliases: dict[str, str] | None = None,
                  sections: dict[str, str] | None = None) -> None:
         super().__init__()

@@ -486,6 +486,12 @@ class _SourceAction(Enum):
     REMOVE_PROJECT = "remove-project"
 
 
+class _BrandMenuButton(Button):
+    """Keep the current pane focused on mouse click while staying Tab-reachable."""
+
+    FOCUS_ON_CLICK = False
+
+
 class _WorkspaceSourceSelect(Select[str | _SourceAction]):
     def compose(self) -> ComposeResult:
         yield SelectCurrent(self.prompt)
@@ -555,6 +561,7 @@ class DataPugApp(App):
     # editor claims ctrl+k for "delete to line end" and the app needs it.
     BINDINGS = [
         Binding("ctrl+q", "back_or_quit", "Back / Quit", show=False, id="app_back_or_quit"),
+        Binding("alt+m", "datapug_menu", "DataPug menu", priority=True, show=False, id="app_datapug_menu"),
         Binding("ctrl+j", "conversations", "Conversations", priority=True, id="app_conversations"),
         Binding("alt+1", "workspace_drawer", "Toggle Explorer", priority=True, show=False, id="app_workspace_drawer"),
         Binding("alt+2", "workspace_surface", "Switch editor/output", priority=True, show=False, id="app_workspace_surface"),
@@ -744,9 +751,15 @@ class DataPugApp(App):
 
     def compose(self) -> ComposeResult:
         with Horizontal(id="document-header"):
-            yield Static(">_", id="brand-mark")
+            brand_tip = binding_tooltip(self.BINDINGS, "datapug_menu")
+            mark = Static(">_", id="brand-mark")
+            mark.tooltip = brand_tip
+            yield mark
             with Vertical(id="brand-tools"):
-                yield Static("DataPug", id="workspace-brand")
+                brand = _BrandMenuButton("DataPug ▾", id="workspace-brand", name="DataPug menu",
+                                         compact=True, tooltip=brand_tip)
+                brand.active_effect_duration = 0
+                yield brand
                 yield Button("◧", id="show-explorer", name="Toggle Explorer", classes="pane-opener",
                              compact=True, tooltip="toggle Explorer")
             with Horizontal(id="page-pin-bar"):
@@ -2670,6 +2683,9 @@ class DataPugApp(App):
             if "keybindings" in changes:
                 self.query_one(DbtExplorer).refresh_status_hint()
                 self._sync_query_toolbar()
+                brand_tip = f"DataPug menu · {shortcut(self, 'datapug_menu')}"
+                self.query_one("#workspace-brand").tooltip = brand_tip
+                self.query_one("#brand-mark").tooltip = brand_tip
                 self.workspace_layout.apply()
         if {"intellisense", "completion_keys", "keybindings", "completion_auto_from", "completion_auto_cte_from",
                 "completion_qualify_columns", "ai", "ai_completion", "ai_allow_schema_refreshes"} & changes.keys():
@@ -2716,6 +2732,90 @@ class DataPugApp(App):
         self.workspace_layout.show_output()
 
     # -- panes --------------------------------------------------------------
+
+    @on(events.Click, "#brand-mark")
+    def _brand_mark_clicked(self, event: events.Click) -> None:
+        event.stop()
+        self.action_datapug_menu()
+
+    @on(Button.Pressed, "#workspace-brand")
+    def action_datapug_menu(self) -> None:
+        """Open the DataPug menu for the main sidebars and Settings."""
+        if not self._workspace_ready or self._modal_open():
+            return
+        self.palette.close()
+        previous_focus = self.screen.focused
+        brand = self.query_one("#workspace-brand", Button)
+        anchor: Widget = brand
+        if not anchor.is_on_screen:
+            mark = self.query_one("#brand-mark")
+            anchor = mark if mark.is_on_screen else self.query_one("#document-header")
+
+        explorer_open = self.query_one(ExplorerSlot).display
+        sidebar_open = self._sidebar.display
+        sidebar_view = self._sidebar.view if sidebar_open else None
+
+        explorer_key = shortcut(self, "workspace_drawer")
+        ai_key = shortcut(self, "conversations")
+        runs_key = shortcut(self, "runs")
+        settings_key = shortcut(self, "settings")
+
+        options: list[Option] = []
+        actions: dict[str, Callable[[], None]] = {}
+
+        if explorer_open:
+            options.append(Option(Content(f"Hide left sidebar (Explorer)  {explorer_key}"), id="left-hide"))
+            actions["left-hide"] = self._close_explorer
+        else:
+            options.append(Option(Content(f"Left sidebar · Explorer  {explorer_key}"), id="left-open"))
+            actions["left-open"] = self._show_explorer
+
+        if sidebar_open:
+            options.append(Option(Content("Hide right sidebar"), id="right-hide"))
+            actions["right-hide"] = self._close_assistant
+            if sidebar_view != "conversations":
+                options.append(Option(Content(f"Right sidebar · AI Chat  {ai_key}"), id="right-ai"))
+                actions["right-ai"] = self.action_conversations
+        else:
+            options.append(Option(Content(f"Right sidebar · AI Chat  {ai_key}"), id="right-ai"))
+            actions["right-ai"] = self.action_conversations
+
+        if self.session.dbt_enabled and sidebar_view != "runs":
+            options.append(Option(Content(f"Right sidebar · Runs  {runs_key}"), id="right-runs"))
+            actions["right-runs"] = self.action_runs
+        if self._sidebar.ai_edits.display and sidebar_view != "ai-edits":
+            options.append(Option(Content("Right sidebar · AI Edits"), id="right-ai-edits"))
+            actions["right-ai-edits"] = lambda: self._show_sidebar_view("ai-edits")
+        if self._sidebar.git.display and sidebar_view != "git":
+            options.append(Option(Content("Right sidebar · Git"), id="right-git"))
+            actions["right-git"] = lambda: self._show_sidebar_view("git")
+
+        options.append(Option(Content(f"Settings…  {settings_key}"), id="settings"))
+        actions["settings"] = self.action_settings
+
+        aliases = {
+            "left-open": "explorer schema pages functions dbt sidebar",
+            "left-hide": "explorer close sidebar",
+            "right-ai": "conversations assistant sidebar chat",
+            "right-hide": "assistant close ai sidebar",
+            "right-runs": "dbt history output sidebar",
+            "right-ai-edits": "review changes diff sidebar",
+            "right-git": "changes staged diff sidebar",
+            "settings": "preferences options config keybindings theme",
+        }
+
+        def choose(choice: str | None) -> None:
+            if choice is None:
+                if previous_focus is not None and previous_focus.is_mounted and previous_focus.is_on_screen:
+                    previous_focus.focus()
+                else:
+                    self._focus_editor()
+                return
+            invoke = actions.get(choice)
+            if invoke is not None:
+                invoke()
+
+        self.push_screen(QueryActions(options, anchor, aliases=aliases, title="DataPug"), choose)
 
     @on(Button.Pressed, "#show-explorer")
     def _show_explorer(self) -> None:

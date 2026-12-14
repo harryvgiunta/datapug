@@ -283,6 +283,19 @@ Tabs Tab:disabled {
 }
 
 #brand-mark { color: $primary; }
+#workspace-brand {
+    min-width: 0;
+    padding: 0;
+    border: none;
+    background: $panel;
+    color: $foreground;
+}
+#workspace-brand:hover, #workspace-brand:focus {
+    background: $primary 20%;
+    border: none;
+    color: $primary;
+}
+#brand-mark:hover { background: $primary 20%; }
 
 #query-targets Select {
     height: 1;
