@@ -93,7 +93,7 @@ def test_trial_opens_blank_query_and_keeps_it_on_missing_runtime(tmp_path, monke
             assert not app.editor.text and app._document_identity and app._dbt_file is None
             hint = app.query_one("#first-query-hint", Static)
             assert hint.is_on_screen and sql in str(hint.content) and "Ctrl+Enter" in str(hint.content)
-            assert str(app.query_one("#run-query", Button).label) == "RUNSQL"
+            assert app.query_one("#run-query", Button).render_line(0).text.strip() == "RUN SQL"
             assert not session.history and not app.runs.records and not app._main_outcome
             assert session.dbt_project_dir == str(root) and not session.source_connected()
             assert not (root / "target").exists() and not session.ai_providers

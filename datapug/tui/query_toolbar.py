@@ -51,10 +51,11 @@ RUN_LABELS = {
     "dbt-run-operation": "dbt run-operation…", "dbt-compile-project": "Compile dbt project",
     "dbt-debug": "Debug dbt connection",
 }
+_RUN_SQL = "RUN SQL"
 _SHORT_LABELS = {
-    "sql": "RUNSQL", "dbt-compile": "Compile model", "dbt-run": "Run model", "dbt-build": "Build + tests",
+    "sql": _RUN_SQL, "dbt-compile": "Compile model", "dbt-run": "Run model", "dbt-build": "Build + tests",
     "dbt-run-with-deps": "Run + ancestors", "dbt-run-with-descendants": "Run + descendants",
-    "dbt-run-with-both": "Run + both", "dbt-selection": "dbt resources…", "dbt-query": "RUNSQL",
+    "dbt-run-with-both": "Run + both", "dbt-selection": "dbt resources…", "dbt-query": _RUN_SQL,
     "dbt-run-full-refresh": "Run full refresh…", "dbt-build-full-refresh": "Build full refresh…",
     "dbt-source-freshness": "Source freshness", "dbt-run-operation": "Run operation…",
     "dbt-compile-project": "Compile project", "dbt-debug": "Debug connection",
@@ -82,7 +83,7 @@ def execution_destinations(app: DataPugApp) -> None:
     link = app._project_link_available
     split.main.label = ("Connect to run" if mode == "sql" and link else
                         _SHORT_LABELS.get(mode, RUN_LABELS[mode]) if mode else "Run")
-    split.sql.label = "Connect to run" if link else "RUNSQL"
+    split.sql.label = "Connect to run" if link else _RUN_SQL
     split.sql.display = split.sql_side.display = bool(mode and not query_mode and app._can_query_workspace()
                                                       and (not project_only or link or app._sqlite_project))
     split.main.display = bool(mode)
@@ -184,12 +185,14 @@ class RunSplitButton(Horizontal):
     """An explicit choice sticks on this page; otherwise follow the editor's default."""
 
     BINDINGS = [Binding("down,alt+down", "app.run_choices", "Run choices", show=False)]
+    _MIN_COMMAND_WIDTH = 14
 
     def __init__(self, tooltip: str) -> None:
         self.main = QueryRunButton("Run", id="run-query", compact=True)
+        self.main.styles.min_width = self._MIN_COMMAND_WIDTH
         self.arrow = Button("▾", id="run-arrow", name="Run choices", compact=True, tooltip=tooltip)
         self.arrow.active_effect_duration = 0
-        self.sql = QueryRunButton("RUNSQL", id="run-sql", compact=True)
+        self.sql = QueryRunButton(_RUN_SQL, id="run-sql", compact=True)
         self.route = Static("", id="run-native-label", classes="sql-route", markup=False)
         self.primary_route = Static("", classes="sql-route", markup=False)
         self.target = Static("", id="dbt-destination", markup=False)
@@ -218,7 +221,7 @@ class RunSplitButton(Horizontal):
         # Textual buttons include line padding; narrow rows omit the outer padding.
         padding = 2 if compact else 4
         first = self.sql.label.cell_length + padding + 2 + Content(str(self.route.content)).cell_length if separate else 0
-        main = max(6, self.main.label.cell_length) + padding if self.main.display else 0
+        main = max(self._MIN_COMMAND_WIDTH, self.main.label.cell_length + padding) if self.main.display else 0
         command = main + (max(3, self.arrow.label.cell_length + padding) if self.arrow.display else 0)
         route = Content(str(self.primary_route.content)).cell_length + 2 if self.primary_route.display else 0
         target = Content(str(self.target.content)).cell_length + 2 if self.target.display else 0

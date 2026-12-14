@@ -19,7 +19,7 @@ After the last page closes, the editor shows **No files open**, even if you swit
 
 ## Arrange the workspace
 
-**RUNSQL** queries the current source, or previews a query on a project-only SQLite target. Selecting a dbt command does not change what **Ctrl+Enter** does in the SQL editor. Hover or focus a run button for its shortcut. **SQL selection** means only the highlighted SQL will be submitted. **Alt+R** opens the command list; a dbt command repeats on the target next to it. Use the footer source picker to change workspaces and **Alt+E** to choose a dbt target. Open or failed transactions remain visible; hover for routine connection details.
+**RUN SQL** queries the current source, or previews a query on a project-only SQLite target. Selecting a dbt command does not change what **Ctrl+Enter** does in the SQL editor. Hover or focus a run button for its shortcut. **SQL selection** means only the highlighted SQL will be submitted. **Alt+R** opens the command list; a dbt command repeats on the target next to it. Use the footer source picker to change workspaces and **Alt+E** to choose a dbt target. Open or failed transactions remain visible; hover for routine connection details.
 
 Results starts open below the editor, including at 80×24. Closing output keeps it hidden the next time you start DataPug. On compact terminals **Focus** gives the editor the space normally reserved for results. **Split** restores both panes. Running a query maximizes output; **Alt+2** switches between results and editor without losing your place. Very short terminals show one surface at a time. **Alt+1** toggles Explorer.
 

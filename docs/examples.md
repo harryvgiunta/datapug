@@ -17,7 +17,7 @@ On first launch or on the first step of `datapug --setup`, choose **Try DataPug*
    select count(*) as films from main.film
    ```
 
-3. Press **Ctrl+Enter** or click **RUNSQL**. The SQLite **dbt target** returns `1000` before the first build. This is not a native SQLite connection. The first dbt command uses `uv` on `PATH` and may download Python and the isolated `dbt-sqlite` adapter. If the runtime is unavailable, your query stays intact. Install `uv` or choose a [dbt-sqlite runtime](dbt-projects.md#choose-the-dbt-profile-target-and-runtime), then retry.
+3. Press **Ctrl+Enter** or click **RUN SQL**. The SQLite **dbt target** returns `1000` before the first build. This is not a native SQLite connection. The first dbt command uses `uv` on `PATH` and may download Python and the isolated `dbt-sqlite` adapter. If the runtime is unavailable, your query stays intact. Install `uv` or choose a [dbt-sqlite runtime](dbt-projects.md#choose-the-dbt-profile-target-and-runtime), then retry.
 4. Browse **Schema**, open `models/stg_film.sql` under **dbt → Files**, or return to `README.md` to preview the build selection. After building, you can also query `pagila_analytics_row_count`.
 
 AI setup stays out of this path unless you select **Open AI exercise (draft only)**. You can also set it up later from [chat](ai.md#ask-about-a-page-dbt-project-or-local-function).

@@ -43,6 +43,7 @@ async def test_toolbar_new_query_opens_blank_page_without_running(size, tmp_path
         app.editor.move_cursor((0, 7))
         await pilot.pause()
         assert_toolbar_above_editor(app)
+        assert app.query_one("#run-query", Button).render_line(0).text.strip() == "RUN SQL"
         new = app.query_one("#tab-new", Button)
         assert new.render_line(0).text.strip() == "+ Query" and new.name == "New Query Page"
         assert "New Query Page" in str(new.tooltip) and "Ctrl+N" in str(new.tooltip)
@@ -123,7 +124,7 @@ async def test_sqlite_controls_follow_editor_and_side_panes(sqlite_project):
         assert not show.is_on_screen
         assert await pilot.click(tabs.get_tab("tab-schema"))
         arrow = app.query_one("#run-arrow", Button)
-        assert str(app.query_one("#run-query", Button).label) == "RUNSQL" and arrow.is_on_screen
+        assert app.query_one("#run-query", Button).render_line(0).text.strip() == "RUN SQL" and arrow.is_on_screen
         schema = app.query_one("#schema-tree")
         wide = assert_toolbar_above_editor(app)
         assert schema.is_on_screen and schema.region.right <= wide.x
@@ -173,7 +174,7 @@ async def test_sqlite_controls_follow_editor_and_side_panes(sqlite_project):
         await pilot.pause()
         assert isinstance(app.screen, DbtRunScreen)
         await pilot.press("escape")
-        assert str(app.query_one("#run-query", Button).label) == "Compile model"
+        assert app.query_one("#run-query", Button).render_line(0).text.strip() == "Compile model"
         assert not app.session.history and not (sqlite_project / "target").exists()
 
         assert await pilot.click("#explorer-close")
@@ -212,6 +213,28 @@ async def test_sqlite_controls_follow_editor_and_side_panes(sqlite_project):
         await pilot.press("escape")
         assert not app.runs_panel.is_on_screen and not app.runs.records
         assert_toolbar_above_editor(app)
+
+
+@async_test
+async def test_selected_command_wraps_below_sql_without_shrinking(sqlite_project, dispatches):
+    app = DataPugApp(Session(dbt_root=sqlite_project))
+    async with app.run_test(size=(180, 44)) as pilot:
+        app.open_dbt_file(str(sqlite_project), "models/orders.sql")
+        await settle(app, pilot)
+        await choose_run_mode(app, pilot, "dbt-run")
+        await settle(app, pilot)
+        assert await pilot.click("#assistant-close")  # Runs opens beside the editor.
+        await pilot.pause()
+        sql, run, arrow = (app.query_one(key, Button) for key in ("#run-sql", "#run-query", "#run-arrow"))
+        assert sql.region.y == run.region.y and run.region.width >= 14
+
+        await pilot.resize_terminal(60, 28)
+        await pilot.pause()
+        assert_toolbar_above_editor(app)
+        assert sql.render_line(0).text.strip() == "RUN SQL"
+        assert run.region.y == sql.region.bottom and run.region.width >= 14
+        assert run.render_line(0).text.strip() == "Run model"
+        assert run.region.right == arrow.region.x and run.region.y == arrow.region.y
 
 
 @async_test
@@ -299,7 +322,7 @@ async def test_run_arrow_launches_once_repeats_scope_and_resets_on_page_change(s
         assert str(run.label) == "dbt resources…"
         app.editor.load_text("select 1")
         await pilot.pause()
-        assert str(run.label) == "RUNSQL" and len(dispatches) == 3
+        assert str(run.label) == "RUN SQL" and len(dispatches) == 3
         assert await pilot.click(arrow)
         menu = app.screen.query_one("#run-action-list", OptionList)
         assert "dbt-preview-cte" not in {option.id for option in menu.options}
@@ -393,7 +416,7 @@ async def test_search_nested_runner_and_actions_preserves_caret_and_honors_remap
         tooltip = app.screen.query_one(Tooltip)
         assert tooltip.display
         assert [tooltip.render_line(i).text.strip() for i in range(2)] == str(button.tooltip).splitlines()[:2]
-        assert str(app.query_one("#run-sql", Button).label) == "RUNSQL"
+        assert app.query_one("#run-sql", Button).render_line(0).text.strip() == "RUN SQL"
         button.focus()
         await pilot.pause()
         hint = app.query_one("#run-key-hint")
