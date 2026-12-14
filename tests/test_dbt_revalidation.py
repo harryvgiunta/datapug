@@ -8,12 +8,14 @@ import pytest
 from textual.widgets import Button, Static, TextArea
 
 from datapug import dbt_run as dbt
+from datapug.dbt_investigation import Sample
 from datapug.dbt_profiles import route_fingerprint
 from datapug.dbt_revalidation import inspect_historical_run, read_local_dbt_log
 from datapug.run_history import RunHistory, RunNode, RunRecord
 from datapug.tui.app import DataPugApp
-from datapug.tui.dbt_investigation import InvestigationScreen, RunRevalidateScreen
+from datapug.tui.dbt_investigation import CapturedEvidence, InvestigationScreen, RunRevalidateScreen
 from datapug.tui.session import Session
+from datapug.tui.workspace_runs import _Held
 from tests.test_dbt_investigation import TEST_ID, open_report, report
 from tests.test_native_tui import async_test
 
@@ -87,6 +89,21 @@ def test_inspect_historical_run_reports_drift_reads_log_and_revalidates_matching
         route_digest=digest,
     )
 
+    capture = CapturedEvidence(TEST_ID, '', Sample(('id',), ((1,),)), (0, 0), None)
+    model, test = result.nodes
+    held = _Held(record, capture, model.unique_id, model.path, test.path, test.source_revision)
+    reviewed = replace(run, selected_ids=(model.unique_id, TEST_ID), model_inputs=((model.path, run.source_revision),))
+    passed = replace(test, status='pass', evidence=None)
+    fresh = replace(result, exit_code=0, nodes=(model, passed), invocation_id='bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb',
+                    artifact_revision=(test.evidence.stamps[0], test.evidence.stamps[1], ()))
+    assert held.passed(reviewed, fresh)
+    assert not held.passed(replace(reviewed, verb='compile'), fresh)
+    assert not held.passed(reviewed, replace(fresh, invocation_id=record.invocation_id))
+    assert not held.passed(reviewed, replace(fresh, nodes=(model,)))
+    assert not held.passed(reviewed, replace(fresh, nodes=(model, replace(passed, status='skipped'))))
+    assert not held.passed(reviewed, replace(fresh, nodes=(replace(model, source_revision='a' * 64), passed)))
+    assert not held.passed(reviewed, replace(fresh, invocation_route=replace(result.invocation_route, schema='other')))
+
     insp = inspect_historical_run(record, target_settings=settings)
     assert insp.log_file == log_path
     assert "ERROR failed relationship test" in read_local_dbt_log(log_path)
@@ -150,6 +167,10 @@ async def test_tui_restored_run_stays_non_executing_until_explicit_revalidation_
         assert record.id == run_id and record.invocation_id == result.invocation_id
         assert not restored.runs.can_repeat(run_id)
         assert not restored.runs.can_investigate(run_id, TEST_ID)
+        assert restored.runs_panel.select_run_node(run_id, TEST_ID)
+        assert 'revalidate' in restored.runs_panel.investigation_unavailable()
+        assert not restored.runs_panel.investigate_selected()
+        assert not restored.session.history and restored.screen is restored.screen_stack[0]
 
         # Open explicit Context / Log… revalidation modal.
         assert await pilot.click("#runs-revalidate")
@@ -168,8 +189,10 @@ async def test_tui_restored_run_stays_non_executing_until_explicit_revalidation_
         await pilot.pause()
         assert isinstance(restored.screen, InvestigationScreen)
         assert restored.screen.sample is None
+        assert not restored.screen.query_one('#invest-cancel').display and not restored.session.history
         await pilot.press("escape")
         await pilot.press("escape")
+        assert not restored.runs.can_investigate(run_id, TEST_ID) and not restored.runs.can_repeat(run_id)
 
 
 def test_revalidation_refuses_destination_drift_under_same_profile_and_target_name(tmp_path):

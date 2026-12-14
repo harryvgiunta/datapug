@@ -21,6 +21,7 @@ from textual import events, on
 from textual.app import ComposeResult
 from textual.binding import Binding
 from textual.containers import Horizontal, Vertical, VerticalScroll
+from textual.content import Content
 from textual.coordinate import Coordinate
 from textual.geometry import Size
 from textual.message import Message
@@ -635,6 +636,32 @@ def _quantity(n: int, unit: str) -> str:
     return f"{n:,} {unit}" if n == 1 else f"{n:,} {unit}s"
 
 
+def _field_label(snapshot: ResultSnapshot) -> str:
+    """Describe the exact slice without letting aliases crowd out other scopes."""
+    columns = snapshot.selected_columns
+    assert columns is not None
+    start, stop = columns.start, columns.stop
+    if stop - start <= 4:
+        names = snapshot.columns[columns]
+        if sum(map(len, names)) <= 40:
+            label = ", ".join(name if name.isidentifier() else json.dumps(name, ensure_ascii=False)
+                              for name in names)
+            if Text(label).cell_len <= 40:
+                return label
+    return f"columns {start + 1:,}–{stop:,}" if stop - start > 1 else f"column {stop:,}"
+
+
+class _ExportChoice(RadioButton):
+    """The radio value, not the movable keyboard cursor, determines the mark."""
+
+    def __init__(self, scope: str, detail: str, *, id: str, value: bool = False) -> None:
+        super().__init__(Content(f"{scope:<14} · {detail}"), value=value, id=id, compact=True)
+
+    def render(self) -> Content:
+        label = self.label.stylize_before(self.get_visual_style("toggle--label"))
+        return Content.assemble("● " if self.value else "○ ", label)
+
+
 class ExportModal(ModalScreen):
     """Export a captured buffer or explicitly re-read its full query result."""
 
@@ -644,22 +671,29 @@ class ExportModal(ModalScreen):
         align: center middle;
         background: $background 65%;
         #export-dialog {
-            width: 78;
-            max-width: 95%;
-            height: 24;
-            max-height: 95%;
-            border: thick $primary;
+            width: 66;
+            max-width: 96%;
+            height: auto;
+            max-height: 100%;
+            border: round $primary;
             background: $surface;
             padding: 0 1;
         }
-        #export-title { text-style: bold; }
-        #export-form { height: 1fr; }
-        #export-full { color: $text-warning; }
-        #export-summary { height: auto; margin-top: 1; }
-        #export-message { height: auto; }
-        #export-buttons { height: auto; }
-        Button { min-width: 0; margin-right: 1; padding: 0 1; }
-        #export-overwrite { display: none; }
+        #export-form { height: auto; max-height: 70vh; scrollbar-size-vertical: 1; }
+        Horizontal { height: 1; }
+        #export-title { width: auto; text-style: bold; margin-right: 1; }
+        #export-path { width: 1fr; background: $panel; padding: 0 1; }
+        #export-format { color: $text-muted; margin-bottom: 1; }
+        #export-scope { height: auto; }
+        #export-scope RadioButton { height: 1; }
+        #export-scope RadioButton.-on { text-style: bold; color: $text-success; }
+        #export-scope:focus RadioButton.-selected > .toggle--label { text-style: underline; }
+        #export-scope:blur RadioButton.-selected > .toggle--label { background: transparent; }
+        #export-scope #export-full, #export-message, #export-summary.rerun { color: $text-warning; }
+        #export-summary, #export-buttons { margin-top: 1; }
+        Button { min-width: 0; margin-right: 1; padding: 0 1; line-pad: initial; }
+        #export-save, #export-overwrite { text-style: bold; }
+        #export-message, #export-overwrite { display: none; }
     }
     """
 
@@ -679,34 +713,40 @@ class ExportModal(ModalScreen):
         from .settings import binding_tooltip
 
         with Vertical(id="export-dialog"):
-            yield Static("Export results to CSV", id="export-title")
-            with VerticalScroll(id="export-form"):
-                yield Static("Destination path (UTF-8 CSV; NULL becomes an empty cell)", markup=False)
-                yield Input(placeholder="Enter a destination .csv path", id="export-path")
+            with VerticalScroll(id="export-form", can_focus=False):
+                with Horizontal():
+                    yield Static("Export to", id="export-title")
+                    yield Input(placeholder="Destination .csv path", id="export-path", compact=True)
+                yield Static("UTF-8 CSV · Headers included · NULL → empty cell", id="export-format")
                 snapshot = self.snapshot
                 fields = _quantity(len(snapshot.columns), "field")
                 with RadioSet(id="export-scope", compact=True):
                     if snapshot.selected_columns is not None:
-                        count = snapshot.selected_columns.stop - snapshot.selected_columns.start
-                        yield RadioButton(f"Selected cells · {_quantity(len(snapshot.selected), 'row')} × "
-                                          f"{_quantity(count, 'field')}", value=True, id="export-cells")
+                        yield _ExportChoice("Selected cells", _field_label(snapshot), value=True, id="export-cells")
                     if snapshot.selected:
-                        yield RadioButton(f"Selected rows · all {fields} · {_quantity(len(snapshot.selected), 'row')}",
-                                          value=snapshot.selected_columns is None, id="export-selected")
-                    yield RadioButton(f"Buffered page · {_quantity(len(snapshot.rows), 'row')} · all {fields}",
-                                      value=not snapshot.selected, id="export-all")
+                        yield _ExportChoice("Selected rows", f"all {fields} · {_quantity(len(snapshot.selected), 'row')}",
+                                            value=snapshot.selected_columns is None, id="export-selected")
+                    yield _ExportChoice("Buffered page", f"{_quantity(len(snapshot.rows), 'row')} · all {fields}",
+                                        value=not snapshot.selected, id="export-all")
                     if self._can_export_full():
-                        yield RadioButton("Full result · reruns query", id="export-full")
+                        yield _ExportChoice("Full result", "reruns query · all fields", id="export-full")
                 yield Static("", id="export-summary", markup=False)
                 yield Static("", id="export-message", markup=False)
             with Horizontal(id="export-buttons"):
-                yield Button("Export CSV", variant="primary", id="export-save")
-                yield Button("Overwrite file", variant="error", id="export-overwrite")
-                yield Button("Cancel", id="export-cancel", tooltip=binding_tooltip(self.BINDINGS, "cancel"))
+                yield Button("Export CSV", variant="primary", id="export-save", compact=True)
+                yield Button("Overwrite file", variant="error", id="export-overwrite", compact=True)
+                yield Button("Cancel", id="export-cancel", compact=True, tooltip=binding_tooltip(self.BINDINGS, "cancel"))
 
     def on_mount(self) -> None:
         self._update_summary()
         self.query_one("#export-path", Input).focus()
+
+    @on(events.DescendantFocus, "#export-scope")
+    @on(events.DescendantBlur, "#export-scope")
+    def _scope_hint(self, event: events.DescendantFocus | events.DescendantBlur) -> None:
+        self.query_one("#export-dialog").border_subtitle = (
+            "↑↓ move · Space choose" if isinstance(event, events.DescendantFocus) else ""
+        )
 
     def _indices(self) -> _CSVRange | None:
         scope = self.query_one("#export-scope", RadioSet).pressed_button
@@ -725,6 +765,7 @@ class ExportModal(ModalScreen):
         save = self.query_one("#export-save", Button)
         indices = self._indices()
         summary = self.query_one("#export-summary", Static)
+        summary.set_class(indices is None, "rerun")
         if indices is None:
             save.label = "Rerun and export"
             text = ("Reruns this tab’s read-only query from the start, not the editor.\n"
@@ -732,6 +773,7 @@ class ExportModal(ModalScreen):
             if snapshot.page is not None and snapshot.page.source.kind == "d1-live":
                 text += "\nD1 reads separate pages. Use a unique ORDER BY; changes between pages can shift rows."
             summary.update(text)
+            self.call_after_refresh(summary.scroll_visible, animate=False)
             return
         count = len(indices.rows)
         selected = indices.columns == snapshot.selected_columns
@@ -740,18 +782,10 @@ class ExportModal(ModalScreen):
         if count:
             fields = _quantity(width, "field")
             if selected:
-                # Don't let very wide results or long aliases bury the scope and overwrite warning.
-                start, stop = indices.columns.start, indices.columns.stop
-                columns = snapshot.columns[start:min(start + 4, stop)]
-                if width <= 4 and sum(map(len, columns)) <= 60:
-                    names = ", ".join(name if name.isidentifier() else json.dumps(name, ensure_ascii=False)
-                                      for name in columns)
-                    fields += f" · {names}"
-                else:
-                    fields += f" · columns {start + 1:,}–{stop:,}" if width > 1 else f" · column {stop:,}"
+                fields += f" · {_field_label(snapshot)}"
             else:
                 fields = f"all {fields}"
-            text = f"{_quantity(count, 'row')} × {fields}\nIncludes headers. Query not rerun."
+            text = f"{_quantity(count, 'row')} × {fields}\nQuery not rerun."
         else:
             text = "Headers only. Query not rerun."
         if snapshot.page and snapshot.page.offset:
@@ -773,7 +807,14 @@ class ExportModal(ModalScreen):
         self._confirmation = None
         self.query_one("#export-save", Button).display = True
         self.query_one("#export-overwrite", Button).display = False
-        self.query_one("#export-message", Static).update("")
+        self._message("")
+
+    def _message(self, text: str) -> None:
+        message = self.query_one("#export-message", Static)
+        message.update(text)
+        message.display = bool(text)
+        if text:
+            self.call_after_refresh(message.scroll_visible, animate=False)
 
     def _set_busy(self, busy: bool) -> None:
         self._busy = busy
@@ -794,7 +835,8 @@ class ExportModal(ModalScreen):
             return
         destination = self.query_one("#export-path", Input).value.strip()
         if not destination:
-            self.query_one("#export-message", Static).update("Enter an explicit destination path.")
+            self._message("Enter an explicit destination path.")
+            self.query_one("#export-path", Input).focus()
             return
         try:
             path = Path(destination).expanduser().absolute()
@@ -805,7 +847,7 @@ class ExportModal(ModalScreen):
         if overwrite and (path, indices) != self._confirmation:
             return
         self._set_busy(True)
-        self.query_one("#export-message", Static).update("Writing CSV…")
+        self._message("Writing CSV…")
         self.run_worker(self._export(path, indices, overwrite), name="Export CSV", exit_on_error=False)
 
     async def _export(self, path: Path, indices: _CSVRange | None, overwrite: bool) -> None:
@@ -828,10 +870,10 @@ class ExportModal(ModalScreen):
         except FileExistsError:
             self._confirmation = (path, indices)
             self.query_one("#export-save", Button).display = False
-            self.query_one("#export-overwrite", Button).display = True
-            self.query_one("#export-message", Static).update(
-                f"File already exists: {path}\nNothing was written. Choose Overwrite file to replace it."
-            )
+            replace = self.query_one("#export-overwrite", Button)
+            replace.label = "Rerun and overwrite" if indices is None else "Overwrite file"
+            replace.display = True
+            self._message(f"File already exists: {path}\nNothing was written. Overwriting will replace this file.")
         except (OSError, ValueError, csv.Error) as exc:
             self._show_error(exc)
         else:
@@ -873,7 +915,7 @@ class ExportModal(ModalScreen):
 
     def _show_error(self, exc: Exception) -> None:
         message = f"CSV export failed: {exc}"
-        self.query_one("#export-message", Static).update(message)
+        self._message(message)
         self.app.notify(message, severity="error")
 
     @on(Button.Pressed, "#export-cancel")

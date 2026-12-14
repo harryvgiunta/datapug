@@ -104,7 +104,11 @@ def session(parquet_source, tmp_path):
 
 
 async def send(app: ConversationHost, pilot, prompt: str = "Show one value"):
-    await pilot.click("#conversation-new")
+    if app.panel.display:
+        assert await pilot.click("#conversation-new")
+    else:
+        app.panel.open()
+        await pilot.pause()
     composer = app.panel.query_one("#ai-input", TextArea)
     composer.load_text(prompt)
     composer.focus()
@@ -116,7 +120,7 @@ async def send(app: ConversationHost, pilot, prompt: str = "Show one value"):
 async def test_composer_select_all_and_accelerated_navigation(session):
     app = ConversationHost(session)
     async with app.run_test(size=(90, 40)) as pilot:
-        await pilot.click("#conversation-new")
+        app.panel.open()
         composer = app.panel.query_one("#ai-input", TextArea)
         draft = "\n".join(["alpha bravo"] * 30)
         composer.load_text(draft)
@@ -192,7 +196,7 @@ async def test_narrow_chat_keeps_tier_controls_and_selection_accessible(session)
     session.update_settings(ai_auto_accept=True)
     app = ConversationHost(session)
     async with app.run_test(size=(26, 25)) as pilot:
-        await pilot.click("#conversation-new")
+        app.panel.open()
         panel = app.panel
         tier = panel.query_one("#ai-tier", Static)
         assert "UNCONTAINED" in str(tier.content) and "Auto-apply" in str(tier.content)
@@ -343,8 +347,17 @@ async def test_rpc_ui_approval_has_no_other_bypass_and_secret_input_is_masked_an
         # No "Other" option and free-text input hidden on approval:true!
         assert options.option_count == 2
         assert other.display is False
-        options.highlighted = 1
-        app.panel.action_answer_question()
+        assert not app.ai_chats.answer_ui_request(chat, "not listed")
+        confirm = app.panel.query_one("#ai-question-submit", Button)
+        assert confirm.disabled
+        await pilot.press("down", "enter")
+        assert not approval_reply and confirm.has_focus
+        confirm.press()
+        options.highlighted = 0  # A queued confirmation can't follow a new selection.
+        await pilot.pause()
+        assert not approval_reply and confirm.disabled
+        options.focus()
+        await pilot.press("down", "enter", "enter")
         await asyncio.wait_for(secret_shown.wait(), 3)
         async with asyncio.timeout(3):
             while chat.ui_request is None or chat.ui_request.method != "input":

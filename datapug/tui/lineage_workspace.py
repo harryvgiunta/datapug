@@ -45,6 +45,7 @@ from .lineage_dispatch import (
     GraphActionItem, available_graph_actions, build_graph_action_target,
     dispatch_graph_action, graph_project_error,
 )
+from .lineage_explore import port_label
 from .lineage_inspector import DbtLineage
 from .model_badges import WorkspaceModelBadges
 from .pending_edits import ApplyFileButton
@@ -459,6 +460,12 @@ class GraphExecutionScopeScreen(ModalScreen[tuple[str, GraphSelectionScope | Non
     #scope-message { height: auto; color: $text-muted; margin-bottom: 1; }
     #scope-buttons { height: auto; align-horizontal: right; }
     #scope-buttons Button { margin-left: 1; }
+    GraphExecutionScopeScreen.narrow #scope-row-top,
+    GraphExecutionScopeScreen.narrow #scope-row-flags,
+    GraphExecutionScopeScreen.narrow #scope-buttons { layout: vertical; }
+    GraphExecutionScopeScreen.narrow #scope-buttons Button { width: 100%; min-width: 0; margin: 0; }
+    GraphExecutionScopeScreen.narrow #scope-card { padding: 0 1; }
+    GraphExecutionScopeScreen.narrow #scope-title { height: auto; }
     """
 
     def __init__(
@@ -493,6 +500,9 @@ class GraphExecutionScopeScreen(ModalScreen[tuple[str, GraphSelectionScope | Non
         self._resolved: tuple[GraphSelectionSpec, GraphSelectionScope, DbtRun] | None = None
         self._input_revision = 0
         self._resolving = False
+
+    def on_resize(self, event: events.Resize) -> None:
+        self.set_class(event.size.width < 96, 'narrow')
 
     def compose(self) -> ComposeResult:
         with VerticalScroll(id='scope-card'):
@@ -536,7 +546,7 @@ class GraphExecutionScopeScreen(ModalScreen[tuple[str, GraphSelectionScope | Non
             yield DraftTextArea(
                 'Resolve via dbt ls uses saved project files, not unsaved drafts. It does not build models.\n'
                 'For a wider model review, enable Downstream +. A named selector overrides picks.\n',
-                read_only=True, soft_wrap=False, id='scope-preview',
+                read_only=True, soft_wrap=True, id='scope-preview',
             )
             yield Static('No dbt command has been run yet.', id='scope-message', markup=False)
             with Horizontal(id='scope-buttons'):
@@ -797,6 +807,7 @@ class LineageWorkspace:
         self.graph: LineageGraph | None = None
         self.trace: ColumnTrace | None = None
         self.selected: tuple[str, str] | None = None
+        self._pending_trace: tuple[_Site, str] | None = None
         self.root = ''
         self.requested_focus = ''
         self.is_open = self.visible = self.split = self.graph_edit = False
@@ -984,6 +995,9 @@ class LineageWorkspace:
             self.selected = None
             self.trace = None
             self.canvas.clear()
+            if self._pending_trace:
+                self._pending_trace = None
+                self.ide._set_status('Cannot trace this column · project index unavailable.')
             return
         if self.root not in graph.nodes:
             self.root = next(iter(graph.roots), '')
@@ -997,14 +1011,58 @@ class LineageWorkspace:
         if self.is_open:
             focus = self.canvas.focused_key or self.requested_focus or self.root
             self._display_graph(graph, focus)
+            self._finish_column_trace(site)
             self.ide.diff_controller.request_lineage_impact(immediate=True)
 
-    def open_graph(self, key: str = '') -> None:
+    def open_column_trace(self, column: str) -> None:
+        """Open Lineage for a SQL output name (without quotes), or '' if uncertain."""
+        self.open_graph(trace_column=column)
+
+    def _finish_column_trace(self, site: _Site) -> None:
+        pending, self._pending_trace = self._pending_trace, None
+        if not pending or not self.visible or not self.graph:
+            return
+        requested, column = pending
+        # Never replay a delayed SQL command on a different page or draft. A
+        # refresh of badges or the bounded neighborhood doesn't change the SQL.
+        if replace(requested, dirty_paths=site.dirty_paths, graph_focus=site.graph_focus) != site or not self.current:
+            self.ide._set_status('Draft changed · choose the output column again.')
+            return
+        graph = self.graph
+        roots = [k for k in graph.roots if graph.node(k).kind == 'model' and graph.node(k).path == site.path]
+        if not site.linked or site.native or len(roots) != 1:
+            self.ide._set_status('Trace requires one indexed dbt model · open its authored SQL.')
+            return
+        key = roots[0]
+        self.root = key
+        # Graph ports may come from declarations or downstream references.
+        # Require a unique projected output as well, not just a matching port.
+        matches = [field.column.name for field in self.ide.dbt_authoring._feedback.analysis.columns
+                   if column and field.column.name.casefold() == column.casefold()]
+        if len(matches) != 1 or not any(c.name == matches[0] for c in graph.node(key).columns):
+            self.canvas.focus_node(key, notify=False)
+            self.ide._set_status('No unique indexed output here · choose a column in Lineage to trace.')
+            return
+        self.canvas.show_trace(key, matches[0], notify=False)
+        self.selected = key, matches[0]
+        self.trace = self.canvas.trace
+        self.ide.query_one(DbtLineage).highlight_trace()
+        self.ide.call_after_refresh(self.canvas.view.center_node, key)
+
+    def open_graph(self, key: str = '', *, trace_column: str | None = None) -> None:
         ide = self.ide
         if ide._closing or ide._modal_open() or self.context() is None or not ide._finish_yaml_edit():
             return
         self.sync()
-        if key:
+        self._pending_trace = None
+        if trace_column is not None:
+            # The active file, not the last graph cursor, seeds this analysis.
+            self.requested_focus = ''
+            self.selected = self.trace = None
+            self.ide.query_one(DbtLineage).highlight_trace()
+            if self.canvas.trace:
+                self.canvas.clear_trace(notify=False, center=False)
+        elif key:
             self.root = key
             self.requested_focus = key
         elif not self.root and self.graph and self.graph.roots:
@@ -1022,6 +1080,13 @@ class LineageWorkspace:
             self._display_graph(self.graph, key or self.canvas.focused_key or self.root)
         ide.call_after_refresh(self._focus_graph, self._context)
         ide.dbt_authoring.request()
+        if trace_column is not None and (site := ide.dbt_authoring._requested) is not None:
+            self._pending_trace = site, trace_column
+            if self.current:
+                self._finish_column_trace(site)
+            elif site == ide.dbt_authoring._published and self.graph is None:
+                self._pending_trace = None
+                ide._set_status('Cannot trace this column · project index unavailable.')
         ide.diff_controller.request_lineage_impact(immediate=True)
 
     def _focus_graph(self, context: tuple | None) -> None:
@@ -1034,6 +1099,7 @@ class LineageWorkspace:
 
     def deactivate(self, *, close: bool = False) -> None:
         """Leave the graph for a document. The next frame sync removes its overlays."""
+        self._pending_trace = None
         self.visible = self.split = self.graph_edit = False
         self.graph_edit_key = self.graph_show_key = ''
         if close:
@@ -1700,6 +1766,7 @@ class LineageWorkspace:
         proposed = review.models
         merged = proposed | existing
         visible = canvas.visible_keys
+        proposed_visible = canvas.review_visible_keys
 
         def choose(choice: str | None) -> None:
             if not self.visible:
@@ -1709,21 +1776,24 @@ class LineageWorkspace:
                 return
             if (self.graph is not graph or canvas.graph is not graph or not self.current or not self.project_action_allowed()
                     or canvas.review is not review or self.selected != review.origin or canvas.selection_revision != revision
-                    or canvas.multi_selected != existing or (canvas.visible_keys ^ visible) & merged):
+                    or canvas.multi_selected != existing or (canvas.visible_keys ^ visible) & existing
+                    or (canvas.review_visible_keys ^ proposed_visible) & merged):
                 self.ide._set_status('Trace or picks changed. Review the models again.')
                 return
             canvas.set_picks(merged if choice == 'merge' else proposed)
-            note = f'Trace · {graph.node(key).display_name}.{review.origin[1]} · {review.evidence}. Known values only.'
+            note = f'Trace · {port_label(graph, *review.origin)} · {review.evidence}'
+            if choice == 'merge' and (additional := len(existing - proposed)):
+                note += f' · {additional} additional manual {"pick" if additional == 1 else "picks"}'
             self.open_execution_scope(review_note=note)
 
         if not existing:
             choose('replace')
             return
 
-        def count(keys: frozenset[str]) -> str:
-            return f'{len(keys)} · {len(keys - visible)} hidden'
+        def count(keys: frozenset[str], shown: frozenset[str] = proposed_visible) -> str:
+            return f'{len(keys)} · {len(keys - shown)} hidden'
 
-        choices = [Option(f'Keep picks ({count(existing)}) · back', id='keep'),
+        choices = [Option(f'Keep picks ({count(existing, visible)}) · back', id='keep'),
                    Option(f'Merge → Scope ({count(merged)})', id='merge'),
                    Option(f'Replace → Scope ({count(proposed)})', id='replace')]
         self.ide.push_screen(_TracePicks(choices, canvas.query_one('#lineage-review', Button)), choose)

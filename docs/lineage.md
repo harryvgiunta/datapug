@@ -24,6 +24,9 @@ notes stay in **Problems**, reachable from the inspector's Problems button.
 ## Open the graph
 
 Choose **Open Graph**, press **G** in the inspector, or **Alt+L** in the workspace.
+From a dbt model's authored SQL, put the cursor on an output and use **F10 → Trace
+column in Lineage** to open the graph with that question pinned. If the output
+is ambiguous, absent or only declared in YAML, choose a column in the graph instead.
 The **Lineage** editor tab keeps SQL drafts intact. Click the SQL tab to return;
 closing the graph does not close the SQL file.
 If the current file has no lineage of its own, or no dbt file is open, **Open Graph**
@@ -37,7 +40,8 @@ The graph flows left to right. The selector accepts `model`, `+model`, `model+`,
 `+model+`, bounded forms such as `2+model+1`, and `All`. These are literal names
 and depth operators, not dbt's complete wildcard/set-expression language.
 Use a qualified identity when a name is ambiguous. Open **View** for **Tests**,
-**Sources**, **Exposures**, **All columns**, branch controls, zoom and layout.
+**Sources**, **Exposures**, **All columns**, **Compare**, branch controls, zoom and layout.
+In narrow panes, **View** also holds commands that no longer fit on the toolbar.
 The graph lists active filters and visibility changes above the cards.
 
 **Details** follows the focused card. Drag its left edge to resize it. In a narrow
@@ -107,8 +111,10 @@ Double-click a card or choose **Show** to preview the file. **Escape** leaves th
 Click a card's column, or expand it with **C**, select a column, and press **T**.
 The canvas expands the relevant cards, dims unrelated branches, and connects
 the precise known column ports. The trace bar has clickable hops; branches are
-shown as branches rather than pretending to form a single path. Transformation
-details distinguish passthrough, renamed, derived, and aggregated values.
+shown as branches rather than pretending to form a single path. Follow a column
+with the arrow keys to see its transformation, such as **Renamed** or **SUM**,
+and output line when known. **Details** lists traced inputs for the column under
+the cursor. A model link alone is not evidence of a value transformation.
 
 The **›** cursor moves without changing the pinned **TRACE**. Follow a card,
 click a highlighted port or hop, use Find or Details, or temporarily filter down
@@ -120,11 +126,15 @@ end the trace with **T** or **Escape** before tracing from another highlighted p
 
 1. Trace `stg_payments.amount`. Suppose `fct_daily` sums the amount and `refunds`
    renames it. **Review 3 models…** picks those two models and `stg_payments`,
-   even if the cursor moved. A separate `count(*)` is not a value consumer.
+   even if the cursor moved. Each downstream model counts once, including
+   indirect consumers and models using the value twice. A separate `count(*)`
+   or a filter on `amount` alone is not a value consumer.
    Upstream inputs, sources, exposures and tests are not proposed as models.
 2. Already made picks? **Keep** returns to the graph unchanged. **Merge** adds
    the proposed models once each. **Replace** drops the old picks. Check hidden
-   counts before choosing. The resulting picks remain on the graph after closing Scope.
+   counts before choosing. **Merge** and **Replace** show how many picks will
+   be hidden once the previous scope highlight is removed. The resulting picks
+   and pinned trace remain on the graph after closing Scope.
 3. In **Scope**, widen the model review with **Downstream +** when evidence is
    partial or when row counts, joins or grain could change. Use **Influence** to
    investigate those effects separately. To use a named selector instead of
@@ -194,7 +204,10 @@ counts rows and does not invent a value edge from a particular column.
 Column analysis is bounded around the active/focused model. **Partial column
 evidence** means a branch may be unresolved. While tracing, navigation keeps
 the analysis anchored. End the trace to request nearby evidence around another
-card. Model-level scope is independent of that column budget.
+card. **Unresolved branch** means part of the path or a connected dependency
+has incomplete evidence. Hover the trace to identify those resources. The
+known-consumer count is not a limit on possible impact. Model-level scope is
+independent of the column budget.
 Files changed outside DataPug? **dbt → Files → Refresh** refreshes the project and,
 when connected, the catalog; it does not run dbt or your draft.
 

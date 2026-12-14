@@ -290,6 +290,7 @@ class UnifiedDiffBar(Vertical):
         height: 1;
         margin: 0 0 0 1;
     }
+    UnifiedDiffBar Button:focus { text-style: bold underline; }
     #diff-keep-hint { height: auto; padding: 0 1; color: $text-muted; }
     #diff-bulk-row { display: none; background: $warning 12%; }
     #diff-external-warning {
@@ -312,7 +313,7 @@ class UnifiedDiffBar(Vertical):
             yield _DiffButton("▶", id="diff-next-hunk", compact=True, tooltip="Next edit")
             yield _DiffButton("Keep edit", id="diff-accept-hunk", variant="success", compact=True,
                               tooltip="Resolve this edit without staging it")
-            yield _DiffButton("Revert edit", id="diff-revert-hunk", variant="error", compact=True,
+            yield _DiffButton("Revert edit…", id="diff-revert-hunk", variant="error", compact=True,
                               tooltip="Restore this edit from the pre-AI baseline")
             yield _DiffButton("Follow up", id="diff-follow-up", variant="primary", compact=True,
                               tooltip="Send this edit back to AI while keeping the baseline fixed")
@@ -350,7 +351,7 @@ class UnifiedDiffBar(Vertical):
     ) -> None:
         if comparison != self.comparison:
             self.comparison = comparison
-            self.query_one("#diff-bulk-row").display = False
+            self.close_group()
             for button in self.query(_DiffButton):
                 button.patch = comparison
         self.display = comparison is not None
@@ -392,10 +393,10 @@ class UnifiedDiffBar(Vertical):
             scope = f"{count} file{'s' if count != 1 else ''}"
             bulk.label = f"All {scope} ▾" if count > 1 else "1 file ▾"
             self.query_one("#diff-accept-all", Button).label = f"Keep {scope}"
-            self.query_one("#diff-revert-all", Button).label = f"Revert {scope}"
+            self.query_one("#diff-revert-all", Button).label = f"Revert {scope}…"
             whole_file = file_diff and (file_diff.binary or file_diff.status in {"added", "deleted"})
             self.query_one("#diff-accept-hunk", Button).label = "Keep file" if whole_file else "Keep edit"
-            self.query_one("#diff-revert-hunk", Button).label = "Revert file" if whole_file else "Revert edit"
+            self.query_one("#diff-revert-hunk", Button).label = "Revert file…" if whole_file else "Revert edit…"
 
         self.query_one("#diff-revert-git-hunk").display = is_git and file_diff is not None and (has_hunks or file_diff.status in {"added", "deleted"})
         self.query_one("#diff-reset-baseline").display = is_git and not is_real_git and file_diff is not None
@@ -421,27 +422,22 @@ class UnifiedDiffBar(Vertical):
     @on(Button.Pressed, "#diff-bulk")
     def _toggle_bulk(self, event: Button.Pressed) -> None:
         event.stop()
-        row = self.query_one("#diff-bulk-row")
-        row.display = not row.display
+        self.query_one("#diff-bar-row").display = False
+        self.query_one("#diff-bulk-row").display = True
+        self.query_one("#diff-bulk-back").focus()
+
+    def close_group(self) -> None:
+        self.query_one("#diff-bulk-row").display = False
+        self.query_one("#diff-bar-row").display = True
 
     @on(Button.Pressed, "#diff-bulk-back")
     def action_back(self) -> None:
         row = self.query_one("#diff-bulk-row")
         if row.display:
-            row.display = False
+            self.close_group()
             self.query_one("#diff-bulk").focus()
         else:
             cast("DataPugApp", self.app).editor.focus()
-
-
-def label_git_layers(diff: str) -> str:
-    """Label git_change_diff sections without touching any +/- or context lines."""
-    if diff.startswith("Staged\n"):
-        diff = diff.replace("Staged\n", "GIT · STAGED · HEAD → index · next commit\n", 1)
-    working = "GIT · UNSTAGED · index → working tree\n"
-    if diff.startswith("Working tree\n"):
-        return working + diff.removeprefix("Working tree\n")
-    return diff.replace("\n\nWorking tree\n", "\n\n" + working, 1)
 
 
 class BranchCompareScreen(ModalScreen[tuple[str, str, bool] | tuple[str, str, str, bool] | str | None]):
@@ -767,6 +763,44 @@ class DbtBuildSelectorScreen(ModalScreen[DbtBuildPlan | None]):
         self.dismiss(None)
 
 
+class RevertReviewScreen(DbtDialog):
+    """Explain the exact destructive scope before requesting a disk revert."""
+
+    AUTO_FOCUS = "#dbt-close"
+    DEFAULT_CSS = "RevertReviewScreen VerticalScroll { height: auto; max-height: 45vh; }"
+
+    def __init__(self, request: _ReviewAction) -> None:
+        super().__init__()
+        self.request = request
+
+    def compose(self) -> ComposeResult:
+        shown = self.request.comparison
+        diff = shown.file
+        if self.request.name == "revert-all":
+            paths = sorted(shown.locked)
+            effect = "Restore all listed files to the pre-AI baseline and delete any files added by AI?"
+        else:
+            paths = [shown.path]
+            if diff and diff.status == "added":
+                effect = "Delete this AI-added file from disk?"
+            elif diff and (diff.binary or diff.status == "deleted"):
+                effect = "Restore this entire file to the pre-AI baseline?"
+            else:
+                effect = f"Discard edit {shown.hunk + 1} on disk and restore its pre-AI text?"
+        with Vertical(classes="dbt-dialog"):
+            yield Static("ON DISK · REVIEW LOCK", id="dbt-message")
+            yield Static(effect)
+            with VerticalScroll():
+                yield Static("\n".join(paths), id="revert-paths", markup=False)
+            with Horizontal(classes="dbt-buttons"):
+                yield Button("Cancel", id="dbt-close", compact=True)
+                yield Button("Revert on disk", id="revert-confirm", variant="error", compact=True)
+
+    @on(Button.Pressed, "#revert-confirm")
+    def _confirm(self) -> None:
+        self.dismiss(True)
+
+
 class RevertConflictScreen(DbtDialog):
     """Require a deliberate choice before discarding changes outside AI Review."""
 
@@ -829,8 +863,9 @@ class OrphanedReviewScreen(ModalScreen[str]):
         if len(self._orphan.paths) > 15:
             paths += f"\n  … and {len(self._orphan.paths) - 15} more"
         body = (
-            "An unresolved AI Review shadow baseline (refs/ide/ai-base) was found from a prior session.\n\n"
-            f"Pending files ({len(self._orphan.paths)}):\n{paths}"
+            "ON DISK · REVIEW LOCK\nResume compares the pre-AI baseline with the working tree. "
+            "Discarding the baseline keeps the written files and ends review without staging.\n\n"
+            f"Files under review ({len(self._orphan.paths)}):\n{paths}"
         )
         if self._orphan.prompt:
             body += f"\n\nLast prompt: {self._orphan.prompt[:200]}"
@@ -1029,7 +1064,8 @@ class LineageDiffPopup(Vertical, can_focus=True):
         if impact and impact.status == NodeDiffStatus.UNCHANGED and impact.file_diff:
             title_text = f"File diff · {impact.path}"
         self.query_one("#lineage-diff-title", Static).update(title_text)
-        mode_text = f"{report.mode.value}: {report.label}"
+        mode_text = ("ON DISK · REVIEW LOCK · Before AI → working tree" if report.mode == DiffMode.AI_REVIEW
+                     else f"{report.mode.value}: {report.label}")
         self.query_one("#lineage-diff-mode", Static).update(mode_text)
 
         # 1. Unified code diff tab
@@ -1945,7 +1981,8 @@ class DiffController:
             ide.git_badge.request_status()
 
     def handle_bar_action(self, action: str | _ReviewAction, *, reviewed: FileDiff | None = None,
-                          entry: EntryKey | None = None, confirmation: RevertConfirmation | None = None) -> None:
+                          entry: EntryKey | None = None, confirmation: RevertConfirmation | None = None,
+                          revert_confirmed: bool = False) -> None:
         mgr = self.active_manager()
         home = self.ide._dbt_home
         path = reviewed.path if reviewed else self.current_path()
@@ -1962,7 +1999,7 @@ class DiffController:
                 return
             action = action.name
             if action in {"accept-all", "revert-all"}:
-                bar.query_one("#diff-bulk-row").display = False
+                bar.close_group()
         if reviewed is None and self.ide.editor.pending_patch is not None:
             return
         fdiff = mgr.file_diff(path) if path else None
@@ -1985,6 +2022,18 @@ class DiffController:
                     raise ShadowGitError("The files under review changed. Review the current scope first.")
                 if action in {"revert-hunk", "revert-all"}:
                     self._protect_drafts(home, paths, ai=True)
+                    if isinstance(request, _ReviewAction) and not revert_confirmed and confirmation is None:
+                        live = mgr.shadow.diff_ai_review(None if bulk else path)
+                        # External edits already require an explicit revision-bound
+                        # confirmation below. Don't prompt twice for the same risk.
+                        if not any(item.externally_modified for item in live):
+                            def approved(ok: bool | None) -> None:
+                                if (ok and not self.ide._closing and home == self.ide._dbt_home
+                                        and mgr is self.active_manager() and self.current_path() == path):
+                                    self.handle_bar_action(request, revert_confirmed=True)
+
+                            self.ide.push_screen(RevertReviewScreen(request), approved)
+                            return
                 else:
                     live = mgr.shadow.diff_ai_review(None if bulk else path)
                     expected = mgr.all_diffs() if bulk else {path: fdiff}

@@ -81,10 +81,13 @@ class WorkspaceLayout:
         editor.display = not compact or not self._output
         fits = self._fits_split_output()
         split = not compact or (fits and not self._editor_only)
-        output.display = available and (split or self._output)
+        graph = app.lineage.visible and not app.lineage.editor_visible
+        output.display = available and not graph and (split or self._output)
         handle.display = output.display
         editor_hidden = compact and not (editor.display and app.query_one("#work-bench").display)
-        app.query_one("#editor-context").set_class(self._output and compact, "output-active")
+        context = app.query_one("#editor-context")
+        context.display = not graph
+        context.set_class(self._output and compact, "output-active")
         native = app.query_one("#native-destination")
         native.set_class((editor_hidden or not app.query_one("#run-tools").display) and app.size.height > 12,
                          "context-only")
@@ -95,17 +98,40 @@ class WorkspaceLayout:
         surface.display = compact and available and not self._drawer and not sidebar
         if surface.display:
             destination = "Editor" if self._output else "Results"
+            if not self._output and not output.display and app.size.width >= 55:
+                active = tabs.active
+                selected = app._data_tabs.get(active)
+                outcome = selected["outcome"] if selected else app._main_outcome if active == "tab-results" else None
+                if outcome and outcome.columns:
+                    destination += f" · {len(outcome.rows):,} rows"
+                elif outcome and outcome.error:
+                    destination += " · Error"
+                elif active and active != "tab-results":
+                    destination = str(tabs.get_tab(active).label_text)
             surface.label = f"{shortcut(app, 'workspace_surface')} {destination}"
-            surface.tooltip = f"{shortcut(app, 'workspace_drawer')} Explorer · {shortcut(app, 'runs')} Runs"
+            surface.styles.width = surface.label.cell_length + 2
+        show_links = surface.display and app.size.width >= 70 and not app._workspace_query
+        show_links = show_links and not app.editor.has_run_highlight and not app.query_one("#run-statement").display
+        for key, action, label in (("explorer", "workspace_drawer", "Explorer"), ("runs", "runs", "Runs")):
+            control = app.query_one(f"#compact-{key}", Button)
+            control.display = show_links and (key != "runs" or app.session.dbt_enabled)
+            control.label = f"{shortcut(app, action)} {label}"
+            control.styles.width = control.label.cell_length + 2
         # Keep both the column header and a data row above the horizontal scrollbar.
         short_output = compact and self._output and not self._drawer and not sidebar and app.size.height <= 12
         body.set_class(short_output and not app.session.dbt_enabled, "short-native-output")
         header = app.query_one("#document-header")
-        header.set_class(short_output, "single-line")
+        header.set_class(compact and app.size.height <= 12, "single-line")
         header.set_class(editor_hidden, "context-only")
         header.set_class(app.size.width < 62, "narrow")
         if not output.display:
             editor.styles.height = "1fr"
+        elif editor.display:
+            # The hidden editor retained its desktop height while output was maximized.
+            # Reclaim the context, splitter and grid rows before focusing the editor.
+            splitter = app.query_one("#editor-splitter", PaneSplitter)
+            splitter.refresh_size()
+            app.call_after_refresh(splitter.refresh_size)
         self.sync_tab_alignment()
         app.call_after_refresh(self.sync_tab_alignment)
 
@@ -150,6 +176,16 @@ class WorkspaceLayout:
             pin_bar.styles.margin = margin
         if fn_heading.styles.margin != margin:
             fn_heading.styles.margin = margin
+        available = app.size.width - offset - (0 if header.has_class("narrow") else 11)
+        new = app.query_one("#tab-new", Button)
+        new.label = "+ Query" if available >= 66 else "+"
+        links = app.query_one("#workspace-links")
+        # Leave the first three fixed-width tab slots fully clickable before adding shortcuts.
+        slots = min(3, len(app._open_pages))
+        links.display = not self.compact and available >= max(98, 30 * slots + 55)
+        app.query_one("#nav-lineage").display = app.session.dbt_enabled and not app.lineage.is_open
+        app.query_one("#nav-runs").display = app.session.dbt_enabled
+        app.query_one("#nav-git").display = app._sidebar.git.display
 
     def set_drawer(self, visible: bool) -> None:
         if self.compact:
@@ -187,7 +223,8 @@ class WorkspaceLayout:
         tabs = app.query_one("#result-tabs", TabbedContent)
         if tabs.active:
             pane = tabs.get_pane(tabs.active)
-            target = next((widget for widget in pane.query(Widget) if widget.can_focus and widget.display), None)
+            target = (pane.query_one("#problems-output-list") if tabs.active == "tab-problems" else
+                      next((widget for widget in pane.query(Widget) if widget.can_focus and widget.display), None))
             if target is not None:
                 target.focus(scroll_visible=False)
 

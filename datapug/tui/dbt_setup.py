@@ -115,7 +115,7 @@ class FirstQueryHint(Static):
 
     def start(self, ide: DataPugApp) -> None:
         self._scratch_id = ide._document_identity
-        self.update(f"Type this, then press {shortcut(ide, 'run_or_chat')}:\nselect count(*) as films from main.film")
+        self.update(f"Type this · {shortcut(ide, 'run_or_chat')} to run:\nselect count(*) as films from main.film")
         self.display = True
 
     def sync_page(self, page: str) -> None:
@@ -145,6 +145,9 @@ class DbtSetupScreen(ModalScreen[CreatedProject | None]):
     #dbt-setup-message { color: $text-warning; }
     #dbt-setup-actions Button { width: auto; min-width: 0; padding: 0 1; }
     #dbt-setup-actions { height: auto; }
+    #dbt-setup.trial { width: 66; height: auto; max-height: 100%; }
+    #dbt-setup.trial #dbt-setup-questions { height: auto; max-height: 1fr; scrollbar-size-vertical: 1; }
+    #dbt-setup.trial #dbt-setup-actions { margin-top: 1; }
     """
 
     def __init__(self, ide: DataPugApp, *, example: Literal["postgres", "sqlite"] | None = None,
@@ -161,15 +164,19 @@ class DbtSetupScreen(ModalScreen[CreatedProject | None]):
         self._written_home: str | None = None
 
     def compose(self) -> ComposeResult:
-        with Vertical(id="dbt-setup"):
+        with Vertical(id="dbt-setup") as panel:
             title = (f"Pagila · {'SQLite' if self.example == 'sqlite' else 'PostgreSQL'} dbt project" if self.example
                      else "New dbt project")
-            yield Static(title, id="dbt-setup-title")
+            if self.trial:
+                panel.add_class("trial")
+                panel.border_title = title
+            else:
+                yield Static(title, id="dbt-setup-title")
             yield from self._questions()
             yield Static("", id="dbt-setup-message", markup=False)
             with Horizontal(id="dbt-setup-actions"):
-                yield Button("Cancel", id="dbt-setup-cancel")
-                yield Button("Create", id="dbt-setup-create", variant="success")
+                yield Button("Esc Back" if self.trial else "Cancel", id="dbt-setup-cancel", compact=self.trial)
+                yield Button("Create", id="dbt-setup-create", variant="success", compact=self.trial)
 
     def _questions(self) -> ComposeResult:
         with VerticalScroll(id="dbt-setup-questions"):
@@ -179,7 +186,7 @@ class DbtSetupScreen(ModalScreen[CreatedProject | None]):
                 source = "SQLite · private copy of Pagila" if sqlite else self._link.source.display
                 if self.trial:
                     yield Static("Create downloads Pagila from GitHub. Nothing runs automatically. "
-                                 "The first query uses uv and may download Python and dbt-sqlite.",
+                                 "First query: uv may download Python and dbt-sqlite.",
                                  id="dbt-setup-create-info", markup=False)
                 else:
                     yield Static(f"Project: {PAGILA_PROJECT}\nSource: {source}", markup=False)
@@ -189,8 +196,8 @@ class DbtSetupScreen(ModalScreen[CreatedProject | None]):
                             "Project directory (empty or new, with an existing parent)")
                 folder = f"{PAGILA_PROJECT}_sqlite" if sqlite else PAGILA_PROJECT
                 yield Input(_example_directory(folder), id="dbt-setup-directory", compact=self.trial)
-                yield Checkbox("Set up local Git (confirm after creation)", compact=True, id="dbt-setup-git")
-                yield Checkbox("Open the AI exercise draft (nothing sent)", compact=True, id="dbt-setup-exercise")
+                yield Checkbox("Set up local Git (ask later)", compact=True, id="dbt-setup-git")
+                yield Checkbox("Open AI exercise (draft only)", compact=True, id="dbt-setup-exercise")
             else:
                 yield Label("Which target should dbt use?")
                 yield Select(self._targets(), value=self._selection(), allow_blank=False, id="dbt-setup-target")

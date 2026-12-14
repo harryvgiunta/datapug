@@ -102,6 +102,7 @@ class ColumnLineage:
     name_from: ColumnOrigin | None = None
     definition: ColumnDefinition | None = None
     transformation: str = 'passthrough'
+    operation: str = ''  # Outer AST operator only, never SQL text, arguments or literal values.
 
 
 @dataclass(frozen=True)
@@ -2645,7 +2646,7 @@ class _Projection:
         implicit = resolved.get(id(value.this)) if isinstance(value, exp.Cast) and not isinstance(projection, exp.Alias) else None
         return ColumnLineage(ColumnDef(name, self.type_of(value, resolved)), _deduplicate(inputs),
                              implicit.name_from if implicit is not None else None, definition,
-                             'aggregated' if aggregated else 'derived/expression')
+                             'aggregated' if aggregated else 'derived/expression', operation=value.key)
 
     def type_of(self, value: exp.Expr, resolved: dict[int, ColumnLineage] | None = None) -> str:
         value = value.unnest()
@@ -2726,7 +2727,7 @@ class _Projection:
             return self.unsupported()
         fields = tuple(replace(a, column=replace(a.column, type=a.column.type if a.column.type == b.column.type else ''),
                                origins=_deduplicate((*a.origins, *b.origins)),
-                               transformation='derived/expression') for a, b in zip(left.fields, right.fields))
+                               transformation='derived/expression', operation='union') for a, b in zip(left.fields, right.fields))
         return _Shape(fields, True)
 
 

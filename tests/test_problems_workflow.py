@@ -85,6 +85,34 @@ async def test_native_problems_dock_without_dbt_navigates_and_fixes_one_exact_re
 
 
 @pilot_test
+async def test_short_output_keeps_both_issues_visible_and_previews_only_highlight(tmp_path):
+    app = DataPugApp(Session(data_dir=tmp_path))
+    async with app.run_test(size=(110, 34)) as pilot:
+        sql = 'select 1);\nselect 2);'
+        app.editor.load_text(sql)
+        await feedback_ready(app, pilot)
+        app.action_dbt_problems()
+        await pilot.pause()
+        listing = app.query_one('#problems-output-list', OptionList)
+        assert listing.has_focus and 'Problems 2' in listing.parent.query_one('.problem-count').render_line(0).text
+        for highlighted in (0, 1):
+            first = visible_lines(listing, 0)[0][1]
+            second = visible_lines(listing, 1)[0][1]
+            assert '1:9 Extra closing parenthesis' in first and '2:9 Extra closing parenthesis' in second
+            assert [line.startswith('›') for line in (first, second)] == [highlighted == 0, highlighted == 1]
+            bar = actions(listing)
+            painted = '\n'.join(bar.render_line(y).text for y in range(bar.size.height))
+            assert f'− select {highlighted + 1});' in painted and f'+ select {highlighted + 1};' in painted
+            assert bar.region.bottom <= listing.parent.region.bottom
+            if not highlighted:
+                await pilot.press('down')
+        assert not app.session.history and app.editor.text == sql
+        await pilot.press('f')
+        assert app.editor.has_focus and app.editor.text == 'select 1);\nselect 2;'
+        assert not app.session.history
+
+
+@pilot_test
 async def test_read_only_and_unverified_diagnostics_never_offer_a_local_edit(tmp_path):
     app = DataPugApp(Session(data_dir=tmp_path))
     async with app.run_test(size=(58, 24)) as pilot:
@@ -99,6 +127,7 @@ async def test_read_only_and_unverified_diagnostics_never_offer_a_local_edit(tmp
             listing = app.query_one('#problems-output-list', OptionList)
             offered = str(actions(listing).content)
             assert 'Ask AI' in offered and 'Remove' not in offered and 'Undoable' not in offered
+            assert ('Advice only' in offered) == read_only
             await pilot.press('f')
             assert listing.has_focus and app.editor.text == sql and not app.session.history
         app.editor.read_only = False

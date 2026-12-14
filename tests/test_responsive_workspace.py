@@ -61,20 +61,29 @@ async def test_resize_keeps_result_cursor_and_restores_explicit_geometry(parquet
     sizes = {"explorer": 28, "editor": 16, "ai": 45}
     session.update_settings(pane_sizes=sizes)
     app = DataPugApp(session)
-    async with app.run_test(size=(120, 36)) as pilot:
+    async with app.run_test(size=(132, 36)) as pilot:
         editor, table = app.editor, app.query_one("#results-table", ResultsTable)
-        editor.load_text("select i from range(3) t(i) order by i")
+        editor.load_text("select i, i+1 as j from range(3) t(i) order by i")
         await pilot.press("f5")
         await app.workers.wait_for_complete()
         await pilot.pause()
         table.focus()
-        await pilot.press("down")
-        assert table.cursor_row == 1
+        await pilot.press("shift+down", "shift+right")
+        assert table.selection_size == (2, 2)
+        assert await pilot.click("#results-export")
+        assert isinstance(app.screen, ExportModal)
+        await pilot.press("escape")
+        table.focus()
         await pilot.resize_terminal(80, 24)
         await pilot.pause()
         assert not app.query_one("#editor-slot").display and table.has_focus
-        await pilot.press("alt+2", "alt+2")
-        assert table.cursor_row == 1 and table.has_focus
+        await pilot.press("alt+2")
+        focus = app.query_one("#compact-focus")
+        assert app.screen.region.contains_region(focus.region) and await pilot.click(focus)
+        assert not app.query_one("#output-slot").display
+        assert "3 rows" in app.query_one("#compact-surface").render_line(0).text
+        await pilot.press("alt+2")
+        assert table.selection_size == (2, 2) and table.has_focus
         await pilot.resize_terminal(120, 36)
         await pilot.pause()
         assert app.query_one("#explorer-slot").region.width == sizes["explorer"]

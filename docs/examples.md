@@ -10,7 +10,7 @@ To explore dbt or [practice tracing lineage](lineage.md), start with the SQLite 
 
 On first launch or on the first step of `datapug --setup`, choose **Try DataPug** for a local copy of Pagila DVD rentals. No database account, Docker, Git or AI provider is required.
 
-1. Review the download and choose an empty or new directory with an existing parent. Choose **Create** to download the project from GitHub. **Esc** goes back without downloading. Creation does not run a query or build models.
+1. Review the download and choose an empty or new directory with an existing parent. **Enter** in the directory field focuses **Create**; press **Enter** again to confirm the GitHub download. **Esc** goes back without downloading. Creation does not run a query or build models.
 2. In the focused blank query beside `README.md`, enter:
 
    ```sql
@@ -20,7 +20,7 @@ On first launch or on the first step of `datapug --setup`, choose **Try DataPug*
 3. Press **Ctrl+Enter** or click **RUNSQL**. The SQLite **dbt target** returns `1000` before the first build. This is not a native SQLite connection. The first dbt command uses `uv` on `PATH` and may download Python and the isolated `dbt-sqlite` adapter. If the runtime is unavailable, your query stays intact. Install `uv` or choose a [dbt-sqlite runtime](dbt-projects.md#choose-the-dbt-profile-target-and-runtime), then retry.
 4. Browse **Schema**, open `models/stg_film.sql` under **dbt → Files**, or return to `README.md` to preview the build selection. After building, you can also query `pagila_analytics_row_count`.
 
-AI setup stays out of this path unless you select **Open the AI exercise draft**. You can also configure AI later in Settings.
+AI setup stays out of this path unless you select **Open AI exercise (draft only)**. You can also set it up later from [chat](ai.md#ask-about-a-page-dbt-project-or-local-function).
 
 ### Open a clone or create another copy
 
@@ -55,7 +55,7 @@ Both example wizards download the [pinned project release](https://github.com/ha
 <a name="build-the-missing-rentals-fact-table"></a>
 ## Build staff and rentals with AI and Git
 
-Both variants build before the exercise. The [project walkthrough](https://github.com/harryvgiunta/pagila-analytics#your-turn-who-handled-each-checkout-and-how-much-did-it-earn) covers branching, drafting the two missing models, testing and committing. A clone already has Git history. When creating a copy through the menu you can choose **Set up local Git** and **Open the AI exercise draft**. Neither is required.
+Build the example before starting the exercise. The [project walkthrough](https://github.com/harryvgiunta/pagila-analytics#your-turn-who-handled-each-checkout-and-how-much-did-it-earn) covers branching, drafting the two missing models, testing and committing. A clone already has Git history. When creating a copy through the menu you can choose **Set up local Git** and **Open AI exercise (draft only)**. Neither is required.
 
 Follow [EXERCISE.md](https://github.com/harryvgiunta/pagila-analytics/blob/dev/EXERCISE.md) manually or paste it into [Ask AI](ai.md#ask-about-a-page-dbt-project-or-local-function). Review the changes, run a full build and [commit](dbt-files.md#sync-commit-and-review-changes-with-git) on your own feature branch.
 

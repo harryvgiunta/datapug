@@ -106,8 +106,8 @@ async def test_git_list_survives_tab_switches_and_reviews_all_layers_without_inl
         assert await pilot.click("#review-diff")
         await _settle(app, pilot)
         diff = app.screen.query_one("#dbt-diff-text", TextArea).text
-        assert "+select 20" in diff and "-select 20" in diff and "+select 30" in diff
-        assert diff.index('GIT · STAGED · HEAD → index') < diff.index('+select 20')
+        assert "+select 20" not in diff and "-select 20" in diff and "+select 30" in diff
+        assert 'GIT · STAGED' not in diff
         assert diff.index('-select 20') > diff.index('GIT · UNSTAGED · index → working tree')
         await pilot.press("escape")
         assert _git(repo, "status", "--porcelain") == before
@@ -157,10 +157,27 @@ async def test_pending_and_published_ai_changes_are_independent_of_git_and_chat_
         assert "PROPOSED · NOT WRITTEN" in str(app.query_one("#proposal-scope", Static).content)
         assert "of 2" in str(app.query_one("#proposal-scope", Static).content)
         assert not app.query_one(UnifiedDiffBar).display
+        assert not app.query_one("#apply-file").is_on_screen
+        assert app.query_one("#proposal-apply").has_focus
+        await pilot.press("tab")
+        assert app.query_one("#proposal-skip").has_focus
+        await pilot.press("tab")
+        assert app.query_one("#proposal-next").has_focus
+        assert await pilot.click("#proposal-group")
+        assert not app.query_one("#proposal-apply").is_on_screen
+        assert "2 files" in str(app.query_one("#proposal-bundle", Button).label)
+        assert await pilot.click("#proposal-bundle")
+        await _settle(app, pilot)
+        assert app.ai_panel.chat is owner and app.ai_panel.is_on_screen
+        assert app.query_one("#ai-review-files").has_focus
+        assert (repo / orders).read_text() == original and "Unchanged sibling" in (repo / schema).read_text()
+        assert await pilot.click(ai)
+        await _open_item(app, pilot, orders)
         assert await pilot.click("#proposal-skip")
         assert not app.editor.pending_patch and (repo / orders).read_text() == original
         assert set(owner.file_patches()) == {orders, schema}
         await _open_item(app, pilot, orders)
+        assert await pilot.click("#proposal-group")
         assert await pilot.click("#apply-file")
         await _settle(app, pilot)
         manager = app.diff_controller.active_manager()
@@ -275,8 +292,11 @@ async def test_partial_apply_switches_comparison_and_stale_companion_cannot_run_
         assert chat and app.editor.pending_patch and len(app.editor.pending_patch.hunks) == 2
         assert "compile → test" in str(app.query_one("#proposal-warning", Static).content)
         assert await pilot.click("#proposal-next")
+        assert app.editor.has_focus and "edit 2/2" in str(app.query_one("#proposal-scope", Static).content)
         assert (repo / orders).read_text() == original
-        await pilot.press("alt+a")
+        await pilot.press("alt+j")
+        assert "edit 1/2" in str(app.query_one("#proposal-scope", Static).content)
+        assert await pilot.click("#proposal-apply")
         await _settle(app, pilot)
         assert (repo / orders).read_text() == partial
         assert app.editor.diff_lock_reason and app.editor.pending_patch is chat.file_patches()[orders]
@@ -288,6 +308,7 @@ async def test_partial_apply_switches_comparison_and_stale_companion_cannot_run_
         app.pending_edits.open(chat, orders)
         await pilot.pause()
         assert not app.query_one(UnifiedDiffBar).display
+        assert await pilot.click("#proposal-group")
         assert await pilot.click("#apply-file")
         await _settle(app, pilot)
         assert (repo / orders).read_text() == final and set(chat.file_patches()) == {schema}
@@ -295,6 +316,7 @@ async def test_partial_apply_switches_comparison_and_stale_companion_cannot_run_
         await pilot.pause()
         external = (repo / schema).read_bytes() + b"\n# teammate edit\n"
         (repo / schema).write_bytes(external)
+        assert await pilot.click("#proposal-group")
         assert await pilot.click("#apply-file")
         await _settle(app, pilot)
         assert (repo / schema).read_bytes() == external and (repo / orders).read_text() == final

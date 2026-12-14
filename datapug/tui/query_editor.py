@@ -333,6 +333,7 @@ class QueryTextArea(DraftTextArea):
         self._inline_diff: InlineChanges | None = None
         self._pending_patch: LinePatch | None = None
         self.leave_proposal: Callable[[], None] | None = None
+        self.review_selection: Callable[[int], None] | None = None
         self._diff_lock_reason = ""
         self._selected_change: int | None = None
         self._pressed_hunk: LineHunk | None = None
@@ -367,7 +368,8 @@ class QueryTextArea(DraftTextArea):
     def on_blur(self, event: events.Blur) -> None:
         self._cancel_auto_format()
         self.dismiss_feedback_hover()
-        if self.app.focused is None or self.app.focused.id != "proposal-next":
+        # Keep the selected hunk while the user moves between editor and strip.
+        if self.review_selection is None:
             self._select_change(None)
 
     def on_leave(self, event: events.Leave) -> None:
@@ -580,6 +582,8 @@ class QueryTextArea(DraftTextArea):
     def _select_change(self, index: int | None) -> None:
         if index != self._selected_change:
             self._selected_change = index
+            if self.review_selection and self._pending_patch:
+                self.review_selection(index or 0)
             self._line_cache.clear()
             self.refresh_bindings()
             self.refresh()
@@ -593,6 +597,17 @@ class QueryTextArea(DraftTextArea):
         if patch is None:
             return
         index = 0 if self._selected_change is None else (self._selected_change + 1) % len(patch.hunks)
+        self._select_change(index)
+        self.reveal_selected_edit()
+
+    @property
+    def selected_edit_index(self) -> int:
+        return self._selected_change or 0
+
+    def reveal_selected_edit(self) -> None:
+        if self._pending_patch is None:
+            return
+        index = self.selected_edit_index
         self._select_change(index)
         self.scroll_to_region(Region(0, self._folded.action_y(index), 1, 1),
                               x_axis=False, animate=False, immediate=True, force=True)

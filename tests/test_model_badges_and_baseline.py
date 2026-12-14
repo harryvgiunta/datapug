@@ -412,6 +412,7 @@ async def test_lineage_accept_clears_only_published_model_with_companion_still_s
         await finish(app, pilot)
         chat = app.ai_panel.chat
         assert chat is not None and set(chat.file_patches()) == {orders, revenue}
+        assert await pilot.click("#proposal-group")
         assert await pilot.click("#apply-file")
         await pilot.pause()
         assert set(chat.file_patches()) == {revenue} and (repo / orders).read_text() == updated

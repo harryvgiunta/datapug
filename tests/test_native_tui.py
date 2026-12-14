@@ -470,7 +470,7 @@ async def test_zero_row_summary_appears_only_in_results(parquet_source):
     app = DataPugApp(Session({parquet_source.id: parquet_source}))
     async with app.run_test(size=(140, 45)) as pilot:
         status = app.query_one("#results-status", Static)
-        assert str(status.content) == "No query results" and not app.session.history
+        assert "Run SQL" in status.render_line(0).text and not app.session.history
         assert not app.query_one("#results-export").is_on_screen
         app.editor.load_text("SELECT id FROM data WHERE false")
         await pilot.press("f5")
@@ -782,7 +782,11 @@ async def test_new_query_shortcut_preserves_query_function_and_chat_drafts():
         composer = app.ai_panel.query_one("#ai-input", TextArea)
         composer.load_text("Keep this unsent question")
         composer.focus()
+        chat = app.ai_panel.chat
         await pilot.press("ctrl+n")
+        assert app.ai_panel.chat is not chat and app.editor.text == "SELECT current_time"
+        assert app._document_identity == second_id
+        await pilot.press("escape", "ctrl+n")
         await pilot.pause()
         assert app.editor.text == ""
         assert any(chat.input == "Keep this unsent question" for chat in app.ai_chats.chats.values())

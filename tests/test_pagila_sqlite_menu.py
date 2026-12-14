@@ -84,6 +84,10 @@ def test_trial_opens_blank_query_and_keeps_it_on_missing_runtime(tmp_path, monke
             screen = app.screen
             assert isinstance(screen, dbt_setup.DbtSetupScreen) and screen.example == "sqlite"
             assert not root.exists() and not session.dbt_enabled
+            for selector in ("#dbt-setup-create-info", "#dbt-setup-directory", "#dbt-setup-git",
+                             "#dbt-setup-exercise", "#dbt-setup-create"):
+                control = screen.query_one(selector)
+                assert control.is_on_screen and app.get_widget_at(*control.region.center)[0] is control
             await create_with_keyboard(app, screen, pilot, root)
             assert app.screen is app.screen_stack[0] and app.editor.has_focus and app.editor.is_on_screen
             assert not app.editor.text and app._document_identity and app._dbt_file is None
@@ -484,12 +488,12 @@ def test_pagila_run_model_and_compiled_preview_controls(tmp_path, monkeypatch, p
     asyncio.run(scenario())
 
 
-@pytest.mark.parametrize("trial", [False, True])
-def test_download_is_explicit_and_truncation_keeps_workspace(tmp_path, monkeypatch, trial):
+@pytest.mark.parametrize("entry", ["examples", "welcome", "setup"])
+def test_download_is_explicit_and_truncation_keeps_workspace(tmp_path, monkeypatch, entry):
     root = tmp_path / "downloaded project"
     session = Session(data_dir=tmp_path / "state")
     origin = session.source
-    app = DataPugApp(session, start_setup=not trial, show_opening=trial)
+    app = DataPugApp(session, start_setup=entry != "welcome", show_opening=entry == "welcome")
     requests = []
 
     def truncated(request):
@@ -505,12 +509,12 @@ def test_download_is_explicit_and_truncation_keeps_workspace(tmp_path, monkeypat
 
     async def scenario():
         async with app.run_test(size=(72, 24)) as pilot:
-            if trial:
+            if entry == "welcome":
                 await pilot.press("escape")
             guide = app.screen
 
             async def choose():
-                if not trial:
+                if entry == "examples":
                     return await open_example(app, pilot)
                 assert await pilot.click("#guide-try")
                 assert isinstance(app.screen, dbt_setup.DbtSetupScreen)
@@ -519,7 +523,7 @@ def test_download_is_explicit_and_truncation_keeps_workspace(tmp_path, monkeypat
             screen = await choose()
             screen.query_one("#dbt-setup-directory", Input).value = str(root)
             assert any("GitHub" in str(item.content) for item in screen.query(Static))
-            if trial:
+            if entry != "examples":
                 await pilot.press("enter")
                 assert screen.query_one("#dbt-setup-create", Button).has_focus and not requests
             await pilot.press("escape")

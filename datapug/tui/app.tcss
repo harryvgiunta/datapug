@@ -12,6 +12,7 @@ BranchCompareScreen, DbtBuildSelectorScreen, OrphanedReviewScreen, InitGitScreen
 
 Tooltip {
     background: $panel;
+    max-width: 95vw;
     color: $foreground;
     border: round $primary 65%;
     padding: 0 1;
@@ -254,13 +255,14 @@ Tabs Tab:disabled {
 #document-header.narrow #page-pin-bar { width: 1fr; }
 #document-header.narrow #active-page-tab { width: 24; min-width: 24; max-width: 24; }
 #document-header.narrow #pinned-pages > .pinned-tab { width: 24; min-width: 24; max-width: 24; }
+#document-header.narrow #pinned-pages { max-width: 24; }
 #document-header.context-only #tab-new, #document-header.context-only #dbt-close-file { visibility: hidden; }
 #document-header.single-line, #document-header.single-line #brand-tools,
 #document-header.single-line #page-pin-bar { height: 1; }
 #document-header.single-line #workspace-brand { display: none; }
 #document-header.single-line #show-sidebar { margin-top: 0; }
 #document-header.single-line #page-pin-bar .document-tab { border: none; }
-#body.short-native-output #editor-context #cursor-position { display: none; }
+#body.short-native-output #editor-context #cursor-position { display: none !important; }
 #body.compact-workspace #editor-context Button { padding: 0; margin-right: 1; }
 #body.compact-workspace #editor-context.output-active #run-statement { visibility: hidden; width: 0; margin: 0; }
 
@@ -322,11 +324,14 @@ Tabs Tab:disabled {
 #editor-context Button {
     display: none; height: 1; width: auto; min-width: 0; padding: 0 1; line-pad: initial;
 }
-#run-key-hint { display: none; width: 1fr; height: 1; color: $text-accent; text-wrap: nowrap; text-overflow: ellipsis; }
+#run-key-hint { display: none; width: 100%; height: auto; padding: 0 1; color: $text-accent; background: $panel; }
+#body.compact-workspace #editor-context #cursor-position { width: 1fr; min-width: 0; }
+#body.compact-workspace #editor-context.output-active #cursor-position { display: none !important; }
+#body.compact-workspace #editor-context { align-horizontal: left; }
 #native-destination.quiet { height: 0; }
 #native-destination.quiet.context-only { height: 1; }
 #dbt-destination {
-    width: 1fr; min-width: 0; height: 1; padding-left: 1;
+    width: 1fr; min-width: 0; height: 1; padding: 0 1;
     text-wrap: nowrap; text-overflow: ellipsis; color: $text-muted;
 }
 #dbt-destination.guarded-destination { background: $warning 12%; }
@@ -613,15 +618,21 @@ LineageCodePopup, LineageDiffPopup {
 #page-pin-bar { width: 1fr; min-width: 0; height: 2; }
 #page-pin-bar Button { min-width: 0; width: auto; }
 #page-pin-bar #tab-new, #page-pin-bar #dbt-close-file { width: 3; height: 1; padding: 0; color: $text-muted; background: transparent; }
+#page-pin-bar #tab-new { width: auto; min-width: 3; padding: 0 1; color: $text-accent; }
+#workspace-links { width: auto; height: 1; margin-left: 1; }
+#workspace-links Button { min-width: 0; height: 1; width: auto; padding: 0 1; background: transparent; }
+#workspace-links Button:hover, #workspace-links Button:focus, #tab-new:hover, #tab-new:focus {
+    color: $primary; text-style: underline;
+}
 #page-pin-bar .document-tab {
     height: 100%; padding: 0 1; background: $surface; color: $foreground;
     border: none; border-bottom: solid $foreground 20%;
 }
-#page-pin-bar #active-page-tab { width: 24; min-width: 24; max-width: 24; padding: 0 0 0 1; border-bottom: solid $primary; }
+#page-pin-bar #active-page-tab { width: 30; min-width: 30; max-width: 30; padding: 0 0 0 1; border-bottom: solid $primary; }
 #page-title { width: 1fr; text-style: bold; text-wrap: nowrap; text-overflow: ellipsis; }
 #dbt-file-bar { width: 1fr; height: 1; }
 #pinned-pages { width: 1fr; min-width: 0; height: 100%; scrollbar-size-horizontal: 0; }
-#pinned-pages > .pinned-tab { width: 24; min-width: 24; max-width: 24; height: 100%; }
+#pinned-pages > .pinned-tab { width: 30; min-width: 30; max-width: 30; height: 100%; }
 #pinned-pages .pinned-page { width: 1fr; line-pad: initial; text-wrap: nowrap; text-overflow: ellipsis; }
 #pinned-pages .pinned-page-close { width: 3; padding: 0; line-pad: initial; color: $text-muted; }
 #pinned-pages .pinned-page-close:hover { color: $text-error; }
@@ -1192,7 +1203,7 @@ AIPanel #ai-status {
 AIPanel #ai-question {
     display: none;
     height: auto;
-    margin-top: 1;
+    margin-top: 0;
     padding: 0 1;
     border: round $accent;
     background: $panel;
@@ -1200,20 +1211,21 @@ AIPanel #ai-question {
 
 AIPanel #ai-question-text {
     height: auto;
-    margin: 1 0;
+    margin: 0;
     text-style: bold;
 }
 
 AIPanel #ai-question-options {
-    min-height: 4;
-    max-height: 16;
+    height: auto;
+    min-height: 1;
+    max-height: 7;
     border: none;
     background: $panel;
 }
 
 AIPanel #ai-question-other {
     height: 3;
-    margin-top: 1;
+    margin-top: 0;
 }
 
 AIPanel #ai-question-hint {
@@ -1223,7 +1235,7 @@ AIPanel #ai-question-hint {
 
 AIPanel #ai-question-submit {
     height: 1;
-    margin-top: 1;
+    margin-top: 0;
 }
 
 AIPanel #ai-review-files {
@@ -1257,6 +1269,8 @@ AIPanel Button {
     width: 1fr;
     padding: 0;
 }
+
+AIPanel #conversation-new { width: 3; min-width: 3; }
 
 AIPanel #ai-apply {
     width: 100%;
@@ -1316,7 +1330,7 @@ AIDiagnosticsScreen {
 /* -- independently running AI conversations ----------------------------- */
 
 ConversationTabs {
-    height: 3;
+    height: 2;
     min-width: 0;
     width: 1fr;
     background: $panel;
@@ -1326,7 +1340,7 @@ ConversationTabs {
 ConversationTabs #conversation-strip {
     width: 1fr;
     min-width: 1;
-    height: 3;
+    height: 2;
     overflow-x: auto;
     overflow-y: hidden;
     scrollbar-size-horizontal: 1;
@@ -1336,15 +1350,15 @@ ConversationTab {
     width: auto;
     min-width: 8;
     max-width: 28;
-    height: 2;
+    height: 1;
     margin-right: 1;
-    border-bottom: solid $foreground 18%;
 }
 
 ConversationTab.selected {
-    border-bottom: solid $primary;
     background: $primary 16%;
 }
+
+ConversationTab.selected .conversation-select { text-style: bold underline; }
 
 ConversationTabs Button {
     height: 1;

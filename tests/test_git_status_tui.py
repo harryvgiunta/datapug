@@ -63,7 +63,8 @@ def test_git_overview_and_branch_preserve_every_layer(tmp_path, parquet_source, 
             await app.workers.wait_for_complete()
             await pilot.pause()
             patch = app.screen.query_one("#dbt-diff-text", TextArea).text
-            assert "-select 1" in patch and "+select 2" in patch
+            assert "GIT · UNSTAGED · index → working tree" in patch
+            assert "-select 1" not in patch and "+select 2" not in patch
             assert "-select 2" in patch and "+select 3" in patch
             await pilot.press("escape")
             staged.focus()
@@ -71,8 +72,15 @@ def test_git_overview_and_branch_preserve_every_layer(tmp_path, parquet_source, 
             await app.workers.wait_for_complete()
             await pilot.pause()
             patch = app.screen.query_one("#dbt-diff-text", TextArea).text
-            assert "+select 2" in patch and "select 3" not in patch
-            await pilot.press("escape")
+            assert "-select 1" in patch and "+select 2" in patch and "select 3" not in patch
+            assert "HEAD → index" in str(app.screen.query_one("#staged-scope", Static).content)
+            assert await pilot.click("#staged-back")
+            assert staged.has_focus and "current.sql" in str(staged.highlighted_option.prompt)
+            assert await pilot.click("#git-staged-diff")
+            await app.workers.wait_for_complete()
+            await pilot.pause()
+            assert await pilot.click("#staged-continue")
+            assert app.screen.query_one("#git-commit-message").has_focus
 
             name = app.screen.query_one("#git-branch-name", Input)
             name.value = "trunk"
@@ -186,7 +194,10 @@ def test_git_status_retargets_and_revokes_old_branch_form(tmp_path, git_project)
             message.value = "partial text"
             staged = form.query_one("#git-staged", OptionList)
             staged.focus()
-            await pilot.press("space")
+            await pilot.press("enter")
+            await app.workers.wait_for_complete()
+            await pilot.pause()
+            assert await pilot.click("#staged-unstage")
             await app.workers.wait_for_complete()
             await pilot.pause()
             assert not message.is_on_screen and message.value == "partial text"

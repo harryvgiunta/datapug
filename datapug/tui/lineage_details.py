@@ -13,6 +13,8 @@ from textual.content import Content
 from textual.widgets import Button, OptionList, Static
 from textual.widgets.option_list import Option
 
+from .lineage_explore import port_label, transformation_detail
+
 if TYPE_CHECKING:
     from datapug.dbt_lineage import ColumnTrace, LineageGraph, LineageNode
     from .lineage_canvas import LineageCanvas
@@ -303,8 +305,15 @@ class GraphInspector(Horizontal):
         selected = next((i for i, field in enumerate(node.columns) if field.name == self._column), None)
         rows.highlighted = selected if selected is not None else (0 if node.columns else None)
         detail = f'Cursor: {self._column}' if selected is not None else ''
-        if trace is not None:
-            detail += ('\n' if detail else '') + f'◆ Trace: {len(trace.edges)} edges'
+        if trace is not None and self.canvas.review and self._graph:
+            origin = port_label(self._graph, *self.canvas.review.origin)
+            detail += ('\n' if detail else '') + f'◆ Trace: {origin}'
+            inputs = [edge for edge in trace.edges if (edge.target_model, edge.target_col) == (node.key, self._column)]
+            for edge in inputs[:3]:
+                source = port_label(self._graph, edge.source_model, edge.source_col)
+                detail += f'\nFrom {source} · {transformation_detail(edge)}'
+            if len(inputs) > 3:
+                detail += f'\n+{len(inputs) - 3} more traced inputs'
         self._text('selection', detail)
 
     def _current(self) -> bool:

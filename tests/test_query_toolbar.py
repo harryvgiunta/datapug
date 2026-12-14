@@ -9,7 +9,7 @@ from datapug.tui.session import Session
 from tests.test_dbt_exchange import project, put
 from tests.test_execution_destinations import dispatches as dispatches, settle, sqlite_project as sqlite_project
 from tests.test_native_tui import async_test
-from tests.toolbar_support import choose_action, choose_run_mode
+from tests.toolbar_support import action_available, choose_action, choose_run_mode
 
 
 def assert_toolbar_above_editor(app):
@@ -44,7 +44,7 @@ async def test_toolbar_new_query_opens_blank_page_without_running(size, tmp_path
         await pilot.pause()
         assert_toolbar_above_editor(app)
         new = app.query_one("#tab-new", Button)
-        assert new.render_line(0).text.strip() == "+" and new.name == "New Query Page"
+        assert new.render_line(0).text.strip() == "+ Query" and new.name == "New Query Page"
         assert "New Query Page" in str(new.tooltip) and "Ctrl+N" in str(new.tooltip)
         assert new.is_on_screen and app.query_one("#document-header").region.contains_region(new.region)
 
@@ -71,7 +71,7 @@ async def test_run_at_caret_does_not_execute_neighbouring_statements(tmp_path, p
         assert [item.doc for item in session.history] == ["select ';' as marker"]
         assert "unintended" not in parquet_source.datasets and app.editor.text == doc
         app.editor.move_cursor((1, 0))
-        await choose_action(app, pilot, "run-statement")
+        assert not await action_available(app, pilot, "run-statement")
         await app.workers.wait_for_complete()
         assert len(session.history) == 1
 
@@ -97,7 +97,7 @@ async def test_run_choices_leave_native_shortcuts_and_new_page_default_intact(tm
         await choose_run_mode(app, pilot, "dbt-selection")
         assert app.runs_panel.query_one("#dbt-run-options").is_on_screen
         await pilot.press("escape", "escape")
-        assert str(app.query_one("#run-query", Button).label) == "Run selection…"
+        assert str(app.query_one("#run-query", Button).label) == "dbt resources…"
         assert app.screen is workspace_screen and not app.session.history and not (home / "target").exists()
         app.editor.focus()
         await pilot.press("ctrl+enter")
@@ -258,13 +258,13 @@ async def test_run_arrow_launches_once_repeats_scope_and_resets_on_page_change(s
         menu = app.screen.query_one("#run-action-list", OptionList)
         assert not dispatches and not app.runs.records
         assert menu.highlighted_option.id == "dbt-preview"
-        assert {item.id for item in menu.options} == {
+        assert {item.id for item in menu.options if item.id} == {
             "dbt-compile", "dbt-preview", "dbt-selection", "dbt-run", "dbt-build", "dbt-test",
             "model-scopes", "project-operations",
         }
         menu.highlighted = menu.get_option_index("project-operations")
         await pilot.press("enter")
-        assert {item.id for item in menu.options} == {
+        assert {item.id for item in menu.options if item.id} == {
             "back", "dbt-seed", "dbt-snapshot", "dbt-source-freshness", "dbt-run-operation",
             "dbt-compile-project", "dbt-debug",
         }
@@ -272,7 +272,7 @@ async def test_run_arrow_launches_once_repeats_scope_and_resets_on_page_change(s
         assert "dbt-preview-cte" not in {item.id for item in menu.options}
         menu.highlighted = menu.get_option_index("model-scopes")
         await pilot.press("enter")
-        assert {item.id for item in menu.options} == {
+        assert {item.id for item in menu.options if item.id} == {
             "back", "dbt-run-with-deps", "dbt-run-with-descendants", "dbt-run-with-both",
             "dbt-run-full-refresh", "dbt-build-full-refresh",
         }
@@ -296,7 +296,7 @@ async def test_run_arrow_launches_once_repeats_scope_and_resets_on_page_change(s
         await pilot.press("down", "end", "escape", "escape")
         assert str(run.label) == "Run + ancestors" and len(dispatches) == 3
         assert await pilot.click("#tab-new")
-        assert str(run.label) == "Run selection…"
+        assert str(run.label) == "dbt resources…"
         app.editor.load_text("select 1")
         await pilot.pause()
         assert str(run.label) == "RUNSQL" and len(dispatches) == 3
@@ -333,8 +333,9 @@ async def test_actions_highlight_dismiss_and_reopen_on_narrow_bench(tmp_path):
         original = app._document_identity
         assert await pilot.click("#query-actions")
         listing = app.screen.query_one("#query-action-list", OptionList)
-        labels = [str(option.prompt) for option in listing.options]
-        assert labels == sorted(labels, key=str.casefold)
+        labels = [str(option.prompt) for option in listing.options if not option.id]
+        assert "Document" in labels and "Workspace" in labels
+        assert not listing.highlighted_option.disabled
         trigger = app.query_one("#query-actions", Button).region
         assert listing.region.y == trigger.bottom and listing.region.x <= trigger.x < listing.region.right
         listing.highlighted = listing.get_option_index("query-new")
@@ -373,7 +374,7 @@ async def test_search_nested_runner_and_actions_preserves_caret_and_honors_remap
         draft, caret = app.editor.text, app.editor.cursor_location
         await pilot.press("alt+r", *"fresh")
         menu = app.screen.query_one("#run-action-list", OptionList)
-        assert {opt.id for opt in menu.options} == {"dbt-run-full-refresh", "dbt-build-full-refresh", "dbt-source-freshness"}
+        assert {opt.id for opt in menu.options if opt.id} == {"dbt-run-full-refresh", "dbt-build-full-refresh", "dbt-source-freshness"}
         await pilot.press("escape")
         app.editor.focus()
         await pilot.press("f10", *"uses")
@@ -384,9 +385,22 @@ async def test_search_nested_runner_and_actions_preserves_caret_and_honors_remap
         await choose_run_mode(app, pilot, "dbt-build")
         await settle(app, pilot)
         button = app.query_one("#run-query", Button)
-        assert "Run dbt command" in str(button.tooltip) and "Ctrl+Shift+Enter" in str(button.tooltip)
+        assert str(button.tooltip).splitlines()[:2] == ["Run dbt command: Build model and tests", "Ctrl+Shift+Enter"]
+        app.TOOLTIP_DELAY = 0.01
+        await pilot.hover("#workspace-brand")
+        await pilot.hover(button)
+        await pilot.pause(0.1)
+        tooltip = app.screen.query_one(Tooltip)
+        assert tooltip.display
+        assert [tooltip.render_line(i).text.strip() for i in range(2)] == str(button.tooltip).splitlines()[:2]
         assert str(app.query_one("#run-sql", Button).label) == "RUNSQL"
+        button.focus()
+        await pilot.pause()
+        hint = app.query_one("#run-key-hint")
+        assert [hint.render_line(i).text.strip() for i in range(2)] == str(button.tooltip).splitlines()[:2]
         assert app.update_settings(keybindings={"editor_run_or_chat": "ctrl+g", "editor_run_selected": "f11"})
+        await pilot.pause()
+        assert "F11" in hint.render_line(1).text
         assert "Ctrl+G" in str(app.query_one("#run-sql").tooltip) and "F11" in str(button.tooltip)
         assert len(dispatches) == 1
 
@@ -405,7 +419,9 @@ async def test_run_context_tooltip_and_pointer_execute_only_the_caret_statement(
         assert "SELECT statement\nCtrl+Enter" in tip
         run.focus()
         await pilot.pause()
-        assert "Ctrl+Enter" in str(app.query_one("#run-key-hint").content)
+        hint = app.query_one("#run-key-hint")
+        assert [hint.render_line(i).text.strip() for i in range(2)] == [
+            "Runs the SQL as a SELECT statement", "Ctrl+Enter"]
         app.editor.focus()
         assert not app.query_one("#run-statement").display
         app.editor.load_text("create table unwanted (n integer);\n\nselect ';' as answer;")

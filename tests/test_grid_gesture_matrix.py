@@ -139,7 +139,7 @@ async def test_find_cancel_and_absent_match_keep_exact_range_and_never_query(d1_
 @async_test
 async def test_export_rectangle_defaults_to_cells_and_scope_change_revokes_overwrite(tmp_path, parquet_source):
     app = DataPugApp(Session({parquet_source.id: parquet_source}))
-    async with app.run_test(size=(135, 43)) as pilot:
+    async with app.run_test(size=(132, 36)) as pilot:
         grid = await run(app, pilot, 'SELECT id, label FROM data ORDER BY id')
         grid.focus()
         await pilot.press('right', 'shift+down')
@@ -153,13 +153,31 @@ async def test_export_rectangle_defaults_to_cells_and_scope_change_revokes_overw
         rows = modal.query_one('#export-selected', RadioButton)
         overwrite = modal.query_one('#export-overwrite', Button)
         modal.query_one('#export-save', Button).active_effect_duration = 0
-        assert cells.value and 'Selected rows · all 2 fields' in str(rows.label)
+        assert cells.value and destination.has_focus
         assert 'label' in str(modal.query_one('#export-summary', Static).content)
-        await pilot.resize_terminal(80, 24)
-        await pilot.pause()
-        assert [choice.id for choice in modal.query(RadioButton) if choice.is_on_screen] == [
-            'export-cells', 'export-selected', 'export-all', 'export-full',
-        ]
+        for size in ((132, 36), (80, 24), (52, 18)):
+            if size != (132, 36):
+                await pilot.resize_terminal(*size)
+                await pilot.pause()
+            choices = list(modal.query(RadioButton))
+            assert [choice.id for choice in choices if choice.is_on_screen] == [
+                'export-cells', 'export-selected', 'export-all', 'export-full',
+            ]
+            assert all(choice.region.height == 1 for choice in [destination, *choices])
+            assert modal.query_one('#export-dialog').region.height <= 15
+            painted = [choice.render_line(0).text.strip() for choice in choices]
+            assert [line[0] for line in painted] == ['●', '○', '○', '○']
+            assert len({line.index('·') for line in painted}) == 1
+            assert 'Selected cells · label' in painted[0]
+            assert 'Selected rows · all 2 fields' in ' '.join(painted[1].split())
+            assert 'reruns query' in painted[3]
+        # Moving the keyboard cursor alone must not broaden the file.
+        await pilot.press('tab', 'down')
+        assert cells.render_line(0).text.startswith('●') and rows.render_line(0).text.startswith('○')
+        await pilot.press('space')
+        assert cells.render_line(0).text.startswith('○') and rows.render_line(0).text.startswith('●')
+        await pilot.press('up', 'space')
+        assert cells.value
         destination.value = str(target)
         await pilot.click('#export-save')
         await app.workers.wait_for_complete()

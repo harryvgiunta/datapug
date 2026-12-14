@@ -267,12 +267,35 @@ def test_reversed_rectangle_exports_only_marked_fields_with_headers(tmp_path):
         table.action_export()
         await pilot.pause()
         modal = app.screen
-        assert modal.query_one("#export-cells", RadioButton).value
+        cells = modal.query_one("#export-cells", RadioButton)
+        assert cells.value and "amount, day" in cells.render_line(0).text
         assert "amount, day" in str(modal.query_one("#export-summary", Static).content)
         destination = tmp_path / "rectangle.csv"
         modal.query_one("#export-path", Input).value = str(destination)
         await save(pilot, app)
         assert read_csv(destination) == [["amount", "day"], ["1.20", "2026-09-24"], ["", "2026-09-25"]]
+
+    run_grid(scenario, result)
+
+
+def test_export_scope_shows_literal_aliases_and_bounds_wide_headers(tmp_path):
+    result = outcome()
+    result.columns[2] = "界" * 32
+
+    async def scenario(app, pilot, table):
+        await pilot.press("ctrl+space")
+        table.action_export()
+        await pilot.pause()
+        choice = app.screen.query_one("#export-cells", RadioButton)
+        assert r'[label]\t\"name\"' in choice.render_line(0).text
+        await pilot.press("escape", "right", "right", "ctrl+space")
+        table.action_export()
+        await pilot.pause()
+        assert "column 3" in app.screen.query_one("#export-cells", RadioButton).render_line(0).text
+        target = tmp_path / "wide.csv"
+        app.screen.query_one("#export-path", Input).value = str(target)
+        await save(pilot, app)
+        assert read_csv(target) == [[row[2]] for row in serialized_rows(result, range(4))]
 
     run_grid(scenario, result)
 

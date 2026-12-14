@@ -121,11 +121,12 @@ async def test_chat_tab_arrows_close_shortcut_and_cancelled_history_preserve_dra
         await pilot.press('ctrl+j')
         tabs = app.query_one(ConversationTabs)
         composer = app.query_one('#ai-input', TextArea)
-        assert tabs.has_focus
+        assert composer.has_focus and not tabs.region.height
         first = app.ai_panel.chat.id
         composer.load_text('first unsent draft')
-        tabs.focus()
+        page = app._document_identity
         await pilot.press('ctrl+n')
+        assert app._document_identity == page and tabs.region.height > 0
         second = app.ai_panel.chat.id
         assert second != first
         composer.load_text('second unsent draft')
@@ -141,6 +142,10 @@ async def test_chat_tab_arrows_close_shortcut_and_cancelled_history_preserve_dra
         await pilot.press('home', 'end', 'left', 'enter')
         assert app.ai_panel.chat.id == second and composer.text == 'second unsent draft'
         tabs.focus()
+        await pilot.press('h')
+        assert app.screen.query_one('#conversation-history-list', OptionList).has_focus
+        await pilot.press('escape')
+        tabs.focus()
         await pilot.press('end', 'ctrl+w')
         assert not list(tabs.query(f'#conversation-{first}')) and app.ai_panel.chat.id == second
         await more(pilot, 'history')
@@ -148,8 +153,8 @@ async def test_chat_tab_arrows_close_shortcut_and_cancelled_history_preserve_dra
         listing.highlighted = listing.get_option_index(first)
         await pilot.press('escape')
         assert app.ai_panel.chat.id == second and composer.text == 'second unsent draft'
-        tabs.focus()
-        await pilot.press('h')
+        assert not tabs.region.height  # only the active chat remains
+        await more(pilot, 'history')
         listing = app.screen.query_one('#conversation-history-list', OptionList)
         listing.highlighted = listing.get_option_index(first)
         assert await pilot.click('#conversation-history-open')

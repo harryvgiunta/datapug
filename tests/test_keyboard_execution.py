@@ -383,7 +383,7 @@ async def test_full_lineage_does_not_dispatch_hidden_query_actions(tmp_path, d1_
     app = DataPugApp(Session({d1_source.id: d1_source}, data_dir=tmp_path / 'workspace'))
     async with app.run_test(size=(145, 50)) as pilot:
         assert app.set_dbt_enabled(True) and app.set_dbt_project_dir(str(root))
-        app.editor.load_text('SELECT 43 AS hidden')
+        app.editor.load_text('SELECT 43 AS hidden; SELECT 44 AS neighbour')
         await pilot.press('alt+l')
         await feedback_ready(app, pilot)
         requests = list(d1_harness.requests)

@@ -14,14 +14,14 @@ from textual.widgets.option_list import Option
 
 from datapug.dbt import DbtError
 from datapug.dbt_files import DbtFiles
-from datapug.dbt_git import GitChange, GitStatus, git_change_diff
+from datapug.dbt_git import GitChange, GitStatus
 from datapug.diff_state import DiffMode
 from datapug.lineage_diff import ReviewSelection
 from datapug.shadow_git import FileDiff
 
 from .dbt import DbtDiffScreen
 from .git_sidebar import GitSidebar
-from .git_status import _display
+from .git_status import _display, working_patch
 from .model_badges import ProposedEdit, WorkspaceModelBadges
 
 if TYPE_CHECKING:
@@ -55,8 +55,7 @@ class ChangeReview(Vertical):
     ChangeReview { display: none; height: 1fr; }
     ChangeReview Horizontal { height: 1; }
     ChangeReview Button { min-width: 0; padding: 0; }
-    ChangeReview #review-selector { width: 3fr; }
-    ChangeReview #review-diff { width: 2fr; }
+    ChangeReview #review-selector { width: 1fr; }
     ChangeReview #ai-edit-files { height: 1fr; border: none; padding: 0; }
     ChangeReview #review-empty { height: auto; color: $text-muted; }
     """
@@ -82,8 +81,6 @@ class ChangeReview(Vertical):
         with Horizontal(id="review-actions"):
             yield Button("dbt selector · all", id="review-selector", compact=True,
                          tooltip="Preview a dbt selection for every changed resource in this list")
-            yield Button("Diff", id="review-diff", compact=True,
-                         tooltip="Inspect the selected file’s staged and working-tree changes")
 
     def on_mount(self) -> None:
         for button in self.query(Button):
@@ -122,7 +119,7 @@ class ChangeReview(Vertical):
             self._render_list()
 
     def _label(self, item: _Item) -> Text:
-        label = Text("Not written · " if item.proposal else "On disk · ",
+        label = Text("Proposed · not written · " if item.proposal else "On disk · review lock · ",
                      style="bold cyan" if item.proposal else "bold yellow")
         label.append(_display(item.path), style="default")
         if item.proposal:
@@ -146,7 +143,6 @@ class ChangeReview(Vertical):
                 listing.highlighted = self._ai.index(selected) if selected in self._ai else min(index, len(self._ai) - 1)
         listing.display = ai and bool(self._ai)
         self.query_one("#review-actions").display = bool(self._git if git else self._ai)
-        self.query_one("#review-diff").display = git and self.git.working.display
         self._sync_diff_button()
         note = self.query_one("#review-empty", Static)
         note.display = ai and not self._ai
@@ -173,7 +169,7 @@ class ChangeReview(Vertical):
     @on(OptionList.OptionHighlighted, "#review-files")
     def _sync_diff_button(self) -> None:
         item = self._selected()
-        self.query_one("#review-diff", Button).disabled = not (item and item.change)
+        self.query_one("#review-diff", Button).disabled = not (item and item.change and item.change.unstaged)
 
     def _current(self) -> bool:
         ide = self.ide
@@ -231,22 +227,20 @@ class ChangeReview(Vertical):
     @on(Button.Pressed, "#review-diff")
     def _show_diff(self) -> None:
         item, status = self._selected(), self._status
-        if not self._current() or not item or not item.change or not status:
+        if not self._current() or not item or not item.change or not item.change.unstaged or not status:
             return
         change, home = item.change, self.ide._dbt_home
 
         async def preview() -> None:
             try:
-                diff = await asyncio.to_thread(git_change_diff, home, status, change)
+                diff = await asyncio.to_thread(working_patch, home, status, change)
             except (DbtError, OSError) as exc:
                 if self._current() and status == self._status:
                     self.ide._set_status(str(exc))
                     self.ide.git_badge.request_status()
                 return
             if self._current() and status == self._status and item == self._selected():
-                from .diff_view import label_git_layers
-
-                self.ide.push_screen(DbtDiffScreen(_display(change.path), label_git_layers(diff)))
+                self.ide.push_screen(DbtDiffScreen(_display(change.path), diff))
 
         self.run_worker(preview(), group="review-diff", exclusive=True)
 

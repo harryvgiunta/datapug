@@ -5,7 +5,7 @@ import subprocess
 
 import pytest
 from textual import events
-from textual.widgets import Button, Checkbox, Input, OptionList, Static, Tab, TextArea
+from textual.widgets import Button, Checkbox, Input, OptionList, Select, Static, Tab, TextArea
 
 from datapug.dbt import DbtError
 from datapug.dbt_git import (
@@ -159,8 +159,13 @@ async def test_click_stage_and_unstage_commit_index_only_then_push_and_pull(tmp_
         await click(app, pilot, "staged-diff")
         patch = app.screen.query_one("#dbt-diff-text", TextArea).text
         assert "+select 10" in patch and "select 20" not in patch
-        await pilot.press("escape")
-        message.focus()
+        assert "GIT · STAGED · HEAD → index" in str(app.screen.query_one("#staged-scope", Static).content)
+        assert await pilot.click("#staged-back")
+        assert ready.has_focus and "orders.sql" in str(ready.highlighted_option.prompt)
+        await pilot.press("enter")
+        await _settle(app, pilot)
+        assert await pilot.click("#staged-continue")
+        assert message.has_focus
         await pilot.press("end", *"update")
         assert not commit.disabled and "1 file locally" in str(commit.label)
         assert await pilot.click("#sidebar-runs")
@@ -171,6 +176,7 @@ async def test_click_stage_and_unstage_commit_index_only_then_push_and_pull(tmp_
         assert _run_git(work, "show", "HEAD:project/models/orders.sql") == b"select 10 as id\n"
         assert (home / path).read_text() == "select 20 as id\n" and _run_git(bare, "rev-parse", "main") == original
         assert not message.value and not ready.is_on_screen and working.is_on_screen
+        assert "Committed locally · not pushed" in str(app.query_one("#git-sidebar-result", Static).content)
         assert not commit.is_on_screen and not message.is_on_screen
         assert "(1)" in str(app.query_one("#git-sidebar-push", Button).label)
         await click(app, pilot, "push")
@@ -188,6 +194,47 @@ async def test_click_stage_and_unstage_commit_index_only_then_push_and_pull(tmp_
         await click(app, pilot, "more")
         assert isinstance(app.screen, GitStatusScreen)
         await pilot.press("escape")
+
+
+@async_test
+async def test_compact_staged_review_targets_exact_version_and_returns_to_origin(tmp_path):
+    _, work, home = _init_repo_with_remote(tmp_path)
+    first, second = "models/a.sql", "models/b.sql"
+    put(home, first, "select 1\n")
+    put(home, second, "select 2\n")
+    _run_git(work, "add", "project/" + first, "project/" + second)
+    put(home, second, "select 3\n")
+    app = project_app(tmp_path, home)
+    async with app.run_test(size=(80, 24)) as pilot:
+        await open_git(app, pilot)
+        ready = app.query_one("#git-ready", OptionList)
+        ready.focus()
+        await pilot.press("down", "enter")
+        await _settle(app, pilot)
+        patch = app.screen.query_one("#dbt-diff-text", TextArea).text
+        assert "+select 2" in patch and "select 1" not in patch and "select 3" not in patch
+        for selector in ("#staged-continue", "#staged-unstage", "#staged-back"):
+            button = app.screen.query_one(selector, Button)
+            assert app.screen.region.contains_region(button.region)
+            assert button.content_region.width >= len(str(button.label))
+        await pilot.press("escape")
+        assert ready.has_focus and "b.sql" in str(ready.highlighted_option.prompt)
+        await click(app, pilot, "staged-diff")
+        assert app.screen.query_one("#staged-unstage", Button).disabled
+        app.screen.query_one("#staged-file", Select).value = "project/" + first
+        await pilot.pause()
+        assert await pilot.click("#staged-unstage")
+        await _settle(app, pilot)
+        assert _run_git(work, "diff", "--cached", "--name-only").strip() == b"project/models/b.sql"
+        assert (home / first).read_text() == "select 1\n"
+        ready.focus()
+        await pilot.press("enter")
+        await _settle(app, pilot)
+        _run_git(work, "add", "project/" + second)
+        assert await pilot.click("#staged-unstage")
+        await _settle(app, pilot)
+        assert _run_git(work, "show", ":project/" + second) == b"select 3\n"
+        assert "changed" in str(app.query_one("#git-sidebar-result", Static).content).lower()
 
 
 @async_test

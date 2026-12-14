@@ -8,7 +8,7 @@ Run the part of a draft you intend, page or export its results, and inspect a Po
 
 1. Click the database name and choose the source. It sets the dialect: PostgreSQL, SQLite for [Cloudflare D1](#cloudflare-d1), or DuckDB for a local Parquet file.
 2. Write SQL. To run only part of the draft, select it; otherwise the whole draft runs. Statements run in document order and stop at the first failure.
-3. Choose **RUNSQL**, press **Ctrl+Enter** in the editor or use `\run` to execute the selected SQL or Jinja, or the whole draft when nothing is selected. Hover over **RUNSQL** for the destination, transaction details and shortcut. The button does not turn a write into a read.
+3. Choose **RUNSQL**, press **Ctrl+Enter** in the editor or use `\run` to execute the selected SQL or Jinja, or the whole draft when nothing is selected. Hover over or focus **RUNSQL** for the destination, transaction details and shortcut. The button does not turn a write into a read.
 
 While a query runs, look for the orbit on **Run** and the submitting page tab. The ripple beside **Output** means the displayed rows are still the previous result. The footer shows elapsed time, including time spent waiting for cancellation. With motion disabled, the running state and clock are still visible.
 
@@ -16,7 +16,7 @@ During a native query you can switch to another saved page on the same connectio
 
 In a project-only SQLite workspace, these query commands preview SQL on the dbt target without building a model or running tests. A README or other non-SQL file is not executed. Queries run in the editor without opening a dialog, and rows appear in **Results**. In chat, **Ctrl+Enter** sends the message; in the function editor it previews the function.
 
-**Ctrl+Shift+Enter** runs the selected toolbar action, exactly like clicking **Run**. Select the dbt run, build, test or compile mode you want first. The runner shortcut is listed in **Settings → Keybindings**. **F5** runs the selected toolbar action in project-only SQLite workspaces; on a native source it still runs SQL, and in the function editor it previews the function. **Ctrl+Enter** never confirms a dbt command. After a query fails, correct the draft and submit it again directly from the editor.
+**Ctrl+Shift+Enter** runs the selected toolbar action, not necessarily **RUNSQL**. Select the dbt run, build, test or compile mode you want first. The runner shortcut is listed in **Settings → Keybindings**. **F5** runs the selected toolbar action in project-only SQLite workspaces; on a native source it still runs SQL, and in the function editor it previews the function. **Ctrl+Enter** never confirms a dbt command. After a query fails, correct the draft and submit it again directly from the editor.
 
 | To run something more specific | What to do |
 | --- | --- |
@@ -68,7 +68,7 @@ When a Results tab shows an error instead of rows, **Copy** copies the full disp
 | To take data out | Choose |
 | --- | --- |
 | Copy from the displayed grid | Copy one cell for its value alone; multiple cells include column headers and use tabs. **Alt+Left/Right** resizes the focused column; copying and exporting keep the full value. |
-| Save only the highlighted rectangle | **Export → Selected cells** includes only marked rows and fields, with headers. This is the default for a rectangle or column selection. |
+| Save only the highlighted rectangle | **CSV… → Selected cells** includes only marked rows and fields, with headers. This is the default for a rectangle or column selection. |
 | Save captured rows without rerunning SQL | **Selected rows** includes **all columns** of the marked rows. **Buffered page** includes all fetched rows and fields, or just headers if no rows were returned. |
 | Save the entire read to CSV | **Full result** reruns the original query from the beginning with its `LIMIT`/`OFFSET`. Requires an unpinned pageable result on its original available connection outside a transaction. |
 

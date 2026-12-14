@@ -138,6 +138,53 @@ async def test_guide_theme_privacy_and_nested_cancel_survive_restart(tmp_path, p
 
 
 @async_test
+async def test_default_chat_header_and_provider_setup_preserve_both_drafts(tmp_path, credential_backend):
+    root = project(tmp_path)
+    path = 'models/orders.sql'
+    put(root, path, 'select 1 as id\n')
+    session = Session(dbt_root=root, data_dir=tmp_path / 'state')
+    app = DataPugApp(session)
+    async with app.run_test(size=(144, 26)) as pilot:
+        app.open_dbt_file(str(root), path)
+        await app.workers.wait_for_complete()
+        sql = 'select 7 as order_id'
+        app.editor.load_text(sql)
+        await pilot.press('ctrl+j')
+        panel = app.ai_panel
+        composer = panel.query_one('#ai-input', TextArea)
+        picker = panel.query_one('#ai-model-pick', Button)
+        header = panel.query_one('#ai-target', Static)
+        assert composer.has_focus and 'orders.sql' in str(header.content)
+        assert app.query_one('#conversation-tabs').region.height == 0
+        for control in (picker, panel.query_one('#conversation-new'), panel.query_one('#ai-more')):
+            assert control.region.y == header.region.y and app.get_widget_at(*control.region.center)[0] is control
+        assert panel.query_one('#ai-tier').region.height == 1 and not panel.query_one('#ai-status').display
+        assert not panel.query_one('#ai-cancel').display and not panel.query_one('#ai-apply').display
+        assert panel.query_one('#ai-evidence').is_on_screen and panel.query_one('#ai-send').is_on_screen
+        question = 'Why are orders duplicated?'
+        composer.load_text(question)
+        await pilot.press('enter')
+        assert 'Nothing sent' in visible_text(panel, 'ai-status')
+        assert await pilot.click(picker)
+        await pilot.press('escape')
+        assert composer.text == question and app.editor.text == sql and not session.active_ai_provider
+        await activate(app, pilot, '#ai-model-pick')
+        app.screen.query_one('#ai-provider-name', Input).value = 'Local'
+        app.screen.query_one('#ai-base-url', Input).value = 'http://127.0.0.1:8080/v1'
+        app.screen.query_one('#ai-model', Input).value = 'small'
+        await activate(app, pilot, '#ai-settings-save')
+        assert 'Local' in str(picker.label) and 'small' in str(picker.label)
+        assert not panel.query_one('#ai-status').display and composer.text == question and app.editor.text == sql
+        assert not panel.messages and not session.history and not app.runs.records
+        assert await pilot.click('#ai-more')
+        assert path in str(app.screen.query_one(Static).content)
+        await pilot.press('escape')
+        composer.focus()
+        await pilot.press('escape')
+        assert app.editor.has_focus and app.editor.text == sql
+
+
+@async_test
 async def test_new_chat_and_permanent_history_delete_do_not_delete_the_open_page(parquet_source):
     app = DataPugApp(Session({parquet_source.id: parquet_source}))
     async with app.run_test(size=(159, 55)) as pilot:
@@ -151,8 +198,7 @@ async def test_new_chat_and_permanent_history_delete_do_not_delete_the_open_page
         assert 'Enter a question' in visible_text(app.ai_panel, 'ai-status') and app.ai_panel.chat.id == first
         await pilot.press('A', 'shift+enter', 'B')
         assert composer.text == 'A\nB'
-        assert await pilot.click('#ai-more')
-        assert await pilot.click('#ai-clear')
+        assert await pilot.click('#conversation-new')
         second = app.ai_panel.chat.id
         assert second != first and not composer.text and app.session.load_chats()[first]['input'] == 'A\nB'
         composer.load_text('second draft')
@@ -314,8 +360,9 @@ async def test_clarification_gestures_send_only_the_selected_answer(parquet_sour
         assert not field.display and not panel.query_one('#ai-send').display
         assert panel.query_one('#ai-cancel').is_on_screen
         field.load_text('Keep this draft for later')
-        await pilot.press('ctrl+enter')
-        assert options.has_focus and not received
+        chat = panel.chat
+        await pilot.press('ctrl+enter', 'ctrl+n')
+        assert options.has_focus and not received and panel.chat is chat
         submit = panel.query_one('#ai-question-submit', Button)
         if how == 'option':
             await pilot.press('home', 'down', 'enter')

@@ -32,6 +32,7 @@ from datapug.tui.session import Session
 from datapug.tui.settings import SettingsScreen
 from datapug.tui.splash import PugSplash
 from tests.omp_test_support import finish_chat, install_omp, script_steps, send_chat
+from tests.test_lineage_canvas import choose_view
 from tests.test_lineage_diff_and_selector import _git, _make_dbt_repo
 from tests.toolbar_support import action_available, choose_action
 
@@ -179,7 +180,17 @@ def test_revert_hunk_new_file_and_non_git_workspace_in_tui(tmp_path):
             assert not app.query_one("#diff-bulk-row").display
             assert model.read_text() == "select 2 as id\n" and app.editor.diff_lock_reason
             assert await pilot.click("#diff-bulk")
+            assert not app.query_one("#diff-bar-row").is_on_screen
             assert await pilot.click("#diff-revert-all")
+            await pilot.pause()
+            assert app.screen.query_one("#dbt-close").has_focus
+            assert "models/fresh.sql" in str(app.screen.query_one("#revert-paths", Static).content)
+            await pilot.press("enter")
+            assert model.read_text() == "select 2 as id\n" and app.editor.diff_lock_reason
+            assert (home / "models/fresh.sql").is_file() and not deleted_file.exists()
+            assert await pilot.click("#diff-bulk")
+            assert await pilot.click("#diff-revert-all")
+            assert await pilot.click("#revert-confirm")
             await pilot.pause()
             assert model.read_text(encoding="utf-8") == orig_sql
             assert app.editor.text == orig_sql
@@ -342,6 +353,8 @@ def test_resume_actual_ai_deletion_shows_removed_lines_and_reverts(tmp_path):
             assert not path.exists() and app.editor.diff_lock_reason and not app.editor.text
             assert "old_id" in "\n".join(_rendered_lines(app.editor))
             assert await pilot.click("#diff-revert-hunk")
+            assert not path.exists() and app.editor.diff_lock_reason
+            assert await pilot.click("#revert-confirm")
             await pilot.pause()
             assert path.read_bytes() == original and not app.editor.diff_lock_reason
 
@@ -371,6 +384,7 @@ def test_one_resume_click_survives_saved_source_reconnect(tmp_path, sources, mon
             assert previous.set_dbt_project_dir(str(repo))
             previous.open_dbt_file(str(repo), model)
             await send_chat(previous, pilot, "Update orders and its source")
+            assert await pilot.click("#proposal-group")
             assert await pilot.click("#apply-file")
             await pilot.pause()
             previous.open_dbt_file(str(repo), yaml)
@@ -450,8 +464,8 @@ def test_branch_compare_lineage_impact_view_and_dbt_build_selector_tui(tmp_path)
             await app.workers.wait_for_complete()
             await pilot.pause(0.2)
 
-            # Open Branch Compare from Lineage toolbar.
-            await pilot.click("#lineage-compare")
+            # Open Branch Compare from Lineage's View menu.
+            await choose_view(app, pilot, "compare")
             await pilot.pause()
             assert isinstance(app.screen, BranchCompareScreen)
             app.screen.query_one("#compare-base", Input).value = "main"
@@ -654,7 +668,7 @@ def test_non_git_project_manual_edit_shows_shadow_diffs_and_lineage_indicators_w
             fct_key = next(k for k, n in app.lineage.graph.nodes.items() if n.display_name == "fct_orders")
 
             # Clicking Compare in a non-Git project informs the user and offers opt-in Initialize Git!
-            await pilot.click("#lineage-compare")
+            await choose_view(app, pilot, "compare")
             await pilot.pause()
             assert "No Git repository" in str(app.query_one("#status", Static).content)
             assert isinstance(app.screen, InitGitScreen)

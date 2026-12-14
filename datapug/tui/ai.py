@@ -65,8 +65,13 @@ if TYPE_CHECKING:
     from .app import DataPugApp
 
 
+_SETUP_REQUIRED = "Nothing sent. Configure Settings → AI provider (URL and model), then retry."
+_WAITING_FOR_APPROVAL = "Waiting for approval."
+_WAITING_FOR_ANSWER = "Waiting for an answer."
+_REPLY_COMPLETE = "Response complete. Reply below to continue."
+
 _EXECUTION_BADGE: dict[str, str] = {
-    "overlay": "Confined overlay",
+    "overlay": "Confined",
     "sandbox": "Container sandbox",
     "trusted_host": "Trusted host · UNCONTAINED",
 }
@@ -111,6 +116,7 @@ class ChatStatus(Static):
 
     def set_status(self, text: str, *, wave_length: int = 0) -> None:
         self._wave_length = wave_length
+        self.display = bool(text)
         if text != self.content:
             self.update(text)
         self._sync_animation()
@@ -492,7 +498,7 @@ class AIChat:
     selected: bool = True
     closed: bool = False
     status: str = "idle"
-    status_text: str = "New chat · describe what you want."
+    status_text: str = ""
     unread: bool = False
     effort: str | None = None
     provider_override: str = ""
@@ -1070,7 +1076,7 @@ class AIChats:
             self.changed(chat)
             return False
         except ValueError:
-            chat.status_text = "Configure Settings under More: enter a valid provider URL and model."
+            chat.status_text = _SETUP_REQUIRED
             self.changed(chat)
             return False
         secrets = client.credential_values(config)
@@ -1575,6 +1581,9 @@ class AIChats:
                 chat.diagnostics.record(f"OMP UI ({req.method})", req.message[:500])
             return None
         # Unsupported interactive form/method: auto-cancel immediately so OMP never hangs.
+        if frame.get("approval") is True and not (req.method == "confirm" or req.method == "select" and req.options):
+            chat.diagnostics.record("Unsupported approval cancelled", req.method)
+            return {"cancelled": True}
         if req.method == "form" and (req.form is None or not req.form.supported):
             reason = req.form.unsupported_reason if req.form else "empty form"
             chat.diagnostics.record("Unsupported RPC form cancelled", reason)
@@ -1656,11 +1665,7 @@ class AIChats:
         chat.ui_answer = fut
         chat.ui_choice = normalized.initial_index
         chat.ui_other = normalized.message if normalized.method == "input" and normalized.raw.get("prefill") else ""
-        chat.status_text = (
-            "Waiting for your approval · choose an option below."
-            if normalized.approval
-            else "Waiting for your answer below."
-        )
+        chat.status_text = _WAITING_FOR_APPROVAL if normalized.approval else _WAITING_FOR_ANSWER
         chat.unread = not self.is_read(chat)
         self.persist(chat)
         self.changed(chat)
@@ -1687,7 +1692,9 @@ class AIChats:
         fut = chat.ui_answer
         if req is None or fut is None or fut.done():
             return False
-        if req.approval and is_other:
+        if not self._provider_current(chat) or self.closing or chat.closed:
+            return False
+        if req.approval and (is_other or not any(value == opt.value and not opt.disabled for opt in req.options)):
             chat.status_text = "Approvals require selecting one of the listed options."
             self.changed(chat)
             return False
@@ -1902,7 +1909,7 @@ class AIChats:
                 chat.status_text = (
                     "Guidance only. Nothing was changed or run."
                     if context.advice_only
-                    else "Response complete. Reply below to continue."
+                    else _REPLY_COMPLETE
                 )
                 if not chat.settled:
                     chat.status_text += " (Settling…)"
@@ -2414,7 +2421,15 @@ class ConversationTabs(Horizontal, can_focus=True):
 
     def compose(self) -> ComposeResult:
         yield HorizontalScroll(id="conversation-strip", can_focus=False)
-        yield Button("+", id="conversation-new", compact=True, tooltip="New chat for this target (Ctrl+N)")
+
+    @property
+    def has_choices(self) -> bool:
+        """The header already identifies a lone active chat. Keep other targets reachable."""
+        manager = self.app.ai_chats
+        source = manager.session.source_key()
+        active = {panel.chat_id for panel in manager.panels() if panel.display}
+        return any(chat.id not in active and chat.source_key == source and not chat.closed
+                   for chat in manager.chats.values())
 
     def on_mount(self) -> None:
         self.refresh_chats()
@@ -2434,6 +2449,15 @@ class ConversationTabs(Horizontal, can_focus=True):
         chats = [chat for chat in manager.chats.values() if chat.source_key == source_key and not chat.closed]
         active = {panel.chat_id for panel in manager.panels() if panel.display}
         strip = self.query_one("#conversation-strip", HorizontalScroll)
+        # The sidebar owns display (Conversations vs Runs, Git, etc.). Collapse
+        # only our own height so a background completion can't reopen the strip.
+        show = any(chat.id not in active for chat in chats)
+        if not show and self.has_focus_within:
+            for panel in manager.panels():
+                if panel.display:
+                    panel.query_one("#ai-more").focus()
+        self.can_focus = strip.display = show
+        self.styles.height = None if show else 0
         keep = {chat.id for chat in chats}
         tabs = {tab.chat_id: tab for tab in strip.query(ConversationTab)}
         for chat_id, tab in list(tabs.items()):
@@ -2474,7 +2498,6 @@ class ConversationTabs(Horizontal, can_focus=True):
     def _move(self, direction: int, *, edge: bool = False) -> None:
         tabs = list(self.query(ConversationTab))
         if not tabs:
-            self.query_one("#conversation-new", Button).focus()
             return
         focused = self._focused_tab()
         index = tabs.index(focused) if focused in tabs else (-1 if direction > 0 else 0)
@@ -2514,9 +2537,7 @@ class ConversationTabs(Horizontal, can_focus=True):
     def _pressed(self, event: Button.Pressed) -> None:
         event.stop()
         button = event.button
-        if button.id == "conversation-new":
-            self.action_new_chat()
-        elif isinstance(button.parent, ConversationTab):
+        if isinstance(button.parent, ConversationTab):
             if button.has_class("conversation-close"):
                 self.app.ai_chats.close_tab(button.parent.chat_id)
             else:
@@ -2598,10 +2619,10 @@ class ChatModelScreen(ModalScreen[tuple[str, str] | None]):
     BINDINGS = [Binding("escape", "cancel", "Cancel")]
     DEFAULT_CSS = """
     ChatModelScreen { align: center middle; background: $background; }
-    #chat-model-form { width: 68; max-width: 100%; height: auto; padding: 1 2; border: round $accent; }
+    #chat-model-form { width: 68; max-width: 100%; height: auto; max-height: 100%; padding: 0 1; border: round $accent; }
     #chat-model-form Static { height: auto; margin-top: 1; }
     #chat-model-buttons { height: auto; margin-top: 1; }
-    #chat-model-buttons Button { margin-right: 1; min-width: 10; }
+    #chat-model-buttons Button { margin-right: 1; width: auto; min-width: 0; padding: 0 1; }
     """
 
     def __init__(self, chat: AIChat, session) -> None:
@@ -2619,7 +2640,7 @@ class ChatModelScreen(ModalScreen[tuple[str, str] | None]):
             *[(f"{p['name']} ({p['config'].get('model', '')})", p["id"]) for p in self.session.ai_providers],
         ]
         current_prov = self.chat.provider_override if any(p[1] == self.chat.provider_override for p in provider_opts) else ""
-        with Vertical(id="chat-model-form"):
+        with VerticalScroll(id="chat-model-form", can_focus=False):
             yield Static("Chat model · per-chat override", classes="pane-title")
             yield Static("Changes apply to subsequent turns in this chat only (no silent model fallback).")
             yield Static("Provider")
@@ -2631,9 +2652,9 @@ class ChatModelScreen(ModalScreen[tuple[str, str] | None]):
                 id="chat-model-id",
             )
             with Horizontal(id="chat-model-buttons"):
-                yield Button("Save", id="chat-model-save", variant="primary")
-                yield Button("Inherit default", id="chat-model-reset")
-                yield Button("Cancel", id="chat-model-cancel")
+                yield Button("Save", id="chat-model-save", variant="primary", compact=True)
+                yield Button("Inherit default", id="chat-model-reset", compact=True)
+                yield Button("Cancel", id="chat-model-cancel", compact=True)
 
     @on(Button.Pressed, "#chat-model-save")
     def _save(self) -> None:
@@ -2656,7 +2677,7 @@ class ChatReasoningScreen(ModalScreen[tuple[bool, str | None]]):
     BINDINGS = [Binding("escape", "cancel", "Cancel")]
     DEFAULT_CSS = """
     ChatReasoningScreen { align: center middle; background: $background; }
-    #chat-reasoning-form { width: 56; max-width: 100%; height: auto; padding: 1 2; border: round $accent; }
+    #chat-reasoning-form { width: 56; max-width: 100%; height: auto; max-height: 100%; padding: 0 1; border: round $accent; }
     #chat-reasoning-form Static { height: auto; margin-top: 1; }
     #chat-reasoning-buttons { height: auto; margin-top: 1; }
     #chat-reasoning-buttons Button { margin-right: 1; min-width: 10; }
@@ -2670,7 +2691,7 @@ class ChatReasoningScreen(ModalScreen[tuple[bool, str | None]]):
     def compose(self) -> ComposeResult:
         default = self.config.effort or "provider default"
         value = "inherit" if self.chat.effort is None else self.chat.effort
-        with Vertical(id="chat-reasoning-form"):
+        with VerticalScroll(id="chat-reasoning-form", can_focus=False):
             yield Static("Chat effort · next turn", classes="pane-title")
             yield Static("Unified OMP effort level (does not change global provider settings).")
             yield Select(
@@ -2764,8 +2785,9 @@ class ChatMore(ModalScreen[str | None]):
             yield Button("Usage", id="ai-usage", compact=True)
             yield Button("Logs", id="ai-logs", compact=True, disabled=chat is None)
             yield Button("History", id="ai-history", compact=True)
-            yield Button("New chat", id="ai-clear", compact=True)
-            if self.target.dbt_home and not self.target.unavailable:
+            if chat is not None:
+                yield Button("Close chat · keep history", id="ai-close-tab", compact=True)
+            if not locked and self.target.dbt_home and not self.target.unavailable and not (chat and chat.attachment):
                 yield Button("Open dbt model as context…", id="ai-open-model", compact=True)
             yield Button("Back", id="ai-more-back", compact=True)
 
@@ -2807,11 +2829,31 @@ class ApplyProposalButton(ReviewButton[_ApplyScope]):
         return self
 
 
+class AnswerButton(ReviewButton[RpcUIRequest]):
+    """A deferred click or Enter may answer only the prompt and choice the user saw."""
+
+    approval_choice: int | None = None
+
+    class Requested(Message):
+        def __init__(self, request: RpcUIRequest, choice: int | None) -> None:
+            super().__init__()
+            self.request = request
+            self.choice = choice
+
+    def press(self) -> Self:
+        if self.patch is not None and not self.disabled and self.is_on_screen:
+            self.post_message(self.Requested(self.patch, self.approval_choice))
+        return self
+
+
 class AIPanel(Vertical):
     """A view of one selectable chat. Hiding/unmounting never owns cancellation."""
 
     DEFAULT_CSS = """
-    #ai-more { max-width: 7; }
+    #ai-header { height: auto; layout: horizontal; }
+    #ai-header.stacked { layout: vertical; }
+    #ai-header #ai-target { width: 1fr; }
+    #ai-more { max-width: 6; }
     #ai-model-pick { text-wrap: nowrap; text-overflow: ellipsis; }
     #ai-tier, #ai-review-heading { height: auto; text-style: bold; color: $text-accent; }
     #ai-tier.caution, #ai-hooks { height: auto; text-style: bold; color: $warning; }
@@ -2829,6 +2871,7 @@ class AIPanel(Vertical):
         Binding("tab", "next_control", "Next control", show=False, priority=True),
         Binding("shift+tab", "previous_control", "Previous control", show=False, priority=True),
         Binding("ctrl+enter", "send", "Send", show=False, priority=True, id="ai_send"),
+        Binding("ctrl+n", "clear", "New chat", show=False, priority=True),
         Binding("escape", "close", "Back to query", show=False, priority=True, id="ai_close"),
     ]
 
@@ -2855,7 +2898,8 @@ class AIPanel(Vertical):
         self._target_key: str | None = None
         self._composer: ComposerArea | None = None
         self._save_timer: Timer | None = None
-        self._ui_key: tuple[str, int, str] | None = None
+        self._context_summary = ""
+        self._model_summary = ""
         self._draft_target: AITarget | None = None
         self._draft_visible = False
         self._ready = False
@@ -2890,10 +2934,12 @@ class AIPanel(Vertical):
     def compose(self) -> ComposeResult:
         from .settings import binding_tooltip
 
-        with Horizontal(classes="ai-buttons"):
-            yield Button("Model", id="ai-model-pick", compact=True)
-            yield Button("More", id="ai-more", compact=True, tooltip="Chat settings, effort, usage, logs and history")
-        yield Static("", id="ai-target", markup=False)
+        with Vertical(id="ai-header"):
+            yield Static("", id="ai-target", markup=False)
+            with Horizontal(id="ai-pickers", classes="ai-buttons"):
+                yield Button("Model", id="ai-model-pick", compact=True)
+                yield Button("+", id="conversation-new", compact=True, tooltip="New chat for this target (Ctrl+N)")
+                yield Button("More", id="ai-more", compact=True, tooltip="Chat settings, effort, usage, logs and history")
         yield Static("", id="ai-tier", markup=False)
         yield Static("", id="ai-hooks", markup=False)
         with VerticalScroll(id="ai-review"):
@@ -2903,22 +2949,22 @@ class AIPanel(Vertical):
             with Vertical(id="ai-question"):
                 yield Static("Clarification", classes="pane-title", id="ai-question-heading", markup=False)
                 yield Static("", id="ai-question-text", markup=False)
-                yield OptionList(id="ai-question-options")
+                yield OptionList(id="ai-question-options", compact=True)
                 yield Input(placeholder="Type your own answer…", max_length=2000, id="ai-question-other")
                 yield Static("↑/↓ choose · Enter submit", id="ai-question-hint", markup=False)
-                yield Button("Continue", id="ai-question-submit", variant="primary", compact=True)
+                yield AnswerButton("Answer", id="ai-question-submit", variant="primary", compact=True)
             yield Static("", id="ai-review-heading", markup=False)
             yield Static("", id="ai-function-details", markup=False)
             yield OptionList(id="ai-review-files", markup=False, compact=True)
             yield TextArea("", read_only=True, show_line_numbers=True, id="ai-proposal")
         yield ApplyProposalButton("Apply", id="ai-apply", disabled=True, variant="success", compact=True)
         composer = ComposerArea(
-            placeholder="Ask about your database, project, or open page… \\fn opens saved functions",
+            placeholder="Ask a question…",
             soft_wrap=True,
             highlight_cursor_line=False,
             id="ai-input",
         )
-        composer.border_title = "Message"
+        composer.tooltip = "Enter sends · Shift+Enter inserts a newline · \\fn opens saved functions"
         yield composer
         with Horizontal(classes="ai-buttons"):
             yield Button("Attach", id="ai-evidence", compact=True, tooltip="Review a dbt object to attach as evidence")
@@ -2957,7 +3003,6 @@ class AIPanel(Vertical):
             self._save_timer.stop()
             self._save_timer = None
         self.chat_id = None
-        self._ui_key = None
         self._set_input("")
         self._draw_chat()
 
@@ -3176,14 +3221,14 @@ class AIPanel(Vertical):
         if chat is None or chat.worker is not None or not chat.matches_target(self.snapshot()):
             raise DbtError("Open an idle chat for this target before attaching evidence.")
         chat.attachment = attachment
-        chat.status_text = f"Attached: {attachment.label}. Sends only this reviewed evidence and your question."
+        chat.status_text = ""
         self._draw_chat()
 
     def action_evidence(self) -> None:
         if self.chat and self.chat.attachment and not self.busy:
             self.chat.attachment = None
             self._status("Evidence detached. Normal agent chat context will be used.")
-        elif self.snapshot().dbt_home:
+        elif not self.busy and self.snapshot().dbt_home and not self.snapshot().unavailable:
             from .evidence import ResourcePicker
 
             self.app.push_screen(ResourcePicker(self))
@@ -3209,7 +3254,7 @@ class AIPanel(Vertical):
         ):
             self._review_files = files
             listing.clear_options().add_options(Option(Text(path or "Query draft"), id=path) for path, _ in files)
-            listing.styles.height = min(5, len(files) + 1)
+            listing.styles.height = "auto"
         listing.display = bool(files)
         if self.review is not None:
             self.review.sync()
@@ -3304,19 +3349,31 @@ class AIPanel(Vertical):
         composer.display = send.display = not waiting
         send.disabled = waiting or not matching or bool(current.unavailable) or self.manager.closing
         send.label = "Send" if not busy else "Replace" if attached else "Steer"
-        composer.border_title = "Message" if not busy else "Replace question" if attached else "Steer active turn"
-        composer.border_subtitle = (
-            "Enter: interrupt & steer" if busy and not attached else "Enter: send · Shift+Enter: newline"
-        )
+        composer.border_title = "" if not busy else "Replace question" if attached else "Steer active turn"
+        self._composer_hint()
+        self.query_one("#conversation-new").disabled = waiting or self.manager.closing
         cancel.display = busy
         cancel.disabled = not busy
-        attach.display = not busy and bool(attached or current.dbt_home)
+        attach.display = not busy and bool(attached or current.dbt_home and not current.unavailable and matching)
         attach.disabled = busy or not matching
         attach.label = "Detach" if attached else "Attach"
         attach.tooltip = "Remove evidence from this chat" if attached else "Review a dbt object to attach as evidence"
         self.query_one("#ai-model-pick", Button).disabled = busy or not matching
         if restore_focus and not waiting and not busy and self.screen is self.app.screen:
             composer.focus()
+
+    @on(events.DescendantFocus, "#ai-input")
+    @on(events.DescendantBlur, "#ai-input")
+    def _composer_hint(self) -> None:
+        composer = self._composer
+        if composer is None:
+            return
+        if not composer.has_focus:
+            composer.border_subtitle = ""
+        elif self.busy and self.chat and not self.chat.attachment:
+            composer.border_subtitle = "Enter: steer"
+        else:
+            composer.border_subtitle = "Shift+Enter: newline" if self.size.width < 39 else "Enter: send · Shift+Enter: newline"
 
     def _draw_transcript(self, chat: AIChat) -> None:
         text = chat.transcript
@@ -3340,11 +3397,11 @@ class AIPanel(Vertical):
         if chat is None:
             self._draw_proposal(None, inline, enabled=False)
             self.query_one("#ai-transcript", Static).update("")
-            status_view.set_status(current.unavailable or "Send a message to start a conversation.")
+            status_view.set_status(current.unavailable)
             self.query_one("#ai-question").display = False
             self.query_one("#ai-question-other", Input).value = ""
             self.query_one("#ai-question-options", OptionList).clear_options()
-            self._ui_key = None
+            self.query_one(AnswerButton).patch = None
             return
 
         stale = chat.target is not None and (chat.target != current or not self.manager._provider_current(chat))
@@ -3363,11 +3420,15 @@ class AIPanel(Vertical):
         # from the remaining patches, not the original bundle size.
         if chat.proposal and status.endswith(" staged for review."):
             status = ""
-        if chat.attachment:
-            status += "\nNo document, history or tools."
+        if chat.ui_request and status in (_WAITING_FOR_APPROVAL, _WAITING_FOR_ANSWER):
+            status = ""
+        if status == _REPLY_COMPLETE or (status and chat.transcript.endswith(f"DataPug: {status}\n\n")):
+            status = ""
         if not matching:
             status += "\nSaved chat for another target · history only. New chat uses the current editor."
-        elif (chat.proposal is not None and not proposal_applicable) or (chat.ui_request is not None and stale):
+        elif chat.ui_request is not None and stale:
+            status += "\nContext changed. Return to the original draft or cancel this turn."
+        elif chat.proposal is not None and not proposal_applicable:
             status += "\nTarget changed. History is preserved; Apply is unavailable."
         if current.unavailable and current.unavailable != status:
             status += "\n" + current.unavailable
@@ -3383,6 +3444,20 @@ class AIPanel(Vertical):
         status_view.set_status(status.strip(), wave_length=len(chat.status_text) if is_saying else 0)
         self._draw_ui_prompt(chat, matching=matching, stale=stale)
 
+    def on_resize(self) -> None:
+        if self._ready:
+            self._fit_header()
+            self._composer_hint()
+
+    def _fit_header(self) -> None:
+        """Keep the whole model and context when they fit. Wrap controls before clipping either."""
+        picker = self.query_one("#ai-model-pick", Button)
+        controls = max(6, Content.from_text(picker.label).cell_length) + 3 + 6  # Model, +, More
+        context = self.query_one("#ai-target", Static)
+        stacked = Content(str(context.content)).cell_length + 1 + controls > self.size.width
+        self.query_one("#ai-header").set_class(stacked, "stacked")
+        self.query_one("#ai-pickers").styles.width = "100%" if stacked else controls
+
     def _draw_target(self, chat: AIChat | None, current: AITarget) -> None:
         matching = chat is None or chat.matches_target(current)
         running = chat is not None and chat.worker is not None
@@ -3395,11 +3470,21 @@ class AIPanel(Vertical):
         providers = self.session.ai_providers
         provider = next((p["name"] for p in providers if p["id"] == provider_id), "")
         if not provider and chat and chat.provider_override:
-            provider = next((p["name"] for p in providers if p["id"] == self.session.active_ai_provider), "")
-        model = " · ".join(filter(None, (config.model, provider))) if config.model else "Model not configured"
-        picker = self.query_one("#ai-model-pick", Button)
-        picker.label = Content(model + " ▾")
-        picker.tooltip = Content(f"{model}\nChoose the provider and model for this chat")
+            provider_id = self.session.active_ai_provider
+            provider = next((p["name"] for p in providers if p["id"] == provider_id), "")
+        configured = bool(config.model and config.base_url)
+        model = " · ".join(filter(None, (config.model, provider))) if configured else "No provider configured"
+        if provider and self.session.ai_provider_missing_secrets(provider_id):
+            model = "Locked · " + model
+        if configured and chat and chat.status_text == _SETUP_REQUIRED:
+            chat.status_text = ""
+        model_changed = self._model_summary != model
+        if model_changed:
+            self._model_summary = model
+            picker = self.query_one("#ai-model-pick", Button)
+            picker.label = Content(model + " ▾" if configured else "Set up AI…")
+            picker.tooltip = Content(f"{model}\nChoose the provider and model for this chat" if configured else
+                                     "Choose a provider URL and model. Setup does not send your draft.")
 
         if chat and chat.attachment:
             summary = f"Attached: {chat.attachment.label}"
@@ -3415,16 +3500,21 @@ class AIPanel(Vertical):
         else:
             summary = "Workspace · No page attached"
         header = self.query_one("#ai-target", Static)
-        if str(header.content) != summary:
-            header.update(summary)
+        if model_changed or self._context_summary != summary:
+            self._context_summary = summary
+            label = summary
+            if target and target.dbt_file and not (chat and chat.attachment):
+                label = f"Chat · {Path(target.dbt_file[1]).name}"
+            header.update(label)
             header.tooltip = Content(summary)
+            self._fit_header()
 
         mode = chat.execution_mode if chat and running else self.session.ai_execution_mode(chat.source_key if chat else None)
         tier = self.query_one("#ai-tier", Static)
         auto = self.session.ai_auto_accept
         restricted = bool(chat and (chat.attachment or running and chat.context and chat.context.advice_only))
         if restricted:
-            badge = "Evidence only · No tools" if chat and chat.attachment else "Advice only · No tools"
+            badge = "Evidence only · No page, history or tools" if chat and chat.attachment else "Advice only · No tools"
         else:
             badge = _EXECUTION_BADGE.get(mode, mode)
             if mode == "trusted_host":
@@ -3446,24 +3536,32 @@ class AIPanel(Vertical):
             and (pending.kind == "dbt" if pending else not restricted)
         )
         if hooks.display:
-            notice = "Authorized dbt hooks after final Apply: " + " → ".join(self.session.ai_post_hooks)
+            notice = "Authorized dbt hooks · " + " → ".join(self.session.ai_post_hooks)
+            notice += " (running)" if running and chat and chat.stage == "post_hooks" else " after final Apply"
             if hooks.content != notice:
                 hooks.update(notice)
         self.query_one("#ai-input", TextArea).placeholder = (
-            "Ask about the attached evidence…" if chat and chat.attachment else
-            "Describe the model or paste a sample query…"
-            if current.model_folder is not None
-            else "Ask about your database, project, or open page… \\fn opens saved functions"
+            "Draft here · Set up AI above to send" if not configured else
+            "Ask about this evidence…" if chat and chat.attachment else
+            "Describe the model or paste SQL…" if current.model_folder is not None else
+            "Ask about this function…" if current.parameters is not None else
+            "Ask about this file…" if current.dbt_file else
+            "Ask about this query… · \\fn functions" if current.identity[-1] else
+            "Ask about this workspace…"
         )
 
     def _draw_ui_prompt(self, chat: AIChat, *, matching: bool, stale: bool) -> None:
         card = self.query_one("#ai-question", Vertical)
+        submit = self.query_one(AnswerButton)
         req = chat.ui_request
         inline = req is not None and req.method in {"select", "input"}
         return_to_input = card.has_focus_within and not inline and self.screen is self.app.screen
         card.display = inline
         if not inline or req is None:
-            self._ui_key = None
+            if submit.patch is not None:
+                submit.patch = None
+                with self.prevent(Input.Changed):
+                    self.query_one("#ai-question-other", Input).value = ""
             if return_to_input:
                 self.query_one("#ai-input").focus()
             return
@@ -3471,12 +3569,14 @@ class AIPanel(Vertical):
         other = self.query_one("#ai-question-other", Input)
         heading = self.query_one("#ai-question-heading", Static)
         hint = self.query_one("#ai-question-hint", Static)
-        key = (chat.id, chat.generation, req.id)
-        fresh = self._ui_key != key
+        # The same command can ask twice within one generation, reusing its RPC id.
+        fresh = submit.patch is not req
         if fresh:
-            self._ui_key = key
+            submit.patch = req
+            submit.approval_choice = None
             heading.update("Approval required" if req.approval else (req.title or "Clarification"))
-            self.query_one("#ai-question-text", Static).update(req.message or req.title)
+            message = req.message if not req.raw.get("prefill") else ""
+            self.query_one("#ai-question-text", Static).update(message or (req.title if req.approval else ""))
             other.password = req.secret
             other.placeholder = req.placeholder or ("Enter secret value…" if req.secret else "Type your own answer…")
             if req.method == "select":
@@ -3493,12 +3593,7 @@ class AIPanel(Vertical):
                     options.add_options(prompts)
                     options.highlighted = min(max(chat.ui_choice, 0), max(0, len(prompts) - 1))
                     other.value = chat.ui_other
-                options.styles.height = min(16, len(prompts) * 3 + 2)
-                hint.update(
-                    "↑/↓ choose · Enter confirm approval"
-                    if req.approval
-                    else "↑/↓ choose · Enter answer · Other: type your own"
-                )
+                hint.update("↑/↓ · Enter to select, then confirm" if req.approval else "↑/↓ choose · Enter answer")
             else:
                 with self.prevent(Input.Changed):
                     options.clear_options()
@@ -3511,41 +3606,51 @@ class AIPanel(Vertical):
             and chat.ui_answer is not None
             and not chat.ui_answer.done()
         )
+        submit.label = "Confirm choice" if req.approval else "Answer"
         if req.method == "select":
             options.display = True
             custom = (not req.approval) and (chat.ui_choice == len(req.options))
             options.disabled = not can_answer
             other.display = custom
             other.disabled = not can_answer
-            self.query_one("#ai-question-submit", Button).disabled = not can_answer or (
-                custom and not chat.ui_other.strip()
-            )
+            submit.display = req.approval or custom
+            if submit.approval_choice != options.highlighted or not can_answer:
+                submit.approval_choice = None
+            submit.disabled = (not can_answer or (custom and not chat.ui_other.strip())
+                               or (req.approval and submit.approval_choice is None))
             if fresh and can_answer and self.display and self.screen is self.app.screen:
                 (other if custom else options).focus()
         else:
             options.display = False
             other.display = True
             other.disabled = not can_answer
-            self.query_one("#ai-question-submit", Button).disabled = not can_answer or not chat.ui_other.strip()
+            submit.display = True
+            submit.disabled = not can_answer or not chat.ui_other.strip()
             if fresh and can_answer and self.display and self.screen is self.app.screen:
                 other.focus()
 
     @on(OptionList.OptionHighlighted, "#ai-question-options")
     def _question_highlighted(self, event: OptionList.OptionHighlighted) -> None:
         event.stop()
-        if self.chat is not None and self.chat.ui_request is not None:
+        if (self.chat is not None and self.chat.ui_request is not None
+                and event.option_list.highlighted_option is event.option):
             self.chat.ui_choice = event.option_index
             self._draw_chat()
 
     @on(OptionList.OptionSelected, "#ai-question-options")
     def _question_selected(self, event: OptionList.OptionSelected) -> None:
         event.stop()
-        if self.chat is None or self.chat.ui_request is None:
+        if (self.chat is None or self.chat.ui_request is None or event.option_list.disabled
+                or event.option_list.highlighted_option is not event.option):
             return
         req = self.chat.ui_request
         self.chat.ui_choice = event.option_index
+        if req.approval:
+            self.query_one(AnswerButton).approval_choice = event.option_index
         self._draw_chat()
-        if not req.approval and event.option_index == len(req.options):
+        if req.approval:
+            self.query_one(AnswerButton).focus()
+        elif event.option_index == len(req.options):
             self.query_one("#ai-question-other", Input).focus()
         else:
             self.action_answer_question()
@@ -3560,25 +3665,43 @@ class AIPanel(Vertical):
     @on(Input.Submitted, "#ai-question-other")
     def _question_other_submitted(self, event: Input.Submitted) -> None:
         event.stop()
+        if event.input.display and not event.input.disabled and event.input.value == event.value:
+            self.action_answer_question()
+
+    @on(AnswerButton.Requested)
+    def _answer_requested(self, event: AnswerButton.Requested) -> None:
+        event.stop()
+        button = self.query_one(AnswerButton)
+        if button.disabled or button.patch is not event.request:
+            return
+        if event.request.approval and event.choice != self.query_one("#ai-question-options", OptionList).highlighted:
+            return
         self.action_answer_question()
 
     def action_answer_question(self) -> None:
-        if self.chat is None or self.chat.ui_request is None:
+        chat = self.chat
+        if chat is None or chat.ui_request is None:
             return
-        req = self.chat.ui_request
+        req = chat.ui_request
+        if (self.query_one(AnswerButton).patch is not req or not self.manager._foreground(chat, self)
+                or chat.target != self.snapshot() or not self.manager._provider_current(chat)):
+            self._draw_chat()
+            return
         other = self.query_one("#ai-question-other", Input)
         if req.method == "input":
-            self.chat.ui_other = other.value
-            self.manager.answer_ui_request(self.chat, other.value)
+            chat.ui_other = other.value
+            self.manager.answer_ui_request(chat, other.value)
             return
         options = self.query_one("#ai-question-options", OptionList)
-        choice = options.highlighted if options.highlighted is not None else self.chat.ui_choice
-        self.chat.ui_choice = choice
+        choice = options.highlighted
+        if choice is None:
+            return
+        chat.ui_choice = choice
         if not req.approval and choice == len(req.options):
-            self.chat.ui_other = other.value
-            self.manager.answer_ui_request(self.chat, other.value, is_other=True)
+            chat.ui_other = other.value
+            self.manager.answer_ui_request(chat, other.value, is_other=True)
         elif 0 <= choice < len(req.options):
-            self.manager.answer_ui_request(self.chat, req.options[choice].value)
+            self.manager.answer_ui_request(chat, req.options[choice].value)
 
     def action_next_control(self) -> None:
         self._focus_control(1)
@@ -3591,6 +3714,7 @@ class AIPanel(Vertical):
         names += ("review-files", "proposal", "apply", "input", "send", "cancel", "evidence", "more", "model-pick",
                   "conversation")
         controls = [self.query_one(f"#ai-{name}") for name in names]
+        controls.append(self.query_one("#conversation-new"))
         controls = [widget for widget in controls if widget.display and not widget.disabled]
         if not controls:
             return
@@ -3602,10 +3726,10 @@ class AIPanel(Vertical):
     def _pressed(self, event: Button.Pressed) -> None:
         actions = {
             "ai-send": self.action_send,
+            "conversation-new": self.action_clear,
             "ai-cancel": self.action_cancel,
             "ai-more": self.action_more,
             "ai-evidence": self.action_evidence,
-            "ai-question-submit": self.action_answer_question,
             "ai-model-pick": self.action_model_pick,
         }
         action = actions.get(event.button.id) if event.button.id is not None else None
@@ -3697,11 +3821,23 @@ class AIPanel(Vertical):
 
     def action_more(self) -> None:
         chat, target = self.chat, self.snapshot()
-        summary = f"{self.query_one('#ai-model-pick', Button).label}\n{self.query_one('#ai-target', Static).content}"
+        summary = f"{self._model_summary}\n{self._context_summary}"
+        if chat and chat.attachment:
+            summary += "\nOnly the reviewed evidence and question."
+        elif not (chat and chat.worker and chat.context and chat.context.advice_only):
+            grants = [name for name, enabled in (
+                ("schema", self.session.ai_allow_schema_refreshes),
+                ("sample rows", self.session.ai_allow_sample_data),
+                ("query history", self.session.chat_history_grant() is not None),
+            ) if enabled]
+            summary += "\nOptional sharing: " + (", ".join(grants) or "off")
 
         def selected(choice: str | None) -> None:
             if (not choice or not self.is_mounted or self.manager.closing
                     or self.chat is not chat or self.snapshot() != target):
+                return
+            if choice == "ai-close-tab" and chat is not None:
+                self.manager.close_tab(chat.id)
                 return
             if choice == "ai-open-model":
                 self.app.action_open_chat_model()
@@ -3712,7 +3848,6 @@ class AIPanel(Vertical):
                 "ai-usage": self.action_usage,
                 "ai-logs": self.action_logs,
                 "ai-history": self.action_history,
-                "ai-clear": self.action_clear,
             }
             actions[choice]()
 
@@ -3733,10 +3868,14 @@ class AIPanel(Vertical):
     def action_settings(self) -> None:
         from .settings import AIProviderScreen
 
-        self.app.push_screen(AIProviderScreen(self.app), lambda _: self.open())
+        self._flush_chat()
+        self.app.push_screen(AIProviderScreen(self.app), lambda _: self.target_changed())
 
     def action_model_pick(self) -> None:
         self.target_changed()
+        if not self.session.ai_providers:
+            self.action_settings()
+            return
         self._capture_input()
         if self.chat is None:
             chat = self.manager.create(self.snapshot(), visible=self.display, placeholder=True)
@@ -3789,7 +3928,7 @@ class AIPanel(Vertical):
 
     def action_send(self) -> None:
         self.target_changed()
-        if self.chat and (self.chat.ui_request or self.busy and self.chat.stage == "post_hooks"):
+        if self.query_one("#ai-send").disabled:
             return
         self._capture_input()
         if self._request_functions():
@@ -3824,7 +3963,8 @@ class AIPanel(Vertical):
             self.manager.cancel(self.chat)
 
     def action_clear(self) -> None:
-        self.new_chat(self._editor_target())
+        if not self.query_one("#conversation-new").disabled:
+            self.new_chat(self._editor_target())
 
     def new_chat(self, target: AITarget, *, draft: str = "") -> None:
         if self.manager.closing or not self._set_visible(True, persist=True):

@@ -92,6 +92,7 @@ class ColumnEdge:
     target_col: str
     transformation: str
     line: int | None
+    operation: str = ''
 
 
 @dataclass(frozen=True, slots=True)
@@ -216,6 +217,7 @@ class LineageGraph:
         fields: dict[str, dict[str, LineageColumn]] = {key: {} for key in resources}
         attached_columns: dict[str, dict[str, tuple[DbtTest, ...]]] = {}
         ambiguous: set[tuple[str, str]] = set()
+        incomplete: set[str] = set()
         line_maps: dict[str, tuple[int, ...] | None] = {}
 
         def source_line(resource: DbtResource, offset: int) -> int | None:
@@ -271,14 +273,16 @@ class LineageGraph:
         for key, result in analyses.items():
             if key not in resources:
                 continue
-            self.limited |= not result.complete or len(result.columns) > _MAX_COLUMNS
+            self.limited |= len(result.columns) > _MAX_COLUMNS
             seen: set[str] = set()
             # Truncation must not hide a second occurrence of a displayed name.
             for item in result.columns:
                 column = item.column
-                self.limited |= getattr(item, 'partial', False)
+                if getattr(item, 'partial', False):
+                    incomplete.add(key)
                 if column.name in seen:
                     ambiguous.add((key, column.name))
+                    incomplete.add(key)
                     previous = fields[key].get(column.name)
                     if previous is not None:
                         declared = next((c.type for c in resources[key].columns if c.name == column.name), '')
@@ -306,6 +310,7 @@ class LineageGraph:
                 for origin in item.origins:
                     source = origin_key(origin.key, origin.relation)
                     if source is None or (source, origin.column) in ambiguous:
+                        incomplete.add(key)
                         continue
                     identity = source, origin.column, key, name
                     if identity in edges:
@@ -320,7 +325,7 @@ class LineageGraph:
                             continue
                         origin_fields[origin.column] = LineageColumn(
                             origin.column, tests=attached_columns[source].get(origin.column, ()))
-                    edges[identity] = ColumnEdge(*identity, item.transformation, fields[key][name].line)
+                    edges[identity] = ColumnEdge(*identity, item.transformation, fields[key][name].line, item.operation)
                 if len(edges) == _MAX_COLUMN_EDGES and self.limited:
                     break
             if len(edges) == _MAX_COLUMN_EDGES and self.limited:
@@ -388,6 +393,9 @@ class LineageGraph:
             if len(test_edges) == _MAX_MODEL_EDGES and self.limited:
                 break
         self.test_edges = tuple(test_edges)
+        # Distinguish a graph-wide budget from a local SQL gap. An unrelated
+        # incomplete projection should not label every value path unresolved.
+        self.truncated = self.limited
         owner_tests: dict[str, list[str]] = defaultdict(list)
         for owner, test in self.test_edges:
             owner_tests[owner].append(test)
@@ -468,7 +476,12 @@ class LineageGraph:
                             'Unresolved or partial column lineage due to dynamic Jinja: '
                             + ', '.join(dynamic_constructs)
                         )
+                    if key in incomplete:
+                        self.limited = True
+                        is_complete = False
+                        reasons.append('Some column outputs or origins are ambiguous or unresolved.')
                     if not analysis.complete:
+                        self.limited = True
                         is_complete = False
                         if coverage_note:
                             reasons.append(coverage_note)

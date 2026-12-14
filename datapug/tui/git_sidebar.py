@@ -14,6 +14,7 @@ from textual.widgets import Button, Input, OptionList, Static
 
 from datapug.dbt import DbtError
 from datapug.dbt_git import (
+    GitChange,
     GitOpResult,
     GitStatus,
     git_commit,
@@ -21,13 +22,11 @@ from datapug.dbt_git import (
     git_push,
     git_stage_all,
     git_stage_path,
-    git_staged_diff,
     git_unstage_all,
     git_unstage_path,
 )
 
-from .dbt import DbtDiffScreen
-from .git_status import _PATH_HINT, _STAGED_TITLE, GitOption, GitPathList, _commit_label, _display, _short_paths
+from .git_status import _PATH_HINT, GitOption, GitPathList, StagedReview, _commit_label, _display, _short_paths, staged_patch
 
 if TYPE_CHECKING:
     from .app import DataPugApp
@@ -101,6 +100,8 @@ class GitSidebar(Vertical):
         yield Static("", id="git-sidebar-result", markup=False)
         with Horizontal(id="git-working-header", classes="git-section"):
             yield Static("", id="git-working-count", markup=False)
+            yield Button("Saved diff", id="review-diff", compact=True,
+                         tooltip="Changes only · index → saved working tree, excluding staged changes and unsaved drafts")
             yield Button("Stage all", id="git-sidebar-add-all", compact=True,
                          tooltip="Stage saved project files only; skip unsaved drafts and private paths")
         yield self.working
@@ -122,7 +123,9 @@ class GitSidebar(Vertical):
 
     def on_resize(self, event: events.Resize) -> None:
         self.set_class(event.size.height < 20, "compact")
+        self.query_one("#review-diff", Button).label = "Diff" if event.size.width < 34 else "Saved diff"
         self.query_one("#git-sidebar-unstage-all", Button).label = "− All" if event.size.width < 38 else "Unstage all"
+        self.query_one("#git-sidebar-unstage-all").display = event.size.width >= 29
 
     def reset(self) -> None:
         self._target = self.status = None
@@ -193,7 +196,8 @@ class GitSidebar(Vertical):
         pull = self.query_one("#git-sidebar-pull", Button)
         push.label = (f"↑ Push ({status.ahead})" if status.ahead else "↑ Push") if status.upstream else "↑ Publish"
         pull.label = f"↓ Pull ({status.behind})" if status.behind else "↓ Pull"
-        push.display = bool(status.remotes and status.head != "(initial)" and (not status.upstream or status.ahead != 0))
+        push.display = bool(status.ref and status.remotes and status.head != "(initial)"
+                            and (not status.upstream or status.ahead != 0))
         pull.display = bool(status.upstream)
         upstream = self.query_one("#git-sidebar-upstream", Static)
         summary = _display(status.upstream or status.remote) or "No remote"
@@ -204,7 +208,7 @@ class GitSidebar(Vertical):
         upstream.update(summary)
         upstream.tooltip = Content(summary)
         pull.disabled = not status.ref or not status.upstream or conflicts or dirty
-        push.disabled = not status.ref or not status.remotes or conflicts or status.head == "(initial)"
+        push.disabled = not push.display or conflicts
         pull.tooltip = Content(f"Fast-forward only · {_display(status.upstream)}" if status.upstream else "No upstream branch")
         push.tooltip = Content(_display(status.upstream or status.remote) or "No remote configured")
         hint.set_class(conflicts or restricted or dirty or not status.ref, "warning")
@@ -256,7 +260,8 @@ class GitSidebar(Vertical):
                 if self._current() and target == self._target:
                     if result.ok and message and self.message.value.strip() == message:
                         self.message.value = ""
-                    notice = result.message
+                    notice = (f"Committed locally · not pushed. {result.message}"
+                              if result.ok and message else result.message)
                     if result.needs_interactive:
                         notice += " Use More… → Terminal."
                     self._notice(notice, error=not result.ok)
@@ -304,7 +309,7 @@ class GitSidebar(Vertical):
         event.stop()
         message = self.message.value.strip()
         if self.status and self._can_commit and message:
-            self._run("Committing staged files…", partial(git_commit, self.ide._dbt_home, self.status, message),
+            self._run("Committing locally…", partial(git_commit, self.ide._dbt_home, self.status, message),
                       message=message, reconcile=True)
 
     @on(OptionList.OptionSelected, "#git-ready")
@@ -320,19 +325,33 @@ class GitSidebar(Vertical):
 
     def _staged_preview(self, path: str | None) -> None:
         status, home = self.status, self.ide._dbt_home
-        if not status or not self._active():
+        selected = self.ready.selected
+        if not status or not self._active() or not selected or not selected.change:
             return
+        origin = selected.change.path
+
+        def reviewed(result: GitChange | str | None) -> None:
+            if not self._active():
+                return
+            if result is None:
+                self.ready.return_to(origin)
+            elif self.status != status:
+                self._notice("Git changed. Review the refreshed list.", error=True)
+            elif result == "message":
+                self.message.focus()
+            elif isinstance(result, GitChange) and status.project_file(result):
+                self.ready.return_to(result.path)
+                self._run("Unstaging…", partial(git_unstage_path, home, status, result.path))
 
         async def preview() -> None:
             try:
-                patch = await asyncio.to_thread(git_staged_diff, home, status, path)
+                patch = await asyncio.to_thread(staged_patch, home, status, path)
             except (DbtError, OSError) as exc:
                 if self._active() and status == self.status:
                     self._notice(str(exc), error=True)
                 return
-            if self._active() and status == self.status:
-                title = f"{_STAGED_TITLE} · {_display(path)}" if path else _STAGED_TITLE
-                self.ide.push_screen(DbtDiffScreen(title, patch))
+            if self._active() and status == self.status and selected == self.ready.selected:
+                self.ide.push_screen(StagedReview(status, path, patch, repository=False), reviewed)
 
         self.run_worker(preview(), group="staged-preview", exclusive=True)
 
@@ -361,7 +380,9 @@ class GitSidebar(Vertical):
     @on(Button.Pressed, "#git-sidebar-push")
     def _push(self) -> None:
         status = self.status
+        if self.query_one("#git-sidebar-push").is_disabled:
+            return
         if status and not status.upstream and len(status.remotes) > 1:
             self._more()  # Explicit remote choice for the first publish.
         elif status:
-            self._run("Pushing…", partial(git_push, self.ide._dbt_home, status))
+            self._run("Pushing…" if status.upstream else "Publishing…", partial(git_push, self.ide._dbt_home, status))

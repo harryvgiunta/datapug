@@ -33,6 +33,16 @@ def page_title(page: dict) -> str:
                                  "Untitled query")
 
 
+class FileTabPath(Static):
+    """Show the basename before giving scarce tab space to a directory."""
+
+    def render(self):
+        path = str(self.content)
+        if self.size.width and Content(path).cell_length > self.size.width:
+            return Content.styled(path.rsplit("/", 1)[-1], "bold")
+        return super().render()
+
+
 class CurrentPageTab(Horizontal):
     def on_click(self, event: events.Click) -> None:
         if event.button == 1:
@@ -165,7 +175,7 @@ class DocumentView(Horizontal):
     DEFAULT_CSS = """
     DocumentView { width: auto; height: 1; margin-right: 1; }
     DocumentView > Static { width: auto; height: 1; margin-right: 1; color: $text-muted; }
-    DocumentView > Button { width: 5; min-width: 0; height: 1; padding: 0; }
+    DocumentView > Button { width: 5; min-width: 0; height: 1; padding: 0; line-pad: initial; }
     """
     BINDINGS = [
         Binding("left", "focus_segment(0)", "Focus first view", show=False),
@@ -192,6 +202,9 @@ class DocumentView(Horizontal):
             for name, button in self._views.items():
                 button.display = name in self._pair
                 button.set_class(name == view, "selected")
+                if name in {"sql", "dbt"}:
+                    label = "SQL" if name == "sql" else "dbt"
+                    button.label = f"›{label}" if name == view else label
 
     def action_focus_segment(self, index: int) -> None:
         self._views[self._pair[index]].focus()

@@ -4,7 +4,9 @@ from __future__ import annotations
 import asyncio
 from collections.abc import Callable
 from dataclasses import dataclass, field, replace
+import os
 from pathlib import Path
+import re
 from time import time
 from typing import TYPE_CHECKING
 from uuid import uuid4
@@ -13,13 +15,15 @@ from datapug.dbt_run_status import RunFailureItem, RunFixRequest, is_failed_node
 from datapug.command_runner import CommandResult, CommandRunnerError, CommandSpec, FingerprintDiff, run_command_streaming
 from datapug.dbt import DbtError
 from datapug.dbt_files import DbtFiles, file_revision
-from datapug.dbt_investigation import verify_inputs, verify_target
-from datapug.dbt_profiles import DbtTarget, route_fingerprint
+from datapug.dbt_investigation import guarded_query, verify_inputs, verify_target
+from datapug.dbt_profiles import DbtTarget, postgres_route, route_fingerprint, verify_postgres_route
 from datapug.dbt_run import (
     DBT_STARTUP_MESSAGES,
     DbtNodeResult,
     DbtNodeUpdate,
     DbtRun,
+    DbtRunResult,
+    prepare_dbt_run,
     read_run_artifact_details,
 )
 from datapug.run_history import MAX_NODES, MAX_RECORDS, RunHistory, RunNode, RunRecord
@@ -33,10 +37,34 @@ if TYPE_CHECKING:
 class _Actions:
     plan: DbtRun | None
     current: Callable[[], bool]
-    rerun: Callable[[], None]
+    rerun: Callable[[], None] | None
     evidence: dict[str, DbtNodeResult]
     nodes: dict[str, DbtNodeResult] = field(default_factory=dict)
     error_detail: str = ""
+
+
+@dataclass(frozen=True, repr=False)
+class _Held:
+    """No execution plan, SQL, variables, credentials or connection survives the visit."""
+    record: RunRecord
+    capture: CapturedEvidence
+    model_id: str
+    model_path: str
+    test_path: str
+    test_revision: str
+
+    def passed(self, plan: DbtRun, result: DbtRunResult) -> bool:
+        nodes = {n.unique_id: n for n in result.nodes}
+        model = nodes.get(self.model_id)
+        test = nodes.get(self.capture.node_id)
+        return bool(plan.verb == 'build' and plan.model_inputs == ((self.model_path, plan.source_revision),)
+                    and plan.selected_ids == (self.model_id, self.capture.node_id)
+                    and not result.exit_code and result.artifact_revision and result.invocation_id
+                    and result.invocation_id != self.record.invocation_id and result.invocation_route and plan.target
+                    and route_fingerprint(plan.target, result.invocation_route) == self.record.route_digest
+                    and len(result.nodes) == 2 and model and test and model.status == 'success' and test.status == 'pass'
+                    and model.path == self.model_path and model.source_revision == plan.source_revision
+                    and test.path == self.test_path and test.source_revision == self.test_revision)
 
 
 class WorkspaceRuns:
@@ -51,7 +79,7 @@ class WorkspaceRuns:
         self._task: asyncio.Task | None = None
         self._started = self._cancelling = False
         self._generation = 0
-        self._capture: tuple[RunRecord, CapturedEvidence] | None = None
+        self._capture: _Held | None = None
 
     def _context(self) -> tuple[str, str]:
         s = self.ide.session
@@ -119,7 +147,8 @@ class WorkspaceRuns:
             self.ide.runs_panel.show_runs(self._records)
 
     def start(self, prepare: Callable[[str], DbtRun], *, label: str, vars_override: str,
-              file_guard: Callable[[], bool] | None, expected: DbtRun | None, once: DbtTarget | None = None) -> str | None:
+              file_guard: Callable[[], bool] | None, expected: DbtRun | None, once: DbtTarget | None = None,
+              verification: _Held | None = None) -> str | None:
         app = self.ide
         app.show_runs()
         if self.busy:
@@ -196,18 +225,33 @@ class WorkspaceRuns:
                                     file_guard=file_guard, once=once)
 
                 # A cancelled invocation can be repeated, but never replay a serialized command.
-                actions = _Actions(plan, current, rerun, {})
+                actions = _Actions(plan, current, None if verification else rerun, {})
                 self._actions[record.id] = actions
                 if len(self._actions) > 8:
                     del self._actions[next(iter(self._actions))]
                 if self._here(record):
                     app.runs_panel.show_runs(self._records)
-                result = await app.session.with_dbt_password(plan).execute(message, node_progress=node_update)
+                execution = app.session.with_dbt_password(plan)
+                if verification:
+                    def guarded() -> None:
+                        if plan.dispatch_guard:
+                            plan.dispatch_guard()
+                        if not current() or not file_guard or not file_guard():
+                            raise DbtError('Verification context changed. Review the fresh build again.')
+                        app.session.check_dbt_dispatch(plan.target)
+                    execution = replace(execution, dispatch_guard=guarded)
+                result = await execution.execute(message, node_progress=node_update)
                 record.invocation_id = result.invocation_id
                 if plan.target is not None and result.invocation_route is not None:
                     record.route_digest = route_fingerprint(plan.target, result.invocation_route)
                 record.exit_code = result.exit_code
                 record.status = "success" if result.exit_code == 0 else "failed"
+                if verification:
+                    if current() and file_guard and file_guard() and verification.passed(plan, result):
+                        message('Verified: required test passed on the reviewed revision.')
+                    else:
+                        record.status = 'failed'
+                        message('Not verified: no matching build and required test pass on this revision.')
                 if result.nodes:
                     record.reported_rows = None  # Reconcile from the verified results, including undisplayed nodes.
                 for row in result.nodes:
@@ -262,7 +306,11 @@ class WorkspaceRuns:
                     del self._records[MAX_RECORDS:]
                     app.runs_panel.show_runs(self._records)
                     app.refresh_model_badges()
-                    app._set_status(warning or f"{record.label} · {record.status}")
+                    status = f"{record.label} · {record.status}"
+                    if verification:
+                        status = ('Verified · required test passed on reviewed revision' if record.status == 'success'
+                                  else 'Not verified · check the required test and revision in Runs')
+                    app._set_status(warning or status)
                     if current() and target is not None and target.adapter == "sqlite":
                         # Even failed/cancelled builds may have committed earlier models.
                         app._refresh_dbt_destination()
@@ -426,15 +474,42 @@ class WorkspaceRuns:
 
     def can_repeat(self, run_id: str) -> bool:
         action = self._actions.get(run_id)
-        return bool(not self.busy and action and action.current())
+        return bool(not self.busy and action and action.rerun and action.current())
 
     def rerun(self, run_id: str) -> None:
-        if self.can_repeat(run_id):
-            self._actions[run_id].rerun()
+        if self.can_repeat(run_id) and (repeat := self._actions[run_id].rerun):
+            repeat()
 
     def can_investigate(self, run_id: str, node_id: str) -> bool:
         action = self._actions.get(run_id)
         return bool(action and node_id in action.evidence and action.current())
+
+    def investigation_unavailable(self, run_id: str, node_id: str) -> str:
+        """No dbt or database calls: check the selected live report and local PG identity."""
+        record = self.run_record(run_id)
+        action = self._actions.get(run_id)
+        if (not record or not action or not action.plan or not self.can_investigate(run_id, node_id)
+                or node_id not in record.nodes):
+            return 'No live evidence. Use Context / Log… to revalidate this test.'
+        evidence = action.evidence[node_id].evidence
+        plan = action.plan
+        if not evidence or evidence.invocation != record.invocation_id or plan.target != self.ide._destination_target:
+            return 'The selected test or target has changed.'
+        if self.busy or self.ide.session.busy:
+            return 'Wait for the active operation to finish.'
+        source = self.ide.session.source
+        try:
+            verify_target(plan, evidence, source, source.con)
+            verify_inputs(plan, evidence)
+            if not evidence.relation or not evidence.route or evidence.relation[0] != evidence.route.database:
+                if not evidence.sql:
+                    return 'No verified stored table or test SELECT for this failure.'
+                guarded_query(evidence.sql)
+        except DbtError as exc:
+            return str(exc)
+        except OSError:
+            return 'Cannot verify local project files.'
+        return ''
 
     def test_query_sql(self, run_id: str, node_id: str) -> str:
         """Return the compiled/executed SQL query for a test node if verified for this run."""
@@ -569,17 +644,79 @@ class WorkspaceRuns:
             return ''
         rule = {'unique': 'Expected unique values', 'not_null': 'Expected non-null values',
                 'relationships': 'Expected matching keys', 'accepted_values': 'Expected allowed values'}
-        metric = f'Reported: {evidence.failures} · ' if evidence.failures is not None else ''
-        return metric + rule.get(evidence.kind, 'Data test')
+        count = evidence.failures
+        metric = f"\n{count:,} reported failure{'s' if count != 1 else ''}" if count is not None else ''
+        return rule.get(evidence.kind, 'Data test') + metric
 
     def has_capture(self, run_id: str, node_id: str) -> bool:
-        return bool(self._capture and self._capture[0] is self.run_record(run_id)
-                    and self._capture[1].node_id == node_id)
+        return bool(self._capture and self._capture.record is self.run_record(run_id)
+                    and self._capture.capture.node_id == node_id)
 
     def return_to_evidence(self, run_id: str, node_id: str) -> None:
         if self._capture and self.has_capture(run_id, node_id):
             from .dbt_investigation import CapturedEvidenceScreen
-            self.ide.push_screen(CapturedEvidenceScreen(self._capture[1]))
+            self.ide.push_screen(CapturedEvidenceScreen(self._capture.capture))
+
+    def review_verification(self, run_id: str, node_id: str) -> None:
+        """Start from the saved repair, never from a serialized or stale run command."""
+        from .dbt_investigation import VerifyRepairScreen
+
+        app, held = self.ide, self._capture
+        if not held or not self.has_capture(run_id, node_id) or not app._dbt_action_allowed('Review fresh build'):
+            return
+        session, home = app.session, held.record.project
+        source, connection = session.source, session.source.con
+        settings, runtime = session.dbt_target_settings(home), session.dbt_runtime_path
+        target = app._destination_target
+        route = postgres_route(target, os.environ) if target else None
+        if not target or not route or route_fingerprint(target, route) != held.record.route_digest:
+            app._set_status('Restore the investigated PostgreSQL target before reviewing this build.')
+            return
+
+        def guard(plan: DbtRun) -> None:
+            if (self._capture is not held or self.run_record(run_id) is not held.record
+                    or session.source is not source or app._destination_target != target or plan.target != target
+                    or (settings, runtime) != (session.dbt_target_settings(home), session.dbt_runtime_path)):
+                raise DbtError('Workspace or target changed. Review verification again.')
+            verify_postgres_route(target, route, source, connection)
+            session.check_dbt_dispatch(target)
+            for _, link, draft in app._dbt_page_drafts(home):
+                if draft.dirty or (link['path'] == held.model_path and link['revision'] != plan.source_revision):
+                    raise DbtError('Save the project drafts and resolve model conflicts before verification.')
+
+        def prepare(values: str) -> DbtRun:
+            project = DbtFiles(home)
+            if not held.test_revision or project.read(held.test_path).revision != held.test_revision:
+                raise DbtError('The required test file changed. Review the definition before a new investigation.')
+            revision = project.read(held.model_path).revision
+            model = prepare_dbt_run(home, held.model_path, revision, settings, 'build', runtime_path=runtime,
+                                    vars_override=values, indirect_selection='empty')
+            # Only literal selectors. dbt ls must still return exactly these two IDs before approval.
+            name = node_id.removeprefix(f'test.{model.package}.')
+            if held.test_path.lower().endswith(('.yml', '.yaml')):
+                name = name.rpartition('.')[0] or name
+            if not re.fullmatch(r'[A-Za-z0-9_][A-Za-z0-9_.-]*', name) or not re.fullmatch(
+                    r'[A-Za-z0-9_./-]+', held.test_path):
+                raise DbtError('Cannot safely select this exact test. No build started.')
+            test = f'package:{model.package},path:{held.test_path},fqn:{name},resource_type:test'
+            return replace(model, selector=f'{model.selector},resource_type:model {test}',
+                           model_inputs=((held.model_path, revision),),
+                           selected_ids=(held.model_id, node_id)).with_review_inputs()
+
+        def approved(reviewed: DbtRun | None) -> None:
+            if reviewed is None or not app._dbt_action_allowed('Verify repair'):
+                return
+
+            def current() -> bool:
+                guard(reviewed)
+                return True
+
+            self.start(prepare, label='Build model', vars_override=reviewed.vars_override,
+                       file_guard=current, expected=reviewed, verification=held)
+
+        destination = f'{target.profile}/{target.name} · {route.user}@{route.host}:{route.port} · {route.database}/{route.schema}'
+        app.push_screen(VerifyRepairScreen(held.model_path, node_id, destination, prepare, guard,
+                                           session.with_dbt_password), approved)
 
     def _open_model(self, record: RunRecord, run: DbtRun, node: DbtNodeResult, current: Callable[[], bool],
                     connection: object, visit: ModelVisit) -> None:
@@ -590,7 +727,7 @@ class WorkspaceRuns:
                 or evidence is None or evidence.invocation != record.invocation_id or model not in evidence.models):
             return
         # Only the bounded observations survive navigation. Never keep the screen, revalidated plan or guard.
-        self._capture = record, capture
+        self._capture = _Held(record, capture, model.resource, model.path, evidence.path, evidence.revision)
         app.action_runs()
         app.runs_panel.select_run_node(record.id, node.unique_id)
         home = record.project
@@ -612,7 +749,7 @@ class WorkspaceRuns:
             if app.workspace_layout.compact:
                 app.hide_runs()
             where = f'{model.path}:{row + 1}' if row is not None else f'{model.path} (file only)'
-            app._set_status(f'{where} · Alt+3 → Return to evidence')
+            app._set_status(f'{where} · Alt+3 → Return to evidence or Review fresh build…')
 
     def investigate(self, run_id: str, node_id: str) -> None:
         if self.can_investigate(run_id, node_id):

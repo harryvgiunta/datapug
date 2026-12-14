@@ -27,6 +27,7 @@ def visible_lines(listing, option):
 async def click_cell(pilot, listing, line, column):
     area = listing.scrollable_content_region
     assert await pilot.click(listing, offset=(area.x - listing.region.x + column, area.y - listing.region.y + line))
+    await pilot.pause()
 
 
 def actions(listing):
@@ -39,6 +40,7 @@ async def click_action(pilot, listing, label):
         text = bar.render_line(y).text
         if label in text:
             assert await pilot.click(bar, offset=(text.index(label), y))
+            await pilot.pause()  # A function repair runs after the modal dismisses.
             return
     raise AssertionError(f'{label} is not visible in {bar.content}')
 
@@ -77,6 +79,12 @@ async def test_wrapped_row_label_and_fix_use_clicked_problem(tmp_path, monkeypat
             return listing
 
         listing = await open_first()
+        # Navigating the toolbar must not grant its focused button an edit or provider shortcut.
+        await pilot.press('shift+tab')
+        assert not listing.has_focus and 'Shift+F' not in str(actions(listing).content)
+        await pilot.press('f', 'shift+f')
+        assert editor.text == sql and not calls
+        listing.focus()
         listing.styles.width = 24  # Force wrapping even with the new short label.
         await pilot.pause()
         lines = visible_lines(listing, 1)
@@ -165,6 +173,7 @@ async def test_project_page_fix_shortcut_clean_rows_and_republication(tmp_path, 
         assert listing.has_focus and not actions(listing).display and len(calls) == 2 and not advice
         await pilot.press('down')
         assert 'Not analyzed: excluded by tool' in str(listing.highlighted_option.prompt)
+        assert 'Advice only' in str(actions(listing).content)
         await click_action(pilot, listing, 'Ask AI')
         assert len(advice) == 1 and 'excluded by tool' in advice[0] and app._dbt_file['path'] == path
         listing.focus()

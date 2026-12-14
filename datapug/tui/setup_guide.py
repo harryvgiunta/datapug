@@ -142,6 +142,9 @@ class SetupGuide(ModalScreen[str]):
         width: 88; max-width: 100%; height: 25; max-height: 100%;
         border: solid $border-blurred; background: $background; color: $foreground;
     }
+    SetupGuide.welcome #guide-panel { width: 64; height: 20; }
+    SetupGuide.welcome.compact #guide-panel { height: 14; }
+    SetupGuide.welcome #guide-parquet { margin-bottom: 0; }
     SetupGuide #guide-heading, SetupGuide #guide-nav {
         height: auto; padding: 0 1; background: $panel;
     }
@@ -161,7 +164,8 @@ class SetupGuide(ModalScreen[str]):
         width: 100%; min-width: 0; padding: 0 1; margin-bottom: 1;
         content-align: left middle; text-align: left;
     }
-    SetupGuide #guide-try { margin-bottom: 0; }
+    SetupGuide #guide-try, SetupGuide #guide-project { margin-bottom: 0; }
+    SetupGuide.welcome #guide-project { margin-bottom: 1; }
     SetupGuide #guide-try-note { color: $text-muted; margin: 0 0 1 1; }
     SetupGuide #guide-description { color: $text-muted; margin-top: 1; }
     SetupGuide #guide-state { margin-top: 1; padding: 0 1; background: $surface; }
@@ -173,7 +177,7 @@ class SetupGuide(ModalScreen[str]):
     SetupGuide #guide-dbt-choice { height: auto; margin-bottom: 1; align-vertical: middle; }
     SetupGuide #guide-dbt-choice Static { width: auto; margin-right: 1; }
     SetupGuide.compact #guide-body { padding: 0 1; }
-    SetupGuide.compact .guide-action { margin-bottom: 0; }
+    SetupGuide.compact .guide-action, SetupGuide.welcome.compact #guide-project { margin-bottom: 0; }
     SetupGuide.compact #guide-try-note { margin-bottom: 0; }
     SetupGuide.compact #guide-sample-heading { margin-top: 0; }
     """
@@ -291,6 +295,7 @@ class SetupGuide(ModalScreen[str]):
         session = self.ide.session
         title, actions = ("What would you like to do?", _CONNECTIONS) if self.welcome else _STEPS[step]
         project_only = session.source_key().startswith("dbt:")
+        self.set_class(self.welcome, "welcome")
         self.query_one("#guide-session", Static).update("Welcome" if self.welcome else "Setup guide")
         progress = self.query_one("#guide-progress", Static)
         progress.display = not self.welcome
@@ -299,8 +304,8 @@ class SetupGuide(ModalScreen[str]):
         trial_note = self.query_one("#guide-try-note", Static)
         trial_note.display = step == 0
         if step == 0:
-            trial_note.update("Download a local SQLite dbt project with Pagila DVD rentals. No Docker or login."
-                              if self.welcome else "Local SQLite example · no login")
+            trial_note.update("Download Pagila · SQLite dbt\nNo Docker or database login." if self.welcome else
+                              "Pagila · SQLite dbt · No login")
         self.query_one("#guide-source-heading").display = step == 0 and not self.welcome
         self.query_one("#guide-sample-heading").display = step == 0 and not self.welcome
         self.query_one("#guide-body").can_focus = step == len(_STEPS) - 1
@@ -337,9 +342,7 @@ class SetupGuide(ModalScreen[str]):
         summary.update(state)
         visible = {f"guide-{action}" for action, _ in actions}
         if step == 0:
-            visible.add("guide-try")
-        if self.welcome:
-            visible.add("guide-project")
+            visible.update(("guide-try", "guide-project"))
         if "guide-existing-source" in visible and not session.setup_source_options():
             visible.remove("guide-existing-source")
         for button in self.query(".guide-action").results(Button):

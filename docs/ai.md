@@ -38,7 +38,7 @@ Missing or incompatible `omp` disables OMP agent chat only—native SQL, dbt run
 
 ## Ask about a page, dbt project, or local function
 
-1. Open a SQL query, dbt model, or local function draft and press **Ctrl+J** (or **Ask AI**). Check the model, provider, attached context and execution tier above the transcript. **More → Settings** opens provider setup. Offline/disconnected authoring works without a live database; unknown schema remains explicitly unknown.
+1. Open a SQL query, dbt model, or local function draft and press **Ctrl+J** (or **Ask AI**). Check the model, provider, attached context and execution tier above the transcript. **More** shows the full path, provider and optional sharing permissions. Without a provider, choose **Set up AI…** or **More → Settings**. Saving a provider doesn't send the draft. **Esc** leaves setup; **Esc** in chat returns to editing. No live database is needed to draft SQL.
 2. Press **Enter** to send, **Shift+Enter** for a new line. During a turn, **Steer** interrupts it with your follow-up. **Cancel** stops work without undoing earlier actions. If you cancel a follow-up, the previous proposal returns for review, not automatic approval. Answer clarification or approval prompts in place of the composer. Use **Attach** in a dbt project to review evidence before sharing it instead of normal chat context.
 3. Under **Review proposed files**, choose a file to inspect its edits. **Not written** refers to the remaining proposal, not earlier writes. Apply individual edits in the editor or use the scoped **Apply** in chat for the remaining bundle. Query drafts are separate from project files. Applying does not run the proposed SQL. If authorized dbt hooks are shown, the final Apply can run them in the listed order, including after auto-apply. Trusted host commands can change files independently of Apply.
 4. When Git is unavailable for ShadowGit AI Review, DataPug captures an atomic pre-write **PublicationJournal** before writing host files (refusing publication if rollback capture fails), so AI edits can be rolled back without clobbering later manual user edits.
@@ -53,7 +53,7 @@ If a file changes outside DataPug during AI Review, reverting an edit or a group
 
 When the assistant needs clarification or permission (for example, saving a local function or running a dbt command), DataPug renders the RPC `select`, `input`, `confirm`, or multi-field `form` request natively:
 
-- `approval:true` dialogs never allow a free-text `Other` bypass.
+- For a clarification, choose an answer with the arrows and **Enter**, or choose **Other** to type one. For approval, select a listed choice, then activate **Confirm choice**. Choosing an option alone doesn't approve it. **Cancel** stops the turn. There is no free-text approval.
 - `secret:true` inputs mask typed characters and exclude them from chat transcripts.
 - Unsupported UI requests auto-cancel safely so a session never hangs.
 
@@ -98,6 +98,6 @@ Small single-shot utilities bypass OMP and use DataPug's minimal stateless HTTP 
 
 Select the model above the conversation or choose **More → Effort** to override the provider/model or unified reasoning effort (`off`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`, `auto`) for subsequent turns in that conversation. Switching providers uses the selected provider’s endpoint and credentials even when both providers offer the same model ID.
 
-Use **+** to start a new chat. **More** also opens **History**, **Usage**, **Logs**, and **Open dbt model as context** when a project is available. Tab to **More** and press **Enter**, then use the arrow keys and **Enter** to choose, or **Esc** to go back.
+Use **+** or **Ctrl+N** in chat to start another conversation. Tabs appear when there is another conversation to switch to. **More** opens **History**, **Usage**, **Logs**, **Close chat** and, in an idle project chat, **Open dbt model as context**. Tab to **More** and press **Enter**, then use the arrow keys and **Enter** to choose, or **Esc** to go back.
 
 Closing a tab keeps its draft and transcript; permanently deleting a chat removes its persisted transcript, OMP session artifacts, and overlay checkpoints. Startup restores interrupted tasks as interrupted and never auto-resumes provider or SQL requests.

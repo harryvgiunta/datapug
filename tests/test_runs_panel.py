@@ -97,6 +97,10 @@ def test_click_selects_ctrl_click_opens_hit_row_and_enter_opens_selection():
             hit = _cell(app, listing, test)
             assert await pilot.click(listing, offset=hit)
             assert listing.highlighted_option.id == test.unique_id and not app.opened
+            painted = '\n'.join(strip.text for strip in app.screen._compositor.render_strips())
+            assert painted.count('orders_key') == painted.count('models/schema.yml:13') == 1
+            assert painted.count('[bold]the key[/]') == 1
+            assert 'Investigate failing keys' in painted and 'No database read yet' in painted
             assert await pilot.click('#runs-investigate')
             assert app.commands == [('investigate', record.id, test.unique_id)]
             assert await pilot.click(listing, offset=_cell(app, listing, model), control=True)

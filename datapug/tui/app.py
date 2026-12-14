@@ -9,6 +9,7 @@ import asyncio
 import json
 import os
 from time import monotonic
+from collections import Counter
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from contextlib import AbstractContextManager
 from copy import deepcopy
@@ -126,13 +127,13 @@ from .pending_edits import ApplyFileButton, FileReviewBar, PendingEdits
 from .change_review import ChangeReview
 from .palette import CommandPalette, CompletionTextArea, EditorPane
 from .problems import ProblemsDock
-from .query_activity import ActivityOutput, OrbitMark, QueryRunButton, QueryStatus
+from .query_activity import ActivityOutput, OrbitMark, QueryStatus
 from .query_runner import QueryCompleted, QueryFailed, QueryNotStarted, QueryResult, QueryRunner
 from .workspace_runs import WorkspaceRuns
 from .query_editor import QueryTextArea
 from .query_toolbar import (DBT_TARGET_BINDING, MODEL_COMMANDS, MODEL_MODES, PROJECT_MODES, QueryActions, QueryToolbar,
                             RunActions, RunSplitButton, WorkspaceSelectOverlay, execution_destinations, shortcut)
-from .page_details import CopyPageScreen, CurrentPageTab, DocumentView, GitDiffToggle, PageDetails, PinnedPageTabs, page_title
+from .page_details import CopyPageScreen, CurrentPageTab, DocumentView, FileTabPath, GitDiffToggle, PageDetails, PinnedPageTabs, page_title
 from .results import PlanTree, ResultsTable
 from .runs import RunsPanel
 from .session import ConnectionEditError, DbtProjectConfig, ExplainQueryError, RunOutcome, Session, project_bookmark
@@ -144,7 +145,7 @@ from .yaml_form import YamlForm
 from .splash import PugSplash
 
 
-_EMPTY_RESULTS = "No query results"
+_EMPTY_RESULTS = "No query results · Run SQL to see rows"
 T = TypeVar("T")
 
 
@@ -257,7 +258,8 @@ class IdeScreen(Screen):
 
     def _in_header(self) -> bool:
         return (self.app.query_one(QueryToolbar).has_focus_within or self.app.query_one("#document-header").has_focus_within
-                or self.app.query_one(AssistantSlot).has_focus_within)
+                or self.app.query_one(AssistantSlot).has_focus_within
+                or (self.focused is not None and any(isinstance(parent, ProblemsDock) for parent in self.focused.ancestors)))
 
     def action_dismiss_transient(self) -> None:
         lineage = self._ide.lineage
@@ -307,9 +309,17 @@ class OutputControls(Horizontal):
         title = self.query_one(ActivityOutput)
         grip = self.query_one("#output-splitter-grip")
         actions = self.query_one("#results-actions")
-        buttons = 4  # Hide output
+        width = self.size.width
+        wide = width >= 76
+        close = self.query_one("#output-close", Button)
+        close.label = "Hide output" if wide else "Hide"
+        buttons = close.label.cell_length + 1
+        close.styles.width = buttons
         copy = self.query_one("#results-copy", Button)
-        copy.label = "Copy" if self.size.width < 36 else self.copy_label
+        copy.label = "Copy" if width < 42 else self.copy_label
+        pin = self.query_one("#results-pin", Button)
+        pin.label = "Unpin" if pin.has_class("pinned") else "Keep snapshot" if wide else "Keep"
+        self.query_one("#results-close", Button).label = "Close tab" if wide else "Tab ×"
         if actions.display:
             for button in actions.query(Button):
                 if button.display:
@@ -320,6 +330,7 @@ class OutputControls(Horizontal):
         available = self.size.width - buttons
         grip.display = available > 1
         title.display = available >= 8
+        title.styles.width = "auto" if title._started is not None else Content(str(title.content)).cell_length + 2
         title.styles.max_width = max(0, available - 4)  # three grip cells and its margin
 
 
@@ -744,7 +755,7 @@ class DataPugApp(App):
                         yield OrbitMark("▤", id="file-mark")
                         yield Static("Untitled query", id="page-title", markup=False)
                         with Horizontal(id="dbt-file-bar"):
-                            yield Static("", id="dbt-file-path", markup=False)
+                            yield FileTabPath("", id="dbt-file-path", markup=False)
                             yield Static("", id="dbt-file-state", markup=False)
                         yield Button("×", id="dbt-close-file", compact=True,
                                      tooltip=binding_tooltip(EditorSlot.BINDINGS, "app.close_dbt_file",
@@ -753,8 +764,13 @@ class DataPugApp(App):
                     yield Button("Lineage", id="lineage-tab-open", compact=True,
                                  tooltip=binding_tooltip(self.BINDINGS, "lineage_graph"))
                     yield Button("×", id="lineage-tab-close", compact=True, tooltip="Close Lineage tab")
-                yield Button("+", id="tab-new", name="New Query Page", compact=True,
+                yield Button("+ Query", id="tab-new", name="New Query Page", compact=True,
                              tooltip=binding_tooltip(self.BINDINGS, "new_query", description="New Query Page"))
+                with Horizontal(id="workspace-links"):
+                    for key, name, action in (("lineage", "Lineage", "lineage_graph"), ("runs", "Runs", "runs"),
+                                              ("ai", "AI", "conversations")):
+                        yield Button(name, id=f"nav-{key}", compact=True, tooltip=binding_tooltip(self.BINDINGS, action))
+                    yield Button("Git", id="nav-git", compact=True, tooltip="Review changes and staged files")
             yield Static("Function editor", id="function-heading")
             yield Button("◨", id="show-sidebar", name="Open right sidebar", classes="pane-opener",
                          compact=True, tooltip="Open right sidebar")
@@ -776,7 +792,7 @@ class DataPugApp(App):
                             yield Input(placeholder="Search pages…", id="page-search", compact=True)
                             yield Button("⋯", id="page-more", compact=True, tooltip="Page actions")
                         yield DeleteOptionList(id="pages-list", markup=False)
-                        yield Static("↑/↓ select · Enter open · Delete remove", id="pages-hint", markup=False)
+                        yield Static("Enter open · Delete remove", id="pages-hint", markup=False)
                     with TabPane("Functions", id="tab-functions"):
                         yield FnExplorer(id="fn-list-pane")
                     with TabPane("dbt", id="tab-dbt"):
@@ -797,7 +813,6 @@ class DataPugApp(App):
                             with QueryToolbar(id="query-toolbar"):
                                 with Horizontal(id="run-tools"):
                                     yield RunSplitButton(binding_tooltip(self.BINDINGS, "run_choices"))
-                                    yield Static("", id="dbt-destination", markup=False)
                                 with Horizontal(id="query-tools"):
                                     with Horizontal(id="document-tools"):
                                         yield DocumentView()
@@ -808,11 +823,11 @@ class DataPugApp(App):
                                                                         description="Hide inline Git diff"),
                                         )
                                     with Horizontal(id="editor-actions"):
-                                        yield Button("⌕", id="open-find", name="Find / Replace", compact=True,
+                                        yield Button("Find", id="open-find", name="Find / Replace", compact=True,
                                                      tooltip=binding_tooltip(self.BINDINGS, "find_sql"))
-                                        yield Button("¶", id="format-query", name="Format", compact=True,
+                                        yield Button("Format", id="format-query", name="Format", compact=True,
                                                      tooltip=binding_tooltip(self.BINDINGS, "format_sql") + " · Selection or whole draft")
-                                        actions = Button("☰", id="query-actions", name="Actions", compact=True,
+                                        actions = Button("Actions", id="query-actions", name="Actions", compact=True,
                                                          tooltip=binding_tooltip(self.BINDINGS, "query_actions"))
                                         actions.active_effect_duration = 0
                                         yield actions
@@ -852,7 +867,8 @@ class DataPugApp(App):
                     yield Button("Jump to error", id="query-jump", compact=True, variant="warning")
                     yield Button("Focus", id="compact-focus", compact=True, tooltip="Toggle editor-only view")
                     yield Button("", id="compact-surface", compact=True)
-                    yield Static("", id="run-key-hint", markup=False)
+                    yield Button("", id="compact-explorer", compact=True)
+                    yield Button("", id="compact-runs", compact=True)
                     yield Static("", id="alias-origin", markup=False)
                     yield CursorPosition("", id="cursor-position", markup=False)
                 with PaneSplitter("#editor-slot", "height", "editor", min_size=6,
@@ -871,7 +887,7 @@ class DataPugApp(App):
                                          tooltip=binding_tooltip(ResultsTable.BINDINGS, "copy_selection", context="Results table focused"))
                             yield Button("Pin", id="results-pin", compact=True,
                                          tooltip="Keep this result across runs")
-                            yield Button("Export", id="results-export", compact=True,
+                            yield Button("CSV…", id="results-export", compact=True,
                                          tooltip="Export this result to CSV")
                             yield Button("Tab ×", id="results-close", compact=True,
                                          tooltip=binding_tooltip(self.BINDINGS, "close_result_tab", context="Results focused"))
@@ -915,6 +931,7 @@ class DataPugApp(App):
                     self._return_from_ai, reveal=self._reveal_ai_chat, review=self.pending_edits, id="workspace-ai",
                 )
                 yield RunsPanel(self, id="runs-panel")
+        yield Static("", id="run-key-hint", markup=False)
         yield Static("", id="compact-dbt-target", markup=False)
         yield Static("", id="native-destination", markup=False)
         with Horizontal(id="footer"):
@@ -1251,14 +1268,6 @@ class DataPugApp(App):
                             active_view="function" if self.function_mode else "workspace",
                             **self._workspace_snapshot)
 
-    def _page_label(self, title: str, source: str, marker: str, width: int) -> Text:
-        """A page row: exactly two lines, each cut to the explorer's width."""
-        first = Text(f"{marker}{' '.join(title.split())}")
-        first.truncate(width, overflow="ellipsis")
-        second = Text(f"  {' '.join(source.split())}", style="dim")
-        second.truncate(width, overflow="ellipsis")
-        return Text("\n").join((first, second))
-
     def _refresh_pages(self) -> None:
         # Textual stops the app before pruning widgets, but draft timers and
         # unmount handlers can still save while only part of the header exists.
@@ -1269,11 +1278,14 @@ class DataPugApp(App):
         search = self.query_one("#page-search", Input).value.casefold().strip()
         pages = [page for page in self.session.workspace["pages"] if page["source"] == self._workspace_key]
         query = self._workspace_query
+        self.workspace_layout.sync_tab_alignment()
         self.query_one(PinnedPageTabs).sync(pages, self._document_identity,
                                             open_pages=self._open_pages,
                                             running=(query.page, query.started) if query else None)
-        self.query_one("#run-query", QueryRunButton).set_activity(
-            query.started if query and query.page == self._document_identity else None)
+        split = self.query_one(RunSplitButton)
+        started = query.started if query and query.page == self._document_identity else None
+        split.sql.set_activity(started if split.sql.display else None)
+        split.main.set_activity(started if not split.sql.display else None)
         active = next((page for page in pages if page["id"] == self._document_identity), {})
         tab = self.query_one("#active-page-tab")
         heading = self.query_one("#page-title", Static)
@@ -1287,8 +1299,7 @@ class DataPugApp(App):
                 page["title"], page.get("description", ""), page["document"], page.get("dbt_file", {}).get("path", "")))]
         rows = tuple((page["id"], page["title"], page.get("description", ""),
                       page["document"], page["source"], page.get("dbt_file")) for page in pages)
-        # Options wrap by default, so a long title silently becomes a 4-line
-        # row; the label is cut to the listing's own content width instead.
+        # Keep each page in one row, without wrapping the next page off screen.
         # A hidden tab has no layout of its own: build with a floor and rebuild
         # for real when the tab activates (`_explorer_tab_changed`).
         width = max(8, listing.content_size.width - listing.styles.gutter.width
@@ -1302,12 +1313,16 @@ class DataPugApp(App):
         highlighted_id = (listing.get_option_at_index(highlighted).id
                           if highlighted is not None and listing.option_count else None)
         listing.clear_options()
-        for page in pages:
+        names = [Path(page_title(page)).name if page.get("dbt_file") else page_title(page) for page in pages]
+        counts = Counter(names)
+        for page, name in zip(pages, names):
             link = page.get("dbt_file")
-            marker = "• " if page["id"] == self._document_identity else ""
-            label = (f"dbt{' draft' if not self.session.dbt_enabled else ''} · {Path(link['project_dir']).name}"
-                     if link else page["source"])
-            listing.add_option(Option(self._page_label(page_title(page), label, marker, width), id=page["id"]))
+            if link and counts[name] > 1:
+                name += f" · {Path(link['path']).parent}"
+            marker = "• " if page["id"] == self._document_identity else "  "
+            row = Text(marker + " ".join(name.split()))
+            row.truncate(width, overflow="ellipsis")
+            listing.add_option(Option(row, id=page["id"]))
         if active_changed and any(page["id"] == self._document_identity for page in pages):
             listing.highlighted = listing.get_option_index(self._document_identity)
         elif highlighted_id is not None and any(page["id"] == highlighted_id for page in pages):
@@ -1316,7 +1331,7 @@ class DataPugApp(App):
             listing.highlighted = min(highlighted or 0, len(pages) - 1)
         self.query_one("#pages-hint", Static).update(
             "No matching pages" if not pages and search else
-            "↑/↓ select · Enter open · Delete remove")
+            "Enter open · Delete remove")
 
     @on(Input.Changed, "#page-search")
     def _search_pages(self) -> None:
@@ -1411,6 +1426,9 @@ class DataPugApp(App):
                    Option("Copy current query to workspace…", id="copy",
                           disabled=not current or self.editor.file_format != "sql" or self.editor.read_only or self.function_mode),
                    Option("Remove highlighted page", id="remove", disabled=selected is None)]
+        if current and not self._dbt_file and not self.function_mode:
+            options.insert(2, Option("Document current query with AI", id="document",
+                                     disabled=self.query_one("#page-details-generate").disabled))
 
         def choose(action: str | None) -> None:
             if current != self._document_identity or workspace != self._workspace_key:
@@ -1419,6 +1437,8 @@ class DataPugApp(App):
                 self._duplicate_page()
             elif action == "copy":
                 self.action_copy_page_to_ws()
+            elif action == "document" and not self._dbt_file and not self.query_one("#page-details-generate").disabled:
+                self._document_page_ai()
             elif action == "remove" and selected and selected.id and listing.highlighted_option is selected:
                 self.delete_page(selected.id)
                 listing.focus()
@@ -2407,8 +2427,7 @@ class DataPugApp(App):
         focused = self.focused
         hint = self.query_one("#run-key-hint", Static)
         if isinstance(focused, Button) and focused.id in {"run-query", "run-sql", "run-arrow"} and focused.tooltip:
-            parts = str(focused.tooltip).splitlines()
-            hint.update(Content(" · ".join(reversed(parts[:2]))))
+            hint.update(Content("\n".join(str(focused.tooltip).splitlines()[:2])))
             hint.display = True
         else:
             hint.display = False
@@ -2537,6 +2556,7 @@ class DataPugApp(App):
         badges = collect_workspace_badges(self)
         sig = badges.signature()
         self.model_badges = badges
+        self._sync_git_diff_toggle()
         self._sidebar.sync_reviews(badges)
         self._sync_schema_baseline_button()
         baseline_label = self.diff_controller.baseline_button_label() if badges.enabled else ""
@@ -2621,6 +2641,7 @@ class DataPugApp(App):
         cancel.display = query is not None
         cancel.disabled = bool(cancelling)
         cancel.tooltip = f"Cancel query\n{shortcut(self, 'cancel_operation')}"
+        cancel.label = f"Cancel · {shortcut(self, 'cancel_operation')}"
         self._sync_statement(self.query_one(RunSplitButton))
         self._sync_result_controls()
         self.query_one("#status", QueryStatus).set_activity(started, cancelling=bool(query and cancelling))
@@ -2771,6 +2792,16 @@ class DataPugApp(App):
         self._refresh_splitters()
         self._sidebar.tabs.focus(scroll_visible=False)
 
+    @on(Button.Pressed, "#nav-lineage")
+    def _header_lineage(self) -> None:
+        self.action_lineage_graph()
+
+    @on(Button.Pressed, "#nav-git")
+    def _header_git(self) -> None:
+        if self._sidebar.git.display:
+            self._show_sidebar_view("git")
+
+    @on(Button.Pressed, "#nav-runs, #compact-runs")
     def action_runs(self) -> None:
         if not self._modal_open():
             self.runs_panel.close_config()
@@ -2837,7 +2868,6 @@ class DataPugApp(App):
         self.query_one("#run-tools").display = page
         self.query_one("#editor-context").visible = editing and not graph_only
         self.query_one("#query-header").display = page and not graph_only and not self.lineage.graph_edit
-        self.query_one("#document-tools").display = page
         self.query_one("#editor-body").display = page
         self.query_one("#dbt-compile-split").display = editing or self.lineage.visible
 
@@ -2934,6 +2964,11 @@ class DataPugApp(App):
             return False  # Keep workspace shortcuts out of the modal editor.
         if action == 'lineage_graph':
             return self._workspace_ready and self.session.dbt_enabled and not self.function_mode and not self._modal_open()
+        if self._workspace_ready and self.workspace_layout.compact and not self.query_one("#work-bench").display:
+            if action in {"run", "run_default", "run_selected", "run_statement", "query_actions"}:
+                return False
+            if action == "run_or_chat" and not self.ai_panel.has_focus_within:
+                return False
         if self._lineage_owns_input():
             if action in {'run', 'run_default', 'run_selected', 'compile', 'explain', 'format_sql', 'save_file', 'query_sections'}:
                 return False  # Never execute or mutate the SQL hidden behind the graph tab.
@@ -3019,7 +3054,7 @@ class DataPugApp(App):
         if action == "new_query":
             focused = self.screen.focused
             in_conversations = focused is not None and any(
-                isinstance(widget, ConversationTabs) for widget in (focused, *focused.ancestors)
+                isinstance(widget, (ConversationTabs, AIPanel)) for widget in (focused, *focused.ancestors)
             )
             return not self._modal_open() and not in_conversations
         if action == "run_or_chat":
@@ -3055,6 +3090,7 @@ class DataPugApp(App):
         """True while a modal screen owns the keyboard."""
         return isinstance(self.screen, ModalScreen)
 
+    @on(Button.Pressed, "#compact-explorer")
     def action_workspace_drawer(self) -> None:
         if self._workspace_ready and not self._modal_open():
             self.action_toggle_schema()
@@ -3125,6 +3161,8 @@ class DataPugApp(App):
         origin = split.context
         source, target = self.session.source, self._destination_target
         options = []
+        model = bool(self._dbt_file and self.is_dbt_model(self._dbt_file["path"]))
+        sql_selection = not self.editor.selection.is_empty
         for mode in split.modes:
             label = split.label(mode, self._project_link_available)
             if mode == "dbt-preview-cte":
@@ -3138,11 +3176,25 @@ class DataPugApp(App):
                     continue
                 label = f"Preview CTE: {cte.name}"
             elif mode in MODEL_MODES:
-                model = self._dbt_file and self.is_dbt_model(self._dbt_file["path"])
+                label = {"dbt-run": "Run model", "dbt-build": "Build model + tests"}.get(mode, label)
                 label += " · Run now" if model else " · Choose model…"
-            elif mode == "dbt-selection":
-                label = "Choose dbt resources…"
-            options.append(Option(label, id=mode, disabled=not self._run_enabled(mode)))
+            elif mode in {"dbt-run-full-refresh", "dbt-build-full-refresh"}:
+                label += " · Review first"
+            elif mode in {"dbt-build-test", "dbt-test-file", "dbt-seed", "dbt-snapshot", "dbt-source-freshness"}:
+                label += " · Run now"
+            elif mode == "dbt-preview":
+                label += " · dbt show" if model else " · Choose model…"
+            elif mode == "dbt-compile":
+                label = "Compile model…" if model else "Compile · Choose model…"
+            elif mode in {"dbt-debug", "dbt-compile-project"}:
+                label += " · Review first"
+            elif mode in {"sql", "dbt-query"} and not self._project_link_available:
+                scope = "SQL selection" if sql_selection else "SQL"
+                label = f"Preview {scope} · dbt show" if mode == "dbt-query" else f"Run {scope}"
+                label += f"  {shortcut(self, 'run_or_chat')}"
+            if mode.startswith("dbt-") and mode != "dbt-selection" and split.target.has_class("guarded-destination"):
+                label = label.removesuffix(" · Run now") + " · Blocked"
+            options.append(Option(Content(label), id=mode, disabled=not self._run_enabled(mode)))
 
         def choose(mode: str | None) -> None:
             if (mode is None or split.context != origin or self.session.source is not source
@@ -3151,8 +3203,12 @@ class DataPugApp(App):
             self._dispatch_run(mode, remember=True)
 
         self.palette.close()
-        title = f"Run · dbt: {target.name}" if target else "Run"
-        self.push_screen(RunActions(options, split.main, selected=split.selection, title=title), choose)
+        title = self._document_label()
+        if target:
+            title += f" · dbt · {target.profile} / {target.name}"
+        self.push_screen(RunActions(options, split.main, selected=split.selection, title=title,
+                                    target=target.name if target else "dbt target",
+                                    sql_source=self.session.native_destination(compact=True) if "sql" in split.modes else ""), choose)
 
     @on(Button.Pressed, "#run-sql")
     def _run_sql_button(self) -> None:
@@ -3371,9 +3427,9 @@ class DataPugApp(App):
         self._refresh_header()
         if query_page is not None:
             self._set_query_activity(query_page)
-            self._set_status(f"F8 to cancel · {source.display}")
+            self._set_status(f"{shortcut(self, 'cancel_operation')} to cancel · {source.display}")
         else:
-            self._set_status(f"{label} · {source.display} · F8 to cancel")
+            self._set_status(f"{label} · {source.display} · {shortcut(self, 'cancel_operation')} to cancel")
         self.run_worker(work_finished, name=label, group="query", exit_on_error=False)
 
     @on(Button.Pressed, "#query-cancel")
@@ -3734,7 +3790,7 @@ class DataPugApp(App):
         self._connection_progress = progress
         self._connection_target = source_id
         self._after_connect = connected
-        self._set_status("Connecting · F8 to cancel")
+        self._set_status(f"Connecting · {shortcut(self, 'cancel_operation')} to cancel")
         screen.mount(progress)
 
     def _cancel_connection(self) -> None:
@@ -4258,7 +4314,7 @@ class DataPugApp(App):
         self._sync_run_enabled()
         self._sync_statement(split)
         self._sync_run_hint()
-        self.query_one("#query-jump").display = not self.function_mode and self.editor.has_run_highlight
+        self._sync_error_jump()
         self.query_one(DocumentView).display = (not self.function_mode and self.session.dbt_enabled
                                                 and (self.editor.file_format == "sql" or self._can_edit_yaml()))
         self._sync_git_diff_toggle()
@@ -4266,6 +4322,37 @@ class DataPugApp(App):
         self.query_one("#format-query", Button).disabled = (not self.function_mode and
                                                             (self.editor.file_format != "sql" or self.editor.read_only))
         self._sync_repo_formatting_ui()
+
+    def _document_label(self) -> str:
+        if self.function_mode:
+            return "Function editor"
+        if self._dbt_file:
+            return Path(self._dbt_file["path"]).name
+        if self._document_identity:
+            return self._active_page().get("title") or "Query"
+        return "Workspace"
+
+    def _output_at_caret(self) -> str:
+        """Only current, published output definitions can seed a direct trace."""
+        if (not self._dbt_file or self.editor.file_format != "sql" or not self.dbt_authoring.current
+                or self._dbt_preview_key() is not None or not self.is_dbt_model(self._dbt_file["path"])):
+            return ""
+        analysis = self.dbt_authoring._feedback.analysis
+        start, end = sorted(self._query_selection())
+        field = analysis.output_at(start)
+        if not field or not field.definition:
+            return ""
+        if start != end and (start, end) != (field.definition.start, field.definition.end):
+            return ""
+        return field.column.name
+
+    def _trace_output_column(self) -> None:
+        self.lineage.open_column_trace(self._output_at_caret())
+
+    def _investigate_selected(self) -> None:
+        if self.session.dbt_enabled and not self._modal_open():
+            self.action_runs()
+            self.runs_panel.investigate_selected()
 
     def _query_action_items(self):
         """Stable IDs bind commands. Recompute availability after the menu closes."""
@@ -4290,6 +4377,10 @@ class DataPugApp(App):
         if self._document_identity or self._open_pages or self.lineage.is_open:
             yield "close-all-tabs", "Close All Tabs", can_navigate, self.action_close_all_tabs
         yield "open-ai", "Ask AI", True, self.action_ai
+        if self.session.dbt_enabled and self.session.dbt_project_dir:
+            reason = self.runs_panel.investigation_unavailable()
+            label = "Investigate failed test" + (f" · {reason}" if reason else "")
+            yield "investigate-failure", label, not reason and not busy, self._investigate_selected
         sql = self.editor.file_format == "sql"
         project_only = self._workspace_key.startswith("dbt:")
         current_project = self.session.dbt_enabled and self._dbt_home == self.session.dbt_project_dir
@@ -4316,10 +4407,12 @@ class DataPugApp(App):
         if (self._document_identity and sql and not self._lineage_owns_input()
                 and (not project_only or self._sqlite_project) and (not self._dbt_file or link)):
             label = "Preview SQLite statement at caret" if self._sqlite_project else "Run native statement at caret"
-            yield "run-statement", label, not busy, self.action_run_statement
+            yield "sql-preview", "Preview expanded SQL offline", not busy, self.action_compile
+            yield "run-statement", label, not busy and self.query_one(RunSplitButton).statement_available(self), self.action_run_statement
         if sql and not self.editor.read_only:
             details = "Hide" if self.query_one(PageDetails).display else "Show"
-            yield "page-details-toggle", f"{details} Page Details", True, self._toggle_page_details
+            label = "Model properties…" if link and self.is_dbt_model(link["path"]) else f"{details} Page Details"
+            yield "page-details-toggle", label, True, self._toggle_page_details
             if not self._dbt_file:
                 generate = self.query_one("#page-details-generate", Button)
                 yield "page-doc-ai", "Document page with AI", not generate.disabled, self._document_page_ai
@@ -4343,7 +4436,9 @@ class DataPugApp(App):
                     lambda: self.action_dbt_delete_model(link["path"]))
             if sql:
                 yield "dbt-inspect", "Inspect", True, self.action_dbt_inspect
-                yield "dbt-lineage-graph", "Explore column lineage", True, self.action_lineage_graph
+                yield "dbt-lineage-graph", "Open Lineage", True, self.action_lineage_graph
+                if self.is_dbt_model(link["path"]):
+                    yield "trace-column", "Trace column in Lineage", True, self._trace_output_column
                 if not self.editor.read_only:
                     yield "dbt-expand-star", "Expand SELECT * at caret", not busy, self.action_dbt_expand_star
             if self._yaml_form_page is None and self.editor.file_format in {"sql", "yaml"}:
@@ -4454,7 +4549,8 @@ class DataPugApp(App):
             return
 
         def context():
-            return self._workspace_key, self._document_identity, self.function_mode, self.session.dbt_project_dir
+            return (self._workspace_key, self._document_identity, self.function_mode, self.session.dbt_project_dir,
+                    self.editor.draft_revision, self.editor.selection)
 
         origin = context()
         if (parent := self.active_sql_editor().parent) is not None:
@@ -4462,6 +4558,7 @@ class DataPugApp(App):
         anchor = self.query_one("#query-actions", Button)
         # Keep keys beside the commands that actually own them, including remaps.
         keys = {"cancel-query": "cancel_operation", "go-to-run-error": "go_to_run_error",
+                "sql-preview": "compile",
                 "query-new": "new_query", "format-sql": "format_sql", "query-sections": "query_sections",
                 "open-ai": "conversations", "dbt-target": "dbt_target", "dbt-lineage-graph": "lineage_graph",
                 "dbt-inspect": "dbt_inspect", "dbt-references": "dbt_references", "dbt-definition": "dbt_definition",
@@ -4470,20 +4567,44 @@ class DataPugApp(App):
                 "dbt-compiled-counterpart": "dbt_compiled_counterpart", "dbt-inline-toggle": "inline_git_diff",
                 "dbt-test-query": "preview_test_query", "yaml-toggle": "toggle_yaml_form"}
         aliases = {"dbt-inspect": "column type field", "dbt-references": "column uses consumers",
-                   "dbt-definition": "source column origin", "dbt-lineage-graph": "trace graph",
-                   "dbt-report": "investigate failed tests", "run-statement": "execute one statement",
+                   "dbt-definition": "source origin", "dbt-lineage-graph": "graph",
+                   "run-statement": "execute one statement", "trace-column": "lineage origin",
                    "page-details-toggle": "properties title description"}
-        first = ["cancel-query", "go-to-run-error"]
-        if self._dbt_file:
-            first.extend(("dbt-inspect", "dbt-definition", "dbt-references"))
-        if not self.editor.selection.is_empty:
-            first.append("format-sql")
+        contextual = items == self._query_action_items
+        column = self._output_at_caret() if contextual else ""
+        selection = contextual and not self.editor.selection.is_empty and self.editor.file_format == "sql"
+        title = "Project actions"
+        sections: dict[str, str] = {}
+        if contextual:
+            subject = column or ("SQL selection" if selection else "")
+            title = f"Actions · {self._document_label()}" + (f" · {subject}" if subject else "")
+        cursor = ["cancel-query", "go-to-run-error", "dbt-inspect", "dbt-references", "dbt-rename-column",
+                  "dbt-definition", "dbt-run-unit-test", "run-statement"]
+        related = ["trace-column", "dbt-model-tests", "problems", "investigate-failure", "dbt-impact"]
+        document = ["sql-preview", "format-sql", "page-details-toggle", "query-sections", "dbt-lineage-graph",
+                    "dbt-inline-toggle", "dbt-file-diff", "dbt-reload-file", "dbt-close-file", "page-doc-ai",
+                    "copy-page-to-ws", "dbt-compiled-counterpart", "dbt-test-query", "yaml-toggle"]
+        if selection:
+            cursor[:0] = ["sql-preview", "format-sql"]
         options = []
         for key, label, enabled, _ in items():
+            if contextual:
+                if key in cursor and (key != "run-statement" or enabled):
+                    sections[key] = "Selection" if selection else "At the cursor"
+                elif key in related:
+                    sections[key] = "Related"
+                else:
+                    sections[key] = "Document" if key in document else "Workspace"
+                if column:
+                    label = {"dbt-inspect": f"Inspect {column}", "dbt-references": "Find column references",
+                             "dbt-rename-column": "Rename output column…"}.get(key, label)
             if key in keys:
                 label += f"  {shortcut(self, keys[key])}"
-            options.append(Option(label, id=key, disabled=not enabled))
-        options.sort(key=lambda option: (first.index(option.id) if option.id and option.id in first else len(first),
+            options.append(Option(Content(label), id=key, disabled=not enabled))
+        priority = [*cursor, *related, *document] if contextual else []
+        groups = ["At the cursor", "Selection", "Related", "Document", "Workspace"]
+        options.sort(key=lambda option: (groups.index(sections[option.id]) if option.id in sections else len(groups),
+                                         priority.index(option.id) if option.id in priority else len(priority),
                                          str(option.prompt).casefold()))
 
         def choose(key: str | None) -> None:
@@ -4498,7 +4619,7 @@ class DataPugApp(App):
                     invoke()
                     break
 
-        self.push_screen(QueryActions(options, anchor, aliases=aliases), choose)
+        self.push_screen(QueryActions(options, anchor, aliases=aliases, title=title, sections=sections), choose)
 
     def _sync_dbt_controls(self, *, defer_diff: bool = False) -> None:
         enabled = self.session.dbt_enabled
@@ -4602,7 +4723,9 @@ class DataPugApp(App):
             return
         target = self._inline_git_target()
         mgr = self.diff_controller.cached_manager() if target is not None else None
-        toggle.display = target is not None and (mgr is None or mgr.mode == DiffMode.GIT_DIFF)
+        toggle.display = bool(target and (mgr is None or mgr.mode == DiffMode.GIT_DIFF)
+                              and (self.model_badges.for_file(target[-1]).git_status
+                                   or (mgr and mgr.file_diff(target[-1]))))
         if toggle.display:
             toggle.sync(self._git_diff_toggle_active())
 
@@ -5716,7 +5839,7 @@ class DataPugApp(App):
             task = self._dbt_query_task
             if text and current() and task is not None and not task.cancelling():
                 # Only classified runtime progress is safe to display, never raw process output.
-                self._set_status(f"F8 to cancel · {text}")
+                self._set_status(f"{shortcut(self, 'cancel_operation')} to cancel · {text}")
 
         async def execute() -> DbtRunSelection:
             run = None
@@ -5762,7 +5885,8 @@ class DataPugApp(App):
                 rows = [list(row.values()) for row in result.preview]
                 status = (f"{label} preview · dbt target {run.target.name if run.target else 'default'}"
                           f" · {len(rows)} row(s) · limit {run.limit}")
-                outcome = RunOutcome(status=status, ok=True, columns=columns, rows=rows, total=len(rows))
+                outcome = RunOutcome(status=status, ok=True, columns=columns, rows=rows, total=len(rows),
+                                     source_label=f"dbt · {run.target.name}" if run.target else "dbt")
                 self.query_one(FirstQueryHint).previewed(page)
             else:
                 status = f"SQL query failed · {selection.message}"
@@ -5782,7 +5906,7 @@ class DataPugApp(App):
         self._dbt_query_task.add_done_callback(finished)
         self._refresh_header()
         self._set_query_activity(page)
-        self._set_status("F8 to cancel · checking the project and target")
+        self._set_status(f"{shortcut(self, 'cancel_operation')} to cancel · checking the project and target")
         # Keep ownership until the runtime reaps its process, even if Textual stops its observer.
         self.run_worker(asyncio.shield(self._dbt_query_task), name="SQL query", group="query", exit_on_error=False)
 
@@ -7233,7 +7357,7 @@ class DataPugApp(App):
             return
         if self.pending_edits.current:
             self.focus_raw_editor()
-            self.query_one(FileReviewBar).query_one(ApplyFileButton).focus()
+            self.query_one(FileReviewBar).query_one("#proposal-apply").focus()
             return
         explorer = self.query_one(DbtExplorer)
         explorer.run_worker(explorer.show_diff(self._dbt_home, self._dbt_file["path"], self.editor.text,
@@ -7328,14 +7452,16 @@ class DataPugApp(App):
 
         self.push_screen(DbtModelScreen(tuple(sorted(paths, key=str.casefold))), selected)
 
+    @on(Button.Pressed, "#nav-ai")
     def action_conversations(self) -> None:
         """Reveal recent conversations without changing the query document."""
         if self._modal_open():
             return
         self.palette.close()
         self.ai_panel.open()
-        if self.ai_panel.display:
-            self.query_one(ConversationTabs).focus()
+        tabs = self.query_one(ConversationTabs)
+        if self.ai_panel.display and tabs.has_choices and not self.ai_panel.busy:
+            tabs.focus()
 
     @on(ConversationTabs.Selected)
     def _conversation_selected(self, event: ConversationTabs.Selected) -> None:
@@ -7545,6 +7671,20 @@ class DataPugApp(App):
             self._sync_result_controls()
 
     @on(TabbedContent.TabActivated, "#result-tabs")
+    def _focus_selected_problem(self, event: TabbedContent.TabActivated) -> None:
+        if not self.is_running or not self.screen_stack:
+            return  # A queued activation can outlive the workspace screen.
+        if (event.pane.id == "tab-problems" and isinstance(self.focused, Tabs)
+                and event.tabbed_content.has_focus_within and not self._modal_open()):
+            event.pane.query_one("#problems-output-list", OptionList).focus()
+
+    def _sync_error_jump(self) -> None:
+        active = self.query_one("#result-tabs", TabbedContent).active
+        result = self._result_for_tab(active)
+        self.query_one("#query-jump").display = bool(result and result.error and not self.function_mode
+                                                    and not self._workspace_query and self.editor.has_run_highlight)
+
+    @on(TabbedContent.TabActivated, "#result-tabs")
     @on(TabbedContent.Cleared, "#result-tabs")
     def _sync_result_controls(self) -> None:
         if not self.is_running:
@@ -7560,22 +7700,25 @@ class DataPugApp(App):
         rows, fields = grid.selection_size if columns and grid else (0, 0)
         title = self.query_one(ActivityOutput)
         if self._workspace_query is not None and outcome:
-            title.update("Output · previous result")
+            title.update("Previous result")
         elif rows:
             title.update(f"{rows:,} rows × {fields:,} fields")
+        elif columns and outcome:
+            source = f" · {outcome.source_label}" if outcome.source_label else ""
+            title.update(f"{len(outcome.rows):,} buffered{source}")
         else:
-            title.update("Output")
+            title.update("Query error" if error else "Output")
         copy = self.query_one("#results-copy", Button)
         copy.display = error or bool(outcome and outcome.rows)
         controls = self.query_one(OutputControls)
         controls.copy_label = "Copy error" if error else "Copy cells" if rows else "Copy"
         self.query_one("#results-export").display = columns
-        self.query_one("#query-jump").display = not self.function_mode and not self._workspace_query and self.editor.has_run_highlight
+        self._sync_error_jump()
         self.query_one("#query-jump").tooltip = f"Go to query error\n{shortcut(self, 'go_to_run_error')}"
         pin = self.query_one("#results-pin", Button)
         pinned = tab is not None and tab["pinned"]
         pin.display = columns or pinned
-        pin.label = "Unpin" if pinned else "Keep"
+        pin.set_class(pinned, "pinned")
         pin.tooltip = "Replace this result on the next run" if pinned else "Keep this result across runs"
         controls.sync_grip()
         self._sync_result_pager()

@@ -5,6 +5,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING
 
+from rich.segment import Segment
 from rich.style import Style
 from rich.text import Text
 from textual import events, on
@@ -81,11 +82,14 @@ class ProblemsDock(Vertical):
 
     DEFAULT_CSS = """
     ProblemsDock { height: 1fr; padding: 0; }
+    ProblemsDock > Horizontal { height: 1; background: $panel; }
+    ProblemsDock .problem-count { width: auto; margin-right: 1; text-style: bold; }
+    ProblemsDock .problem-context { width: 1fr; height: 1; text-align: center; color: $text-muted;
+        text-wrap: nowrap; text-overflow: ellipsis; }
     ProblemsDock .problem-status { color: $text-muted; max-height: 3; }
-    ProblemsDock.short .problem-status { max-height: 1; text-wrap: nowrap; text-overflow: ellipsis; }
-    ProblemsDock > Horizontal { height: 1; }
-    ProblemsDock Button { min-width: 3; width: auto; }
-    ProblemsDock OptionList { height: 1fr; min-height: 1; }
+    ProblemsDock.with-rows .problem-status { height: 1; text-wrap: nowrap; text-overflow: ellipsis; }
+    ProblemsDock Button { min-width: 3; width: auto; padding: 0 1; line-pad: initial; }
+    ProblemsDock OptionList { height: auto; min-height: 1; scrollbar-size-vertical: 1; }
     """
     BINDINGS = [Binding('n', 'next_issue', 'Next issue'), Binding('p', 'previous_issue', 'Previous issue'),
                 Binding('s', 'scope', 'Change scope'), Binding('f', 'fix', 'Remove extra )', show=False),
@@ -102,13 +106,15 @@ class ProblemsDock(Vertical):
 
     def compose(self) -> ComposeResult:
         with Horizontal():
+            yield Static('Problems', classes='problem-count', markup=False)
             yield Button('Current file', name='scope', classes='problem-scope', compact=True,
-                         tooltip='Switch between current file and explicitly checked project files')
+                         tooltip='Switch between current file and explicitly checked project files (S)')
+            yield Static(classes='problem-context', markup=False)
             yield Button('P Prev', name='previous_issue', compact=True, tooltip='Jump to previous issue (P)')
             yield Button('N Next', name='next_issue', compact=True, tooltip='Jump to next issue (N)')
-        yield Static('Not analyzed', classes='problem-status', markup=False)
         yield _ProblemList(id=self.list_id, markup=False, compact=True)
         yield Static(classes='problem-actions', markup=False)
+        yield Static('Not analyzed', classes='problem-status', markup=False)
 
     def draw(self) -> None:
         owner = self.owner
@@ -146,7 +152,7 @@ class ProblemsDock(Vertical):
             status += f' · {first + 1}–{end} of {len(rows)}'
         summary = self.query_one('.problem-status', Static)
         summary.update(status)
-        summary.tooltip = Text(status)
+        summary.tooltip = self.query_one('.problem-context').tooltip = Text(status)
         self._layout_controls()
 
     def on_resize(self) -> None:
@@ -155,19 +161,19 @@ class ProblemsDock(Vertical):
     def _layout_controls(self) -> None:
         owner = self.owner
         width, height = self.size
-        self.set_class(bool(owner.rows) and height < 10, 'short')
-        self.query_one('.problem-status').display = not owner.rows or height >= 5
-        self.query_one(Horizontal).display = height >= 4 or width >= 66
+        self.set_class(bool(owner.rows), 'with-rows')
+        self.query_one(Horizontal).display = height >= (3 if width >= 48 else 4) or not owner.rows
+        self.query_one('.problem-count', Static).update(f'Problems {owner.issue_count:,}')
         scope = self.query_one('.problem-scope', Button)
-        current = 'Current file' if width >= 22 else 'File'
+        current = 'Current file' if width >= 36 else 'File'
         scope.label = ('S ' if owner.project_available else '') + ('Project' if owner.project else current)
         scope.disabled = not owner.project_available
-        navigable = any(owner.is_issue(i) for i in range(len(owner.rows)))
         for button in self.query(Button):
             if button.name in ('previous_issue', 'next_issue'):
                 name = 'P Prev' if button.name == 'previous_issue' else 'N Next'
-                button.label = name if width >= 32 else name[0]
-                button.disabled = not navigable
+                button.label = name if width >= 48 else name[0]
+                button.disabled = not owner.issue_count
+                button.display = width >= 29 and bool(owner.issue_count)
         self.update_fix()
 
     def selected_index(self) -> int | None:
@@ -179,33 +185,72 @@ class ProblemsDock(Vertical):
                 return int(key)
         return None
 
+    @on(events.DescendantFocus, 'OptionList')
+    @on(events.DescendantBlur, 'OptionList')
+    def _list_focus_changed(self) -> None:
+        self.update_fix()
+
     def update_fix(self) -> None:
         listing = self.query_one(_ProblemList)
         actions = self.query_one('.problem-actions', Static)
         owner, index = self.owner, self.selected_index()
+        width, height = self.size
+        status = self.query_one('.problem-status', Static)
+        status.display = not owner.rows or height >= 8
+        # Keep coverage discoverable in a short split without spending an issue row on it.
+        hints = []
+        if not status.display:
+            coverage = str(status.content).partition(':')[0]
+            if coverage in ('Partial', 'Not analyzed'):
+                hints.append(coverage)
+            elif 'Cached SQLFluff' in owner.status:
+                hints.append('Cached SQLFluff')
+        if listing.has_focus and listing.option_count and width >= 55:
+            hints.append('↑↓ select · Enter open' if width >= 76 else 'Enter open')
+        self.query_one('.problem-context', Static).update(' · '.join(hints))
+
+        available = height - int(self.query_one(Horizontal).display) - int(status.display)
         text = Text()
         if index is not None and owner.can_request_fix(index):
             row = owner.rows[index]
-            width, height = self.size
             target = {'problem_publication': listing.publication, 'option': listing.highlighted}
 
             def link(command: str) -> Style:
                 return Style(bold=True, underline=True, meta={**target, 'problem_command': command})
 
+            ask = 'Shift+F Ask AI' if listing.has_focus else 'Ask AI'
+            provider = 'Uses provider' if width >= 29 else 'Provider'
+            gap = 2
             if isinstance(row, Diagnostic) and owner.site and owner.can_edit(row):
-                # Reserve space for navigation, at least one row and both commands.
-                lines = height - (4 if width >= 66 else 5)
+                # At five lines, put the diff and commands on one line each, not the issues.
+                stacked = available >= 5 or width < 48
+                commands = 2 if stacked else 1
+                reserve = min(2, listing.option_count) if available >= commands + 3 else 1
+                lines = available - commands - reserve
                 if lines > 0:
                     text.append(_preview(owner.site.text, row.start, width, inline=lines == 1)).append('\n')
-                text.append('F Remove extra )' if width >= 23 else 'F Remove )', link('edit'))
-                text.append('  Local · Undoable' if width >= 34 else '  Local')
-                text.append('   ' if width >= 66 else '\n')
-            text.append('Shift+F Ask AI', link('ask'))
-            text.append('  Uses provider' if width >= 29 else '  Provider')
+                compact = not stacked and width < 66
+                local = 'Remove )' if compact or width < 23 else 'Remove extra )'
+                edit = ('F ' if listing.has_focus else '') + local
+                text.append(edit, link('edit'))
+                text.append('  Local · Undoable' if not compact and width >= 34 else '  Local', 'dim')
+                text.append('\n' if stacked else '   ')
+                if stacked and width >= 31:
+                    gap += len(edit) - len(ask)
+                if compact:
+                    provider = 'Provider'
+            text.append(ask, link('ask'))
+            text.append(' ' * gap + provider, 'dim')
+            if ((isinstance(row, _ReportRow) and row.kind == 'skipped')
+                    or (isinstance(row, IndexNote) and not row.path)
+                    or (isinstance(row, Diagnostic) and self.ide.active_sql_editor().read_only)):
+                text.append(' · Advice only' if width >= 43 else '\nAdvice only', 'dim')
         elif index is not None and owner.is_issue(index):
             text.append('Stale · Recheck the source')
         actions.update(text)
-        actions.display = bool(text)
+        actions.display = bool(text) and available > 1
+        action_lines = text.plain.count('\n') + 1 if actions.display else 0
+        listing.styles.max_height = max(1, available - action_lines)
 
     @on(events.Click, '.problem-actions')
     def _click_action(self, event: events.Click) -> None:
@@ -271,11 +316,13 @@ class ProblemsDock(Vertical):
 
     def action_fix(self) -> None:
         listing = self.query_one(_ProblemList)
-        listing.request(listing.highlighted, listing.EditRequested)
+        if listing.has_focus:
+            listing.request(listing.highlighted, listing.EditRequested)
 
     def action_request_fix(self) -> None:
         listing = self.query_one(_ProblemList)
-        listing.request(listing.highlighted, listing.FixRequested)
+        if listing.has_focus:
+            listing.request(listing.highlighted, listing.FixRequested)
 
 
 class _ProblemList(OptionList):
@@ -293,9 +340,18 @@ class _ProblemList(OptionList):
     class ActionRequested(OptionList.OptionSelected):
         """Invoke this option's inline workspace action link."""
 
+    def _get_left_gutter_width(self) -> int:
+        return 2
+
     def render_line(self, y: int) -> Strip:
+        row = super().render_line(y)
+        line = self.scroll_offset.y + y
+        if line < len(self._lines):
+            index, offset = self._lines[line]
+            mark = '› ' if index == self.highlighted and (not offset or y == 0) else '  '
+            row = Strip([Segment(mark, Style(bold=True, meta={'option': index}))]) + row
         # A queued click carries the painted page, not merely a reusable row number.
-        return super().render_line(y).apply_meta({'problem_publication': self.publication})
+        return row.apply_meta({'problem_publication': self.publication})
 
     def on_resize(self) -> None:
         # The preview changes the space left for the list as the selection moves.
@@ -400,6 +456,7 @@ class ProblemsPanel(ProblemsDock):
         self._current_file: _Checked | None = None
         self.project = False
         self.selected = 0
+        self.issue_count = 0
         self._positions = [0, 0]
         self._document = None
         self.rows: tuple[Diagnostic | _ReportRow | IndexNote | _WorkspaceActionRow, ...] = ()
@@ -537,7 +594,8 @@ class ProblemsPanel(ProblemsDock):
                     self.status += ' · Cached SQLFluff is stale; recheck this draft'
         if self.rows:
             self.selected = min(self.selected, len(self.rows) - 1)
-        label = f'Problems ({len(self.rows)})' if self.rows else 'Problems'
+        self.issue_count = sum(self.is_issue(i) for i in range(len(self.rows)))
+        label = f'Problems ({self.issue_count})' if self.issue_count else 'Problems'
         self.ide.query_one('#dbt-panels', TabbedContent).get_tab('dbt-panel-problems').label = label
         self._redraw()
 
@@ -577,6 +635,7 @@ class ProblemsPanel(ProblemsDock):
         else:
             tabs = ide.query_one('#result-tabs', TabbedContent)
             tabs.show_tab('tab-problems')
+            ide._results_closed = False
             tabs.active = 'tab-problems'
             ide._fit_result_tabs()
             tabs.get_pane('tab-problems').query_one(ProblemsDock).draw()

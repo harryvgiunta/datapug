@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from functools import partial
 import re
 import threading
@@ -78,7 +78,7 @@ class CapturedEvidenceScreen(ModalScreen):
     def compose(self) -> ComposeResult:
         with VerticalScroll():
             yield Static('Historical evidence · read only. Edits and current data are not reflected. '
-                         'Review a new build to verify the fix.', id='capture-status')
+                         'Close → Review fresh build… to verify the saved repair.', id='capture-status')
             yield Static(self.capture.node_id, markup=False)
             yield Static(self.capture.summary, markup=False)
             yield Static(f"Chosen key · sample row {self.capture.key_cell[0] + 1}")
@@ -106,24 +106,120 @@ class CapturedEvidenceScreen(ModalScreen):
         self.dismiss(None)
 
 
+class VerifyRepairScreen(ModalScreen[DbtRun | None]):
+    """Preview an exact pair; only the separate approval can start a build."""
+    BINDINGS = [Binding('escape', 'close', 'Close')]
+    DEFAULT_CSS = '''
+    VerifyRepairScreen { align: center middle; background: $background 65%; }
+    VerifyRepairScreen VerticalScroll { width: 76; max-width: 100%; height: auto; max-height: 96%; border: thick $primary; background: $surface; padding: 0 1; }
+    VerifyRepairScreen #verify-vars { height: 3; }
+    VerifyRepairScreen #verify-status { color: $text-warning; }
+    VerifyRepairScreen Button { width: 100%; min-width: 0; }
+    '''
+
+    def __init__(self, path: str, node_id: str, destination: str, prepare: Callable[[str], DbtRun],
+                 guard: Callable[[DbtRun], None], with_password: Callable[[DbtRun], DbtRun]) -> None:
+        super().__init__()
+        self.path, self.node_id, self.destination = path, node_id, destination
+        self.prepare, self.guard, self.with_password = prepare, guard, with_password
+        self.reviewed: DbtRun | None = None
+
+    def compose(self) -> ComposeResult:
+        with VerticalScroll():
+            yield Static(f'Verify saved repair · {self.destination}\nModel: {self.path}\nRequired test: {self.node_id}',
+                         markup=False)
+            yield Static('Variables · YAML mapping. Re-enter overrides; blank uses project defaults.')
+            yield DraftTextArea(id='verify-vars')
+            yield Static('Preview runs dbt list only. Build runs project hooks and writes to this target.',
+                         id='verify-status', markup=False)
+            yield Button('Preview exact scope', id='verify-preview', compact=True, variant='primary')
+            yield Button('Build model and run test', id='verify-run', compact=True, disabled=True)
+            yield Button('Close', id='verify-close', compact=True)
+
+    @on(Button.Pressed, '#verify-preview')
+    def _preview(self) -> None:
+        preview = self.query_one('#verify-preview', Button)
+        if preview.disabled:
+            return
+        preview.disabled = True
+        field = self.query_one('#verify-vars', DraftTextArea)
+        field.disabled = True
+        self.query_one('#verify-status', Static).update('Checking saved inputs and listing exact scope…')
+        self.run_worker(partial(self._list, field.text), exclusive=True)
+
+    async def _list(self, values: str) -> None:
+        try:
+            plan = await asyncio.to_thread(self.prepare, values)
+            if not self.is_mounted or self.app.screen is not self:
+                return
+            self.guard(plan)
+            execution = self.with_password(plan)
+            if not execution.dispatch_guard:
+                execution = replace(execution, dispatch_guard=partial(self.guard, plan))
+            nodes, total = await execution.list_nodes(complete=True)
+            if not self.is_mounted or self.app.screen is not self:
+                return
+            self.guard(plan)
+            if total != 2 or len(nodes) != 2 or set(nodes) != set(plan.selected_ids):
+                raise DbtError('Selection did not match exactly the model and required test. No build started.')
+        except (DbtError, OSError) as exc:
+            if self.is_mounted:
+                self.query_one('#verify-status', Static).update(str(exc) if isinstance(exc, DbtError)
+                                                              else 'Cannot verify the saved project.')
+                self.query_one('#verify-vars').disabled = False
+                self.query_one('#verify-preview').disabled = False
+            return
+        self.reviewed = plan
+        overrides = 'entered overrides' if plan.vars_override else 'project defaults'
+        self.query_one('#verify-status', Static).update(
+            f'Listed only this model and test · revision {plan.source_revision[:12]} · {overrides}.\n'
+            'Build writes to this target and runs project hooks. A skip is not a pass.')
+        self.query_one('#verify-preview', Button).label = 'Exact scope listed'
+        submit = self.query_one('#verify-run', Button)
+        submit.variant = 'primary'
+        submit.disabled = False
+
+    @on(Button.Pressed, '#verify-run')
+    def _approve(self) -> None:
+        if self.reviewed is not None and self.app.screen is self:
+            try:
+                self.guard(self.reviewed)
+            except DbtError as exc:
+                self.query_one('#verify-status', Static).update(str(exc))
+                return
+            self.dismiss(self.reviewed)
+
+    @on(Button.Pressed, '#verify-close')
+    def action_close(self) -> None:
+        self.dismiss(None)
+
+
 class InvestigationScreen(ModalScreen[ModelVisit | None]):
     BINDINGS = [Binding("escape", "close", "Close"), Binding("f8", "cancel_read", "Cancel read", show=False)]
     DEFAULT_CSS = """
     InvestigationScreen { align: center middle; background: $background 65%; }
-    InvestigationScreen #investigation { width: 96; max-width: 98%; height: 92%; border: thick $primary; background: $surface; padding: 0 1; }
+    InvestigationScreen #investigation { width: 96; max-width: 100%; height: 100%; max-height: 36; border: thick $primary; background: $surface; padding: 0 1; scrollbar-size-vertical: 1; }
     InvestigationScreen Static, InvestigationScreen Horizontal, InvestigationScreen Vertical { height: auto; }
     InvestigationScreen Button { width: 1fr; padding: 0; min-width: 0; }
     InvestigationScreen Vertical > Button, InvestigationScreen #invest-cancel { width: 100%; }
-    InvestigationScreen #invest-cancel { dock: bottom; display: none; }
-    InvestigationScreen #invest-choices, InvestigationScreen #invest-compare, InvestigationScreen #invest-rows,
-    InvestigationScreen #invest-trace, InvestigationScreen #invest-key, InvestigationScreen #invest-change { display: none; }
-    InvestigationScreen DataTable { height: 5; }
-    InvestigationScreen #invest-stage { height: auto; max-height: 6; border: none; padding: 0; scrollbar-size-vertical: 1; }
-    InvestigationScreen #invest-status { color: $text-warning; }
+    InvestigationScreen #invest-footer { dock: bottom; background: $panel; }
+    InvestigationScreen #invest-cancel, InvestigationScreen #invest-tools, InvestigationScreen #invest-compare,
+    InvestigationScreen #invest-trace, InvestigationScreen #invest-rows, InvestigationScreen #invest-key,
+    InvestigationScreen #invest-change, InvestigationScreen #invest-captures, InvestigationScreen #invest-trace-note { display: none; }
+    InvestigationScreen DataTable { height: 5; scrollbar-size: 1 1; }
+    InvestigationScreen.comparing #invest-rows { height: 3; }
+    InvestigationScreen.comparing #invest-test { display: none; }
+    InvestigationScreen #invest-grain Static { width: auto; color: $accent; }
+    InvestigationScreen #invest-column { width: 1fr; background: $boost; }
+    InvestigationScreen #invest-stage { height: auto; max-height: 4; border: none; padding: 0; scrollbar-size-vertical: 1; }
+    InvestigationScreen #invest-stage > .option-list--option-highlighted { background: $primary 28%; text-style: bold; }
+    InvestigationScreen #invest-status, InvestigationScreen #invest-trace-note { color: $text-warning; }
+    InvestigationScreen #invest-captures { background: $boost; text-style: bold; }
     InvestigationScreen .step { color: $accent; text-style: bold; }
-    InvestigationScreen #invest-provider { color: $text-muted; }
-    InvestigationScreen.narrow Horizontal { layout: vertical; }
-    InvestigationScreen.narrow Horizontal Button { width: 100%; }
+    InvestigationScreen #invest-provider, InvestigationScreen #invest-route { color: $text-muted; }
+    InvestigationScreen.narrow #invest-stage { max-height: 3; }
+    InvestigationScreen.narrow #invest-reads { layout: vertical; }
+    InvestigationScreen.narrow #invest-reads Button { width: 100%; }
     """
 
     def __init__(self, run: DbtRun, node: DbtNodeResult, source: DataSource, runner: QueryRunner,
@@ -144,6 +240,7 @@ class InvestigationScreen(ModalScreen[ModelVisit | None]):
         self._trace_reason = ""
         self._trace_sample: Sample | None = None
         self._change = True
+        self._more = False
 
     def compose(self) -> ComposeResult:
         e = self.evidence
@@ -151,50 +248,59 @@ class InvestigationScreen(ModalScreen[ModelVisit | None]):
         destination = f"{target.profile}/{target.name}" if target else "unresolved"
         route = e.route
         with VerticalScroll(id="investigation"):
-            yield Button("Cancel read · F8", id="invest-cancel", compact=True, variant="warning")
-            yield Static(f"{self.node.status.upper()} · {self.node.unique_id}\n{destination} · "
-                         f"Reported failure metric: {e.failures if e.failures is not None else 'unknown'}", markup=False)
+            yield Static(f"{destination} · {self.node.status.upper()} · {e.kind} · "
+                         f"Reported metric: {e.failures if e.failures is not None else 'unknown'}", markup=False)
+            yield Static(self.node.unique_id, id="invest-test", markup=False)
             if route:
-                yield Static(f"PostgreSQL · {route.user}@{route.host}:{route.port} · {route.database}/{route.schema}", markup=False)
+                yield Static(f"PostgreSQL · {route.user}@{route.host}:{route.port} · {route.database}/{route.schema}",
+                             id="invest-route", markup=False)
             yield Static("1 / Choose evidence · no database read yet", classes="step", id="invest-origin", markup=False)
             with Vertical(id="invest-choices"):
-                yield Static("Stored rows: " + ("current table contents" if e.relation else "no verified failure table")
+                yield Static("Stored rows: " + ("current failure table" if e.relation else "no verified failure table")
                              + "\nFresh recheck: " + ("current data; thresholds not reapplied" if e.sql else "no verified SELECT")
-                             + "\nNeither is a snapshot of the run. Each button reads up to 25 rows.")
-                with Horizontal():
-                    yield Button("Stored rows", id="invest-stored", compact=True, disabled=True)
-                    yield Button("Fresh recheck", id="invest-fresh", compact=True, disabled=True)
+                             + f"\nNot a snapshot. Each button reads up to {LIMIT} rows.")
+                with Horizontal(id="invest-reads"):
+                    yield Button("Stored rows", id="invest-stored", compact=True, disabled=True, variant="primary")
+                    yield Button("Fresh recheck", id="invest-fresh", compact=True, disabled=True, variant="primary")
             with Horizontal():
                 yield Button("Change evidence…", id="invest-change", compact=True)
-            yield Static("Checking local files and route…", id="invest-status", markup=False)
             yield DataTable(id="invest-rows", cursor_type="cell")
-            yield Static("", id="invest-key", markup=False)
+            yield Static("", id="invest-key", markup=False, classes="step")
             with Vertical(id="invest-compare"):
-                yield Static("2 / Matches for the chosen key", classes="step")
                 yield Select([(Text(m.resource), i) for i, m in enumerate(e.models)], prompt="Model", id="invest-model",
                              value=0 if e.models else Select.NULL, allow_blank=not e.models, compact=True)
-                yield Static("Confirm the model grain column, especially if the test renamed it:")
-                yield Input(placeholder="One identifier", id="invest-column", max_length=63, compact=True)
-                yield Static("Choose a stage · selection does not read data")
+                with Horizontal(id="invest-grain"):
+                    yield Static("Grain column: ")
+                    yield Input(placeholder="Model column", id="invest-column", max_length=63, compact=True,
+                                tooltip="Confirm the model column if the test renamed the key.")
+                yield Static("Choose stage · selection does not read")
                 yield OptionList(id="invest-stage", compact=True, markup=False)
                 yield Static("", id="invest-trace-note", markup=False)
                 with Horizontal():
                     yield Button("Read before", id="invest-before", compact=True, disabled=True)
                     yield Button("Read after", id="invest-after", compact=True, disabled=True)
                 yield Static("", id="invest-captures", markup=False)
+                yield Button("3 / Open model", id="invest-open", compact=True,
+                             tooltip="Open verified source. Alt+3 → Return to evidence. No database read.")
+            with Vertical(id="invest-tools"):
+                yield Static("Latest stage rows", id="invest-trace-label")
                 yield DataTable(id="invest-trace", cursor_type="row")
-                yield Static("3 / Inspect the model", classes="step")
-                yield Button("Open model", id="invest-open", compact=True, variant="primary",
-                             tooltip="Open verified source. Return to this evidence in Runs (Alt+3).")
-            yield Static("AI provider: " + provider_label(self.app), id="invest-provider", markup=False)
-            with Horizontal():
-                yield Button("Copy summary", id="invest-copy", compact=True)
+                yield Static(f"Grid limits: {LIMIT} rows · {MAX_COLUMNS} columns · {MAX_CELL} characters per cell.")
+                yield Static("AI provider: " + provider_label(self.app), id="invest-provider", markup=False)
                 yield Button("Explain / regression", id="invest-regression", compact=True,
                              tooltip="Review test metadata and a synthetic fixture first. No row values are attached.")
-                yield Button("Close", id="invest-close", compact=True)
+            with Vertical(id="invest-footer"):
+                yield Static("Checking local files and route…", id="invest-status", markup=False)
+                yield Button("Cancel read · F8", id="invest-cancel", compact=True, variant="warning")
+                with Horizontal():
+                    yield Button("Copy summary", id="invest-copy", compact=True)
+                    yield Button("More…", id="invest-more", compact=True)
+                    yield Button("Close", id="invest-close", compact=True)
 
     def on_resize(self, event: events.Resize) -> None:
-        self.set_class(event.size.width < 72, 'narrow')
+        self.set_class(event.size.width < 44, 'narrow')
+        self.query_one('#invest-copy', Button).label = 'Copy' if event.size.width < 44 else 'Copy summary'
+        self._open_label()
 
     def _is_current(self) -> bool:
         try:
@@ -230,14 +336,24 @@ class InvestigationScreen(ModalScreen[ModelVisit | None]):
                     self._status("Fresh recheck unavailable: " + self._fresh_reason)
         self._buttons()
 
+    @on(Button.Pressed, "#invest-more")
+    def _toggle_tools(self) -> None:
+        self._more = not self._more
+        tools = self.query_one("#invest-tools")
+        tools.display = self._more
+        self.query_one("#invest-more", Button).label = "Less" if self._more else "More…"
+        if self._more:
+            self.call_after_refresh(tools.scroll_visible, animate=False)
+
     @on(Button.Pressed, "#invest-change")
     def _change_evidence(self) -> None:
         if not self._busy:
             self._change = not self._change
             self._buttons()
+            self.query_one("#investigation", VerticalScroll).scroll_home(animate=False)
 
     def _status(self, message: str) -> None:
-        self.query_one("#invest-status", Static).update(message)
+        self.query_one("#invest-status", Static).update(self._unavailable or message)
 
     def _model(self):
         index = self.query_one("#invest-model", Select).value
@@ -247,34 +363,54 @@ class InvestigationScreen(ModalScreen[ModelVisit | None]):
         blocked = self._busy or bool(self._unavailable)
         historical = self.sample is not None and bool(self._unavailable)
         if historical:
+            self._change = False
             self.query_one("#invest-origin", Static).update(f"Historical evidence · {self.origin} · read only")
         for name in ("stored", "fresh"):
             available = bool(self.evidence.relation if name == "stored" else self.evidence.sql and not self._fresh_reason)
             self.query_one(f"#invest-{name}", Button).disabled = blocked or not self._change or not available
         self.query_one("#invest-choices").display = self._change
         change = self.query_one("#invest-change", Button)
-        change.display = self.sample is not None
+        change.display = self.sample is not None and not historical
         change.disabled = blocked
         change.label = "Keep evidence" if self._change else "Change evidence…"
         cancel = self.query_one("#invest-cancel", Button)
         cancel.display = self._busy
         cancel.disabled = self._cancelled
         self.query_one("#invest-regression").disabled = self._busy or historical
+        self.query_one("#invest-copy").disabled = self._busy
         self.query_one("#invest-rows").display = self.sample is not None and bool(self.sample.rows)
         self.query_one("#invest-key").display = self.sample is not None
         comparing = self.key_cell is not None and bool(self.evidence.models)
-        self.query_one("#invest-compare").display = comparing
+        self.set_class(comparing, "comparing")
+        self.query_one("#invest-compare").display = comparing and not self._change
         self.query_one("#invest-trace").display = self._trace_sample is not None
-        self.query_one("#invest-open", Button).disabled = blocked or not comparing or self._model() is None
+        self.query_one("#invest-trace-label").display = self._trace_sample is not None
+        self.query_one("#invest-captures").display = self.before is not None
+        open_model = self.query_one("#invest-open", Button)
+        open_model.disabled = blocked or not comparing or self._model() is None
+        open_model.variant = "primary" if self.after else "default"
         column = self.query_one("#invest-column", Input).value
         invalid = not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_$]{0,62}", column)
         reason = self._trace_reason or ("Enter a single supported column name." if invalid else "")
-        self.query_one("#invest-trace-note", Static).update(reason)
-        trace = comparing and not blocked and not reason and self._stage() is not None
-        self.query_one("#invest-before", Button).disabled = not trace
-        self.query_one("#invest-after", Button).disabled = not trace or self.before is None or self.before.column != column
+        note = self.query_one("#invest-trace-note", Static)
+        note.display = bool(reason)
+        note.update(reason)
+        trace = comparing and not self._change and not blocked and not reason and self._stage() is not None
+        before = self.query_one("#invest-before", Button)
+        after = self.query_one("#invest-after", Button)
+        before.disabled = not trace
+        after.disabled = not trace or self.before is None or self.before.column != column
+        before.variant = "primary" if not self.before else "default"
+        after.variant = "primary" if self.before and not self.after else "default"
         for control in ("#invest-model", "#invest-stage", "#invest-column"):
-            self.query_one(control).disabled = self._busy or not comparing
+            self.query_one(control).disabled = blocked or not comparing
+
+    @on(OptionList.OptionHighlighted, "#invest-stage")
+    def _open_label(self) -> None:
+        stage = self._stage()
+        label = "3 / Open model" + (f" · {stage}" if stage else "")
+        button = self.query_one("#invest-open", Button)
+        button.label = label if len(label) <= self.size.width - 6 else "3 / Open model"
 
     def _stage(self) -> str | None:
         option = self.query_one("#invest-stage", OptionList).highlighted_option
@@ -313,6 +449,12 @@ class InvestigationScreen(ModalScreen[ModelVisit | None]):
             self._stage_counts()
         self._buttons()
 
+    @on(Input.Submitted, "#invest-column")
+    def _confirm_grain(self, event: Input.Submitted) -> None:
+        event.stop()
+        if not self.query_one("#invest-before", Button).disabled:
+            self.query_one("#invest-stage").focus()
+
     def _stage_counts(self) -> None:
         model = self._model()
         if model is None:
@@ -340,7 +482,7 @@ class InvestigationScreen(ModalScreen[ModelVisit | None]):
 
     @on(DataTable.CellSelected, "#invest-rows")
     def _choose_key(self, event: DataTable.CellSelected) -> None:
-        if self._busy or self.sample is None:
+        if self._busy or self._unavailable or self._change or self.sample is None:
             return
         row, column = event.coordinate
         if self.key_cell == (row, column):
@@ -348,7 +490,7 @@ class InvestigationScreen(ModalScreen[ModelVisit | None]):
         name = self.sample.columns[column]
         value = self.sample.rows[row][column]
         self.key_cell = None if isinstance(value, DisplayOnly) else (row, column)
-        note = f"Key: {name} · sample row {row + 1}"
+        note = f"2 / Matches for {name} · row {row + 1}"
         if self.key_cell is None:
             note += " · display only; choose another cell."
         elif not self.evidence.models:
@@ -358,6 +500,7 @@ class InvestigationScreen(ModalScreen[ModelVisit | None]):
         self._model_changed()
         if self.key_cell and self.evidence.models:
             self.query_one("#invest-column").focus()
+            self._status("Confirm the model grain if the test renamed the column.")
 
     @on(Button.Pressed, "#invest-stored, #invest-fresh, #invest-before, #invest-after")
     async def _read(self, event: Button.Pressed) -> None:
@@ -372,6 +515,8 @@ class InvestigationScreen(ModalScreen[ModelVisit | None]):
         cte = self._stage() if trace else ""
         column = self.query_one("#invest-column", Input).value
         key = None
+        if trace and self._change or not trace and not self._change:
+            return
         if trace:
             if self.key_cell is None or model is None or self.sample is None or cte is None:
                 return
@@ -435,7 +580,7 @@ class InvestigationScreen(ModalScreen[ModelVisit | None]):
             self.sample, self.key_cell = sample, None
             self._change = False
             self._reset_trace()
-            self.query_one("#invest-origin", Static).update(f"1 / {self.origin} · {sample.count} rows")
+            self.query_one("#invest-origin", Static).update(f"1 / {self.origin} · {sample.count} {'row' if sample.count == '1' else 'rows'}")
             self.query_one("#invest-key", Static).update("Choose a key cell · click or Enter" if sample.rows else
                                                        "No rows returned. This does not establish a passing test.")
             grid = self.query_one("#invest-rows", DataTable)
@@ -445,7 +590,9 @@ class InvestigationScreen(ModalScreen[ModelVisit | None]):
                 grid.focus()
             else:
                 self.query_one("#invest-change").focus()
-            label = "Evidence"
+            self._status(f"Cap {LIMIT} rows · {MAX_COLUMNS} columns · {MAX_CELL} characters per cell."
+                         + (" Additional columns withheld." if sample.wide else ""))
+            self.query_one("#investigation", VerticalScroll).scroll_home(animate=False)
         else:
             capture = Capture(model.resource + (" / CTE " + cte if cte else " / output"), column,
                               len(sample.rows), sample.more, key is None)
@@ -456,20 +603,24 @@ class InvestigationScreen(ModalScreen[ModelVisit | None]):
             self._trace_sample = sample
             self._stage_counts()
             self._grid(self.query_one("#invest-trace", DataTable), sample)
+            self.query_one("#invest-trace-label", Static).update("Latest stage rows · " + capture.stage)
             before = self.before
-            lines = ["Before: " + before.describe()] if before is not None else []
+            assert before is not None
+            counts = f"Before: {before.count}{'+' if before.more else ''} · After: "
             if self.after:
-                lines.append("After: " + self.after.describe())
-                if before is not None:
-                    change = ("not exact (capture limit reached)" if before.more or self.after.more else
-                              f"{self.after.count - before.count:+d}")
-                    lines.append(f"Match-count change: {change} · independent reads, not proof of cause.")
-            self.query_one("#invest-captures", Static).update("\n".join(lines))
-            self.query_one("#invest-captures").scroll_visible(animate=False)
-            label = "Fresh key trace: " + capture.stage
-        self._status(f"{label}: {sample.count} rows; cap {LIMIT}. "
-                     f"Grid shows up to {MAX_COLUMNS} columns and {MAX_CELL} characters per cell."
-                     + (" Additional columns withheld." if sample.wide else ""))
+                counts += f"{self.after.count}{'+' if self.after.more else ''}"
+                if before.more or self.after.more:
+                    counts += " · change not exact (cap)"
+                else:
+                    delta = self.after.count - before.count
+                    counts += f" · {delta:+d} {'match' if abs(delta) == 1 else 'matches'}"
+                note = "Independent reads · not proof of cause."
+            else:
+                counts += "Not read"
+                note = "Choose another stage, then Read after."
+            self.query_one("#invest-captures", Static).update(counts)
+            self._status(note + (" Additional columns withheld." if sample.wide else ""))
+            self.call_after_refresh(self.query_one("#invest-open").scroll_visible, animate=False)
 
     @on(Button.Pressed, "#invest-regression")
     def _regression(self) -> None:
@@ -485,7 +636,7 @@ class InvestigationScreen(ModalScreen[ModelVisit | None]):
     @on(Button.Pressed, "#invest-open")
     def _open_model(self) -> None:
         model = self._model()
-        if self._busy or self._unavailable or model is None or self.key_cell is None or self.sample is None:
+        if self._busy or self._change or self._unavailable or model is None or self.key_cell is None or self.sample is None:
             return
         try:
             self._local_guard(model)
@@ -499,8 +650,9 @@ class InvestigationScreen(ModalScreen[ModelVisit | None]):
 
     @on(Button.Pressed, "#invest-copy")
     def _copy(self) -> None:
-        self.app.copy_to_clipboard(self._summary())
-        self._status("Review summary copied without SQL, overrides or row values.")
+        prefix = "Historical evidence · not rechecked\n" if self.sample and self._unavailable else ""
+        self.app.copy_to_clipboard(prefix + self._summary())
+        self.notify("Summary copied without SQL, overrides or row values.")
 
     @on(Button.Pressed, "#invest-cancel")
     def action_cancel_read(self) -> None:

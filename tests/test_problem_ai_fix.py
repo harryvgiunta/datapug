@@ -4,12 +4,13 @@ from __future__ import annotations
 import asyncio
 from functools import wraps
 
-from textual.widgets import Button, Input, TextArea
+from textual.widgets import Button, Input, OptionList, TextArea
 
 from datapug.tui.app import DataPugApp
 from datapug.tui.dbt import DbtCreateScreen
 from datapug.tui.session import Session
 from tests.omp_test_support import DEFAULT_TEST_AI, finish_chat, install_omp, script_steps
+from tests.test_dbt_analysis import feedback_ready
 from tests.test_dbt_exchange import project, put
 
 
@@ -51,8 +52,14 @@ async def test_fix_problem_uses_diagnostic_repair_skill_and_stages_overlay_fix(t
     app = DataPugApp(sess)
     async with app.run_test(size=(145, 55)) as pilot:
         app.open_dbt_file(str(home), model_path)
-        await pilot.pause()
-        app.fix_problem("line 1: Model 'missing_model' was not found.")
+        await feedback_ready(app, pilot)
+        app.action_dbt_problems()
+        await feedback_ready(app, pilot)
+        listing = app.query_one("#dbt-problems-list", OptionList)
+        listing.highlighted = next(i for i, option in enumerate(listing.options) if "literal ref()" in str(option.prompt))
+        await pilot.press("f")  # An unresolved reference has no exact local edit.
+        assert listing.has_focus and "missing_model" in app.editor.text and not sess.history
+        await pilot.press("shift+f")
         await finish_chat(app, pilot)
         chat = app.ai_panel.chat
         assert chat is not None and chat.proposal is not None
@@ -62,6 +69,7 @@ async def test_fix_problem_uses_diagnostic_repair_skill_and_stages_overlay_fix(t
         assert await pilot.click("#ai-apply")
         await finish_chat(app, pilot)
         assert "ref('raw_orders')" in (home / model_path).read_text()
+        assert not sess.history
 
 
 @run_async

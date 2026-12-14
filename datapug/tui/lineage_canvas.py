@@ -19,7 +19,7 @@ from rich.text import Text
 from textual import events, on
 from textual.app import ComposeResult
 from textual.binding import Binding
-from textual.containers import Horizontal, HorizontalScroll, Vertical
+from textual.containers import Horizontal, Vertical
 from textual.content import Content
 from textual.geometry import Size
 from textual.message import Message
@@ -38,7 +38,9 @@ from datapug.lineage_positions import LineagePositions
 from datapug.shadow_git import FileDiff
 from datapug.yaml_review import EntryKey
 from .lineage_details import GraphInspector
-from .lineage_explore import FILTERS, Neighborhood, TraceReview, matching_nodes
+from .lineage_explore import (
+    FILTERS, Neighborhood, TraceReview, matching_nodes, operation_label, port_label, transformation_detail,
+)
 from .model_badges import EMPTY_BADGES, WorkspaceModelBadges, staged_yaml_entries
 from .pending_edits import ReviewButton
 from .query_toolbar import QueryActions
@@ -148,11 +150,7 @@ class _HopBar(Widget, can_focus=True):
     def _label(self, key: str, column: str) -> str:
         graph = self.canvas.graph
         assert graph is not None
-        node = graph.node(key)
-        name = node.display_name
-        if node.kind == 'source' and node.schema:
-            name = f'{node.schema}.{name}'
-        return f'{name}.{column}'
+        return port_label(graph, key, column)
 
     def _prepare(self) -> None:
         trace = self.canvas.trace
@@ -192,9 +190,25 @@ class _HopBar(Widget, can_focus=True):
         self._labels = tuple(self._label(key, column) for key, column in self._chain)
         self._chain_width = sum(map(cell_len, self._labels)) + 3 * (len(self._labels) - 1)
 
-    @staticmethod
-    def _detail(edge) -> str:
-        return (edge.transformation or 'Unknown transformation') + (f' · line {edge.line}' if edge.line is not None else '')
+    def follow_cursor(self, *, initial: bool = False) -> None:
+        """Show the incoming transformation at the cursor without re-rooting the trace."""
+        self._prepare()
+        if not self._edges or (initial and self._chain):
+            return
+        port = self.canvas.focused_key, self.canvas.selected_column
+        if not self._trace or port not in self._trace.columns:
+            return
+        outgoing = None
+        for i, edge in enumerate(self._edges):
+            if (edge.target_model, edge.target_col) == port:
+                self.position = i
+                break
+            if outgoing is None and (edge.source_model, edge.source_col) == port:
+                outgoing = i
+        else:
+            if outgoing is not None:
+                self.position = outgoing
+        self.refresh()
 
     def render(self) -> Text:
         self._prepare()
@@ -204,10 +218,13 @@ class _HopBar(Widget, can_focus=True):
             return Text('')
         if not trace.edges:
             self.tooltip = None
-            return Text('No indexed column hops · provenance unknown')
+            return Text('No indexed value edges · model links are not column evidence')
         self.position %= len(self._edges)
         edge = self._edges[self.position]
-        detail = self._detail(edge)
+        detail = transformation_detail(edge)
+        target = graph.node(edge.target_model)
+        if target.path:
+            detail += f' · {target.path}'
         self.tooltip = Content(f'{graph.node(edge.source_model).full_name}.{edge.source_col} → '
                                f'{graph.node(edge.target_model).full_name}.{edge.target_col}\n{detail}')
         if self._chain:
@@ -231,7 +248,7 @@ class _HopBar(Widget, can_focus=True):
             if end < len(self._chain):
                 line += ' ›'
         else:
-            line = f'{self.position + 1}/{len(self._edges)} '
+            line = ''
             width = max(1, (self.size.width - cell_len(line) - 3) // 2)
             for position, (key, column) in enumerate(((edge.source_model, edge.source_col),
                                                      (edge.target_model, edge.target_col))):
@@ -240,7 +257,8 @@ class _HopBar(Widget, can_focus=True):
                 left = cell_len(line)
                 line += _ellipsis(self._label(key, column), width)
                 self._hits.append((left, cell_len(line), key, column, position))
-        return Text(line + '\n' + _ellipsis(f'Edge {self.position + 1}/{len(self._edges)} · {detail}', self.size.width))
+        counter = f'Edge {self.position + 1}/{len(self._edges)}'
+        return Text(line + '\n' + _ellipsis(f'{counter} · {detail}', self.size.width))
 
     def action_step(self, direction: int) -> None:
         self._prepare()
@@ -248,12 +266,19 @@ class _HopBar(Widget, can_focus=True):
             self.position = (self.position + direction) % len(self._edges)
             self.refresh()
 
+    def _visit(self, key: str, column: str) -> None:
+        # A port can belong to several edges. Keep the explicitly paged edge
+        # so both endpoint actions still refer to the same hop.
+        position = self.position
+        self.canvas.focus_hop(key, column)
+        self.position = position
+
     def action_endpoint(self, target: int) -> None:
         self._prepare()
         if self._edges:
             edge = self._edges[self.position % len(self._edges)]
-            self.canvas.focus_hop(edge.target_model if target else edge.source_model,
-                                  edge.target_col if target else edge.source_col)
+            self._visit(edge.target_model if target else edge.source_model,
+                        edge.target_col if target else edge.source_col)
 
     def on_click(self, event: events.Click) -> None:
         self._prepare()
@@ -263,7 +288,7 @@ class _HopBar(Widget, can_focus=True):
                     if self._chain:
                         self.position = max(0, position - 1)
                         self.refresh()
-                    self.canvas.focus_hop(key, column)
+                    self._visit(key, column)
                     break
             event.stop()
 
@@ -274,7 +299,7 @@ class _HopBar(Widget, can_focus=True):
             for left, right, key, column, position in self._hits:
                 if event.y == 0 and left <= event.x < right:
                     edge = self._edges[max(0, position - 1)] if self._chain else self._edges[self.position]
-                    self.tooltip = Content(f'{graph.node(key).full_name}.{column}\n{self._detail(edge)}')
+                    self.tooltip = Content(f'{graph.node(key).full_name}.{column}\n{transformation_detail(edge)}')
                     break
 
 
@@ -297,7 +322,7 @@ class DagView(ScrollView, can_focus=True):
     DagView .dag-edge { color: $text-muted 65%; }
     DagView .dag-pred-edge { color: #4ade80; text-style: bold; }
     DagView .dag-succ-edge { color: #fbbf24; text-style: bold; }
-    DagView .dag-trace { color: $text; text-style: bold underline; }
+    DagView .dag-trace { color: $text-success; text-style: bold underline; }
     DagView .dag-trace-edge { color: #38bdf8; text-style: bold; }
     DagView:light .dag-pred-edge { color: #059669; text-style: bold; }
     DagView:light .dag-succ-edge { color: #d97706; text-style: bold; }
@@ -526,22 +551,35 @@ class DagView(ScrollView, can_focus=True):
         if horizontal:
             choices = [target if horizontal > 0 else source for source, target in layout.edges
                        if (source if horizontal > 0 else target) == key]
-            if choices:
+            # Follow the exact port first. A model can consume the same value
+            # twice, and the first column on the next card may be a different path.
+            paths = {}
+            if canvas.trace:
+                adjacent = {}
+                for edge in canvas.trace.edges:
+                    source = edge.source_model, edge.source_col
+                    target = edge.target_model, edge.target_col
+                    if horizontal < 0:
+                        source, target = target, source
+                    if source[0] == key and target[0] in layout.boxes:
+                        adjacent.setdefault(target[0], target[1])
+                        if source[1] == canvas.selected_column:
+                            paths.setdefault(target[0], target[1])
+                paths = paths or adjacent
+            if paths or choices:
                 current = layout.boxes[key]
-                # Prefer the value path to a nearer, row-only dependency.
-                if canvas.trace:
-                    along = {edge.target_model if horizontal > 0 else edge.source_model
-                             for edge in canvas.trace.edges
-                             if (edge.source_model if horizontal > 0 else edge.target_model) == key}
-                    choices = [item for item in choices if item in along] or choices
-                target_key = min(choices, key=lambda item: (abs(layout.boxes[item].y - current.y), item))
-                canvas.focus_node(target_key)
+                target_key = min(paths or choices, key=lambda item: (abs(layout.boxes[item].y - current.y), item))
+                if paths:
+                    canvas.focus_hop(target_key, paths[target_key])
+                else:
+                    canvas.focus_node(target_key)
         elif key in canvas.effective_expanded and canvas.graph.node(key).columns:
             columns = canvas.graph.node(key).columns
             position = next((i for i, column in enumerate(columns) if column.name == canvas.selected_column),
                             -1 if vertical > 0 else 0)
             position = (position + vertical) % len(columns)
             canvas.selected_column = columns[position].name
+            canvas.hops.follow_cursor()
             canvas.inspector.sync()
             row = (layout.boxes[key].y + position + 1.5 - self.camera_y) * self.zoom
             if not 1 <= row < self.scrollable_content_region.height - 1:
@@ -776,10 +814,11 @@ class DagView(ScrollView, can_focus=True):
             if column:
                 field = next(field for field in node.columns if field.name == column)
                 detail += f'.{column}\n{field.type or "Unknown type"}'
-                evidence = [edge for edge in self.canvas.graph.column_edges
-                            if (edge.target_model, edge.target_col) == (key, column)]
-                detail += ''.join(f'\n{edge.transformation or "Unknown transformation"}' +
-                                  (f' · line {edge.line}' if edge.line is not None else '') for edge in evidence)
+                evidence = (edge for edge in self.canvas.graph.column_edges
+                            if (edge.target_model, edge.target_col) == (key, column))
+                for edge in islice(evidence, 6):
+                    source = port_label(self.canvas.graph, edge.source_model, edge.source_col)
+                    detail += f'\nFrom {source} · {transformation_detail(edge)}'
             detail += f'\n{layer_badge(node.layer)} · {len(node.tests)} tests' + (' · Unsaved changes' if node.dirty else '')
             impact = self.canvas.impact_report.impact_for(key) if self.canvas.impact_report is not None else None
             node_badges = self.canvas.model_badges.for_node(
@@ -1002,6 +1041,8 @@ class DagView(ScrollView, can_focus=True):
 
         trace = self.canvas.trace
         focused = self.canvas.focused_key
+        # A pinned constant has no value edges. Retain ordinary model context,
+        # never draw the neighboring models as value consumers.
         active_trace = bool(trace and trace.edges)
         has_focus = bool(not active_trace and focused)
         ancestors: set[str] = set()
@@ -1380,6 +1421,9 @@ class DagView(ScrollView, can_focus=True):
                                 prefix = '~ '
                                 column_style = self.get_component_rich_style('dag-diff-modified')
                         suffix = compact_type(column.type)
+                        if active and (labels := self.canvas._trace_operations.get((key, column.name))):
+                            room = available - cell_len(column.name) - 1
+                            suffix = next((label for label in labels if cell_len(label) <= room), suffix)
                         name_width = max(0, available - cell_len(suffix) - 1)
                         value = _ellipsis(prefix + column.name, name_width)
                         value += ' ' * max(1, available - cell_len(value) - cell_len(suffix)) + suffix
@@ -1418,22 +1462,25 @@ class LineageCanvas(Vertical):
     ]
     DEFAULT_CSS = """
     LineageCanvas { height: 1fr; min-width: 0; }
-    #lineage-toolbar { height: 1; scrollbar-size-horizontal: 0; background: $panel; }
-    #lineage-selector { width: 19; min-width: 10; margin-right: 1; }
+    #lineage-toolbar { height: 1; background: $panel; }
+    #lineage-selector { width: 19; min-width: 5; margin-right: 1; }
+    #lineage-toolbar-space { width: 1fr; height: 1; }
     #lineage-apply-ai { display: none; }
     #lineage-toolbar Button, #lineage-trace-bar Button, #lineage-foot Button {
         width: auto; min-width: 0; height: 1; padding: 0 1; margin: 0 1 0 0; line-pad: initial;
     }
-    #lineage-toolbar #lineage-close { width: 3; padding: 0; margin: 0; }
+    #lineage-toolbar #lineage-close { width: 3; min-width: 3; padding: 0; margin: 0; }
     #lineage-toolbar Button.active { background: $primary; color: auto; text-style: bold; }
-    LineageCanvas.narrow #lineage-selector { width: 13; }
+    LineageCanvas.narrow #lineage-selector { width: 1fr; }
+    LineageCanvas.narrow #lineage-toolbar-space { display: none; }
     LineageCanvas.narrow #lineage-toolbar Button { margin-right: 0; }
-    LineageCanvas.narrow #lineage-compare { display: none; }
-    LineageCanvas.small #lineage-find, LineageCanvas.small #lineage-inspect-node { display: none; }
+    LineageCanvas.small #lineage-find, LineageCanvas.small #lineage-inspect-node,
+    LineageCanvas.tiny #lineage-actions { display: none; }
     LineageCanvas.small #lineage-toolbar Button { padding: 0; margin-right: 1; }
+    LineageCanvas.small #lineage-end-trace { padding: 0; margin: 0; }
     #lineage-active-view { height: auto; color: $text-accent; }
     #lineage-trace-bar { height: auto; background: $primary 14%; }
-    #lineage-trace-label { width: 1fr; height: auto; text-style: bold; }
+    #lineage-trace-label { width: 1fr; height: auto; text-style: bold; color: $text-success; }
     #lineage-foot { height: auto; }
     #lineage-graph-body { width: 1fr; height: 1fr; min-height: 3; }
     #lineage-graph-body DagView { width: 1fr; min-width: 0; }
@@ -1460,6 +1507,7 @@ class LineageCanvas(Vertical):
     #lineage-diff-bar Button { width: auto; min-width: 0; height: 1; margin: 0 0 0 1; }
     #lineage-status { width: 1fr; height: auto; color: $text; }
     LineageCanvas.small #lineage-foot { layout: vertical; }
+    LineageCanvas.small #lineage-diff-bar Button { padding: 0; }
     #lineage-status.error { color: $error; }
     #lineage-search { height: 3; }
     #lineage-search-results { height: auto; max-height: 8; }
@@ -1504,6 +1552,7 @@ class LineageCanvas(Vertical):
         self.selected_column = ''
         self.trace: ColumnTrace | None = None
         self._trace_origin: tuple[str, str] | None = None
+        self._trace_operations: dict[tuple[str, str], tuple[str, ...]] = {}
         self.review: TraceReview | None = None
         self._review_changed_at = 0.0
         self.requested_review: TraceReview | None = None
@@ -1546,7 +1595,7 @@ class LineageCanvas(Vertical):
         self.hops = _HopBar(self)
 
     def compose(self) -> ComposeResult:
-        with HorizontalScroll(id='lineage-toolbar'):
+        with Horizontal(id='lineage-toolbar'):
             yield _SelectorInput('All', placeholder='+model+', compact=True, id='lineage-selector',
                                  tooltip='Filter the graph by resource and depth, e.g. +orders+ or All')
             yield Button('Find', id='lineage-find', compact=True)
@@ -1554,9 +1603,9 @@ class LineageCanvas(Vertical):
             yield Button('Actions', id='lineage-actions', compact=True)
             yield Button('Scope (0)', id='lineage-scope', compact=True,
                          tooltip='Review picks, including hidden ones, or the focused node. Resolve separately via dbt ls.')
-            yield Button('Details', id='lineage-inspect-node', compact=True)
+            yield Static('', id='lineage-toolbar-space')
             yield self.apply_ai
-            yield Button('Compare', id='lineage-compare', compact=True)
+            yield Button('Details', id='lineage-inspect-node', compact=True)
             yield Button(Content('[x]'), id='lineage-close', classes='pane-close', compact=True,
                          tooltip='Close Lineage (Esc / Ctrl+W)')
         yield Static('', id='lineage-active-view', markup=False)
@@ -1599,8 +1648,15 @@ class LineageCanvas(Vertical):
             self.call_after_refresh(self.view.center_node, self.focused_key)
 
     def on_resize(self, event: events.Resize) -> None:
-        self.set_class(event.size.width < 90, 'narrow')
-        self.set_class(event.size.width < 67, 'small')
+        self._fit_toolbar(event.size.width)
+
+    def _fit_toolbar(self, width: int) -> None:
+        # Reserve room for pending-file review even if it appears after resize.
+        available = width - (13 if self.apply_ai.patch else 0)
+        self.set_class(available < 90, 'narrow')
+        self.set_class(available < 67, 'small')
+        self.set_class(available < 44, 'tiny')
+        self._sync_diff_badge()
 
     def _shortcut(self, name: str, default: str) -> str:
         bindings = getattr(getattr(self.app, 'session', None), 'keybindings', {})
@@ -1620,7 +1676,7 @@ class LineageCanvas(Vertical):
         self.query_one('#lineage-view').tooltip = Content('Filters, branches and camera · ' + self._shortcut('view', 'w'))
         self.query_one('#lineage-close').tooltip = Content('Close Lineage · ' + self._shortcut('close', 'ctrl+w'))
         for control in self.query('#lineage-toolbar Button, #lineage-selector'):
-            if control.id in {'lineage-close', 'lineage-compare', 'lineage-apply-ai', 'lineage-view'}:
+            if control.id in {'lineage-close', 'lineage-apply-ai', 'lineage-view'}:
                 control.disabled = False
             else:
                 control.disabled = self.graph is None
@@ -1644,6 +1700,9 @@ class LineageCanvas(Vertical):
         state.update(' · '.join(active))
         self._sync_selection()
         self.query_one('#lineage-hop-controls').display = self.trace is not None
+        multiple = bool(self.trace and len(self.trace.edges) > 1)
+        self.query_one('#lineage-hop-prev').display = multiple
+        self.query_one('#lineage-hop-next').display = multiple
         self._sync_diff_badge()
         self.update_status()
 
@@ -1664,8 +1723,12 @@ class LineageCanvas(Vertical):
             origin, column = review.origin
             label = self.query_one('#lineage-trace-label', Static)
             node = self.graph.node(origin)
-            label.update(f'TRACE · {node.display_name}.{column} · {review.evidence}')
-            label.tooltip = Content(f'{node.full_name}.{column} · Known value paths only, not full impact.')
+            label.update(f'TRACE · {port_label(self.graph, origin, column)} · {review.evidence}')
+            tip = f'{node.full_name}.{column} · Known downstream models only, not row influence.'
+            if review.unresolved:
+                names = ', '.join(self.graph.node(k).display_name for k in nsmallest(6, review.unresolved))
+                tip += f'\nIncomplete evidence: {names}'
+            label.tooltip = Content(tip)
             count = len(review.models)
             button.label = f'Review {count} {"model" if count == 1 else "models"}…' if count else 'No model picks'
             button.tooltip = Content(f'{self._shortcut("review_trace", "r")} · Review the origin model and known '
@@ -1721,6 +1784,7 @@ class LineageCanvas(Vertical):
         if files != self.apply_ai.patch:
             self.apply_ai.patch = files
             self.apply_ai.display = bool(files)
+            self._fit_toolbar(self.size.width)
             self.yaml_entries = {p: staged_yaml_entries(patch) for p, patch in files.items()
                                  if p.lower().endswith(('.yml', '.yaml'))}
             single = next(iter(files)) if len(files) == 1 else ''
@@ -1762,6 +1826,11 @@ class LineageCanvas(Vertical):
             self.multi_selected.clear()
             self._picks_changed()
 
+    @property
+    def review_visible_keys(self) -> frozenset[str]:
+        """Visibility after accepting a proposal removes the previous dbt ls overlay."""
+        return self.visible_keys - self._scope_revealed if self._scope_revealed else self.visible_keys
+
     def set_execution_scope(self, scope: GraphSelectionScope | None) -> None:
         self.execution_scope = scope
         previous = self._scope_revealed
@@ -1790,8 +1859,11 @@ class LineageCanvas(Vertical):
         bar.set_class(report.mode.value == 'GIT_DIFF', 'mode-git')
         bar.set_class(report.mode.value == 'AI_REVIEW', 'mode-ai')
         is_shadow = report.mode.value == 'GIT_DIFF' and report.base_ref == 'shadow-base'
-        self.query_one('#lineage-init-git').display = is_shadow
-        self.query_one('#lineage-compare-switch').display = not is_shadow
+        inline = not self.has_class('tiny')
+        self.query_one('#lineage-inspect-diff').display = inline
+        self.query_one('#lineage-build-selector').display = inline
+        self.query_one('#lineage-init-git').display = inline and is_shadow
+        self.query_one('#lineage-compare-switch').display = inline and not is_shadow
         prefix = (
             f'BRANCH COMPARE · {report.label} (Read-only)'
             if report.mode.value == 'BRANCH_COMPARE'
@@ -1816,7 +1888,7 @@ class LineageCanvas(Vertical):
             parts = [error] if error else []
             if self.multi_selected:
                 hidden = len(self.multi_selected - self.visible_keys)
-                parts.append(f'{len(self.multi_selected)} selected' + (f' ({hidden} hidden)' if hidden else ''))
+                parts.append(f'{len(self.multi_selected)} picked' + (f' ({hidden} hidden)' if hidden else ''))
             if scope := self.execution_scope:
                 parts.append(f'dbt ls ({scope.verb}): {scope.total_selected} selected, '
                              f'{len(scope.indirect_test_ids)} indirect tests, {len(scope.excluded_unique_ids)} excluded')
@@ -1827,16 +1899,19 @@ class LineageCanvas(Vertical):
             if self.graph.limited and not self.review:
                 parts.append('Partial column evidence')
             if self.review:
-                hidden_models = len(self.review.models - self.visible_keys)
+                hidden_models = len(self.review.models - self.review_visible_keys)
                 if hidden_models:
                     parts.append(f'{hidden_models} hidden in proposal')
                 if self.review.partial or not self.review.models:
                     parts.append('Wider review: Scope → Downstream +')
-            if not self.multi_selected:
-                parts.append(self._shortcut('toggle_select', 'space') + ' pick')
-            if not self.review and not error:
-                parts.append(f'{len(self.visible_keys)} nodes · {round(self.view.zoom * 100)}%')
-                parts.append(self._shortcut('columns', 'c') + ' columns · ' + self._shortcut('trace', 't') + ' trace')
+            if not self.multi_selected and self.focused_key:
+                pick = ' Pick individually' if self.review else ' Pick'
+                parts.insert(0, self._shortcut('toggle_select', 'space') + pick)
+            if not self.review and not error and not self.multi_selected and not self.execution_scope:
+                total = len(self.visible_keys)
+                parts.append(f'{total} {"node" if total == 1 else "nodes"} · {round(self.view.zoom * 100)}%')
+                if self.focused_key:
+                    parts.append(self._shortcut('columns', 'c') + ' columns · ' + self._shortcut('trace', 't') + ' trace')
             if self.view.zoom <= 0.15:
                 parts.append('Overview limited · ' + self._shortcut('search', 'slash') + ' find')
             status.update(' · '.join(parts))
@@ -1847,6 +1922,7 @@ class LineageCanvas(Vertical):
             if focus and focus != self.focused_key:
                 self.focus_node(focus, center=False, notify=False)
             return
+        previous_focus = self.focused_key
         self.graph = graph
         available = graph.nodes.keys() | graph.test_nodes.keys()
         for removed in self._box_offsets.keys() - available:
@@ -1876,6 +1952,9 @@ class LineageCanvas(Vertical):
             else:
                 self._pin(None, None)
                 self.selected_column = ''
+        if self.focused_key and (self.focused_key != previous_focus or not any(
+                c.name == self.selected_column for c in graph.node(self.focused_key).columns)):
+            self.selected_column = self._traced_column(self.focused_key)
         try:
             selected = graph.select(self.selector, tests=self.tests, sources=self.sources, exposures=self.exposures)
         except ValueError:
@@ -1970,12 +2049,15 @@ class LineageCanvas(Vertical):
                 selected = self.graph.select(self.selector, tests=self.tests, sources=self.sources, exposures=self.exposures)
             selected = matching_nodes(self.graph, selected, self.filters, self.model_badges,
                                       self.impact_report, self.has_file_review)
+        if self._scope_revealed:
+            self._scope_revealed = self._scope_revealed - selected - self._revealed
         self.visible_keys = frozenset(selected | self._revealed | self._scope_revealed)
         traced = {key for key, _ in self.trace.columns if key in self.visible_keys} if self.trace else set()
         if self.focused_key not in self.visible_keys:
             origin = self._trace_origin[0] if self._trace_origin else ''
             self.focused_key = origin if origin in traced else min(traced or self.visible_keys, default='')
             self.selected_column = self._traced_column(self.focused_key)
+            self.hops.follow_cursor()
         self.effective_expanded = (self.visible_keys if self.columns else
                                    frozenset(self.visible_keys.intersection(self.expanded) | traced))
         layout = self._apply_offsets(layout_graph(self.graph, self.visible_keys, self.effective_expanded))
@@ -2045,13 +2127,14 @@ class LineageCanvas(Vertical):
             return self._trace_origin[1]
         return next((c.name for c in self.graph.node(key).columns if (key, c.name) in self.trace.columns), '')
 
-    def focus_node(self, key: str, *, center: bool = True, notify: bool = True) -> None:
+    def focus_node(self, key: str, *, center: bool = True, notify: bool = True, column: str = '') -> None:
         if not self.graph or key not in self.graph.nodes and key not in self.graph.test_nodes:
             return
         changed = key != self.focused_key
         self.focused_key = key
-        if changed:
-            self.selected_column = self._traced_column(key)
+        if changed or column:
+            self.selected_column = column or self._traced_column(key)
+            self.hops.follow_cursor()
         if key not in self.visible_keys:
             self._revealed.add(key)
             self._rebuild()
@@ -2060,7 +2143,7 @@ class LineageCanvas(Vertical):
             self.update_status()
             self.view.center_node(key)
         self.view.invalidate()
-        if changed:
+        if changed or column:
             self._sync_selection()
         if changed and notify:
             self.post_message(self.Focused(key))
@@ -2069,6 +2152,13 @@ class LineageCanvas(Vertical):
         self.trace, self._trace_origin = trace, origin
         self.requested_review = None
         self.review = TraceReview.from_trace(self.graph, origin, trace) if self.graph and origin and trace else None
+        self._trace_operations.clear()
+        if trace:
+            for edge in trace.edges:
+                port = edge.target_model, edge.target_col
+                if port not in self._trace_operations:
+                    op = operation_label(edge)
+                    self._trace_operations[port] = (f'{op} · line {edge.line}', op) if edge.line else (op,)
         self._review_changed_at = monotonic()
 
     def follow_column(self, key: str, column: str) -> None:
@@ -2095,6 +2185,7 @@ class LineageCanvas(Vertical):
         self.selected_column = column
         self._pin(trace, (key, column))
         self.hops.position = 0
+        self.hops.follow_cursor(initial=True)
         self._rebuild()
         self.view.zoom = max(1.0, self.view.zoom)
         self._sync_controls()
@@ -2114,9 +2205,7 @@ class LineageCanvas(Vertical):
             self.post_message(self.TraceChanged(self.focused_key))
 
     def focus_hop(self, key: str, column: str) -> None:
-        self.focus_node(key, center=False)
-        self.selected_column = column
-        self.inspector.sync()
+        self.focus_node(key, center=False, column=column)
         self.view.center_node(key)
         self.focus_view()
 
@@ -2401,8 +2490,15 @@ class LineageCanvas(Vertical):
         item('influence', 'Influence · rows, not values', checked=self.influence_mode)
         if self.has_class('small'):
             item('find', 'Find · ' + self._shortcut('search', 'slash'))
+            item('inspect-node', 'Details · ' + self._shortcut('inspector', 'i'), checked=self.inspector.display)
+        if self.has_class('tiny'):
+            item('actions', 'Actions · ' + self._shortcut('menu', 'm'), enabled=bool(key))
+            if self.impact_report:
+                item('inspect-diff', 'Inspect Diff', enabled=bool(key))
+                item('build-selector', 'dbt Build selector…')
+                if self.impact_report.mode.value == 'GIT_DIFF' and self.impact_report.base_ref == 'shadow-base':
+                    item('init-git', 'Init Git…')
         item('compare', 'Compare…')
-        item('inspect-node', 'Details · ' + self._shortcut('inspector', 'i'), checked=self.inspector.display)
         item('focus', ('Back' if self.neighborhood else 'Focus node') + ' · ' + self._shortcut('isolate', 'z'),
              enabled=bool(key or self.neighborhood))
         for direction, shortcut in (('upstream', 'u'), ('downstream', 'd')):

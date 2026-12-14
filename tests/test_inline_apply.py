@@ -164,11 +164,13 @@ def test_workspace_and_new_model_reviews_never_share_clicks_or_publication_basel
             assert app.editor.pending_patch is fresh
 
             # Queue both kinds of Apply, then switch chats before either dispatches.
+            assert await pilot.click('#proposal-group')
             app.query_one('#apply-file', Button).press()
             app.query_one('#ai-apply', Button).press()
             app.open_ai_chat(workspace.id)
             await pilot.pause()
             assert model.read_text() == before and app.editor.pending_patch is old
+            assert await pilot.click('#proposal-group')
             assert await pilot.click('#apply-file')
             await pilot.pause()
             assert model.read_text() == first and workspace.proposal is None
@@ -228,6 +230,7 @@ def test_native_header_after_partial_apply_does_not_follow_changed_page(tmp_path
             app.editor.action_undo()
             await pilot.pause()
             assert header.is_on_screen
+            assert await pilot.click('#proposal-group')
             assert await pilot.click('#apply-file')
             await pilot.pause()
             assert app.editor.text == after and not header.display and not app.editor.pending_patch
@@ -257,6 +260,7 @@ def test_new_file_applies_only_from_its_review(tmp_path, monkeypatch):
             assert chat is not None
             await open_review_path(app, pilot, test_path)
             assert isinstance(app.screen, NewFileReview) and not (home / test_path).exists()
+            assert await pilot.click('#proposal-group')
             assert await pilot.click(app.screen.query_one('#apply-file', Button))
             await pilot.pause()
             assert (home / test_path).read_text() == check, chat.status_text
@@ -292,6 +296,7 @@ def test_project_restart_recovers_only_outstanding_review(tmp_path, state):
             if state == 'one-hunk':
                 await apply_area(pilot, app.editor, 1)
             elif state == 'one-file':
+                assert await pilot.click('#proposal-group')
                 assert await pilot.click('#apply-file')
                 await pilot.pause()
 
@@ -340,6 +345,7 @@ def test_project_restart_recovers_only_outstanding_review(tmp_path, state):
                 assert resumed.query_one(FileReviewBar).is_on_screen
             await open_review_path(resumed, pilot, companion)
             assert isinstance(resumed.screen, NewFileReview)
+            assert await pilot.click('#proposal-group')
             assert await pilot.click(resumed.screen.query_one('#apply-file', Button))
             await pilot.pause()
             assert (home / companion).read_text() == check, restored.status_text
@@ -387,6 +393,7 @@ def test_restart_restores_partial_sql_only_on_original_page(tmp_path, parquet_so
             await pilot.pause()
             assert resumed.editor.text == partial and resumed.editor.pending_patch is not None
             assert len(resumed.editor.pending_patch.hunks) == 1
+            assert await pilot.click('#proposal-group')
             assert await pilot.click('#apply-file')
             await pilot.pause()
             assert resumed.editor.text == after and not resumed.session.history
