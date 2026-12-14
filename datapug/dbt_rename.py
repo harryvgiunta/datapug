@@ -232,9 +232,12 @@ def _nodes(root: Node | None) -> tuple[list[Node], set[int]]:
     return nodes, shared
 
 
+_YAML_LOADER = getattr(yaml, "CSafeLoader", yaml.SafeLoader)
+
+
 def _compose(text: str) -> Node | None:
     try:
-        root = yaml.compose(text, Loader=yaml.SafeLoader)
+        root = yaml.compose(text, Loader=_YAML_LOADER)
     except (yaml.YAMLError, RecursionError) as exc:
         raise DbtError(f"Cannot parse YAML safely: {exc}") from exc
     if root is not None and not isinstance(root, MappingNode):
@@ -316,7 +319,7 @@ def _yaml_replace(text: str, nodes: list[Node], shared: set[int], edits: dict[in
     if len(edits) > _PATCH_LIMIT or sum(map(len, edits.values())) > _PATCH_LIMIT:
         raise DbtError("Too many YAML references to rename safely.")
     try:
-        tokens = {tok.end_mark.index: tok for tok in yaml.scan(text, Loader=yaml.SafeLoader)
+        tokens = {tok.end_mark.index: tok for tok in yaml.scan(text, Loader=_YAML_LOADER)
                   if isinstance(tok, ScalarToken)}
     except (yaml.YAMLError, RecursionError) as exc:
         raise DbtError("Cannot map edited YAML values to their authored text.") from exc

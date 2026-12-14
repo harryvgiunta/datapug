@@ -1,4 +1,4 @@
-"""Review and delete one local dbt model, test file or subfolder, without editing references."""
+"""Review and delete one local dbt project file, model, test file or subfolder, without editing references."""
 from __future__ import annotations
 
 import os
@@ -25,7 +25,7 @@ _FIXED_PROJECT_FILES = frozenset({'dbt_project.yml', 'packages.yml', 'dependenci
 _OPTIONAL_PATH_LISTS = ('docs-paths', 'asset-paths', 'function-paths')
 _EXCLUDED_PATH_KEYS = ('target-path', 'log-path', 'packages-install-path')
 _TEST_YAML_CHAR_LIMIT = 16 * 1024 * 1024
-DeleteFileKind = Literal['model', 'test']
+DeleteFileKind = Literal['model', 'test', 'file']
 
 
 @dataclass(frozen=True)
@@ -108,13 +108,45 @@ def _unit_test_file(file: DbtFile, path: str) -> bool:
             and bool(tests) and all(isinstance(test, dict) for test in tests))
 
 
+def _is_deletable_file_path(relative: Path) -> bool:
+    name_folded = relative.name.casefold()
+    return (
+        not any(part.startswith('.') for part in relative.parts)
+        and relative.name not in _CONTROL_FILES
+        and name_folded not in _EXCLUDED
+        and name_folded not in _FIXED_PROJECT_FILES
+        and relative.suffix.lower() in _EDITABLE
+    )
+
+
+def can_delete_file_path(path: str) -> bool:
+    """Fast path-only check for offering Delete File on an already-opened project file."""
+    try:
+        relative = _canonical(path)
+    except DbtError:
+        return False
+    return _is_deletable_file_path(relative)
+
+
 def _policy(project: DbtFiles, relative: Path, dirty: Collection[str], kind: DeleteFileKind) -> None:
     path = relative.as_posix()
-    target = project.editable_path(path)
-    if not _source_path(project, relative, kind, _source_roots(project, kind)):
-        raise DbtError('Select a SQL or Python model under a configured model-path.' if kind == 'model' else
-                       'Select a SQL test under a configured test-path, or a standalone unit-test YAML file. '
-                       'Fixture files cannot be deleted as tests.')
+    if kind == 'file':
+        if project.config_error:
+            raise DbtError('Fix dbt_project.yml before deleting a file.')
+        name_folded = relative.name.casefold()
+        if name_folded in _FIXED_PROJECT_FILES:
+            raise DbtError(f'Cannot delete protected dbt project file: {path}.')
+        if any(part.startswith('.') for part in relative.parts) or relative.name in _CONTROL_FILES or name_folded in _EXCLUDED:
+            raise DbtError(f'Cannot delete hidden or protected file: {path}.')
+        target = project.editable_path(path)
+        if relative.suffix.lower() not in _EDITABLE or not project._visible(target):
+            raise DbtError(f'Select an editable local project file (.sql, .yml, .yaml, .md, .csv, .py): {path}.')
+    else:
+        target = project.editable_path(path)
+        if not _source_path(project, relative, kind, _source_roots(project, kind)):
+            raise DbtError('Select a SQL or Python model under a configured model-path.' if kind == 'model' else
+                           'Select a SQL test under a configured test-path, or a standalone unit-test YAML file. '
+                           'Fixture files cannot be deleted as tests.')
     _check_spelling(project.root, relative)
     controls = {Path('dbt_project.yml'), Path('.dbtignore')}
     for parent in relative.parents:
@@ -138,12 +170,30 @@ def deletable_files(project: DbtFiles, *, kind: DeleteFileKind = 'model') -> tup
     """List owned source files in a bounded walk; inspect YAML only to exclude shared properties."""
     try:
         project = _fresh(project)
-        by_suffix = _source_roots(project, kind)
-        roots = {p.relative_to(project.root) for paths in by_suffix.values() for p in paths}
-        ancestors = {parent for root in roots for parent in root.parents}
+        if kind == 'file' and project.config_error:
+            raise DbtError('Fix dbt_project.yml before deleting a file.')
         if _reparse(project.root / '.gitignore') or _reparse(project.root / '.dbtignore'):
             raise DbtError('Reparse points are not supported for file deletion.')
         ignored = DbtIgnore(project)
+
+        if kind == 'file':
+            def skip_file_dir(relative: str) -> bool:
+                directory = project.root / Path(relative)
+                return (_reparse(directory) or _nested(directory) or _reparse(directory / '.gitignore')
+                        or ignored.git_ignored(relative))
+
+            result = []
+            for p in project.paths(ignore_directory=skip_file_dir, include_companions=False):
+                path = Path(p)
+                if (not _is_deletable_file_path(path) or not project._visible(project.root / path)
+                        or _reparse(project.root / path) or ignored.match_file(p)):
+                    continue
+                result.append(p)
+            return tuple(result)
+
+        by_suffix = _source_roots(project, kind)
+        roots = {p.relative_to(project.root) for paths in by_suffix.values() for p in paths}
+        ancestors = {parent for root in roots for parent in root.parents}
 
         def skip(relative: str) -> bool:
             path = Path(relative)
@@ -175,7 +225,8 @@ def deletable_files(project: DbtFiles, *, kind: DeleteFileKind = 'model') -> tup
             result.append(p)
         return tuple(result)
     except OSError as exc:
-        raise DbtError(f'Cannot list {kind} files for deletion: {exc}') from exc
+        label = 'project' if kind == 'file' else kind
+        raise DbtError(f'Cannot list {label} files for deletion: {exc}') from exc
 
 
 def plan_file_delete(project: DbtFiles, path: str, *, kind: DeleteFileKind = 'model',
@@ -187,7 +238,8 @@ def plan_file_delete(project: DbtFiles, path: str, *, kind: DeleteFileKind = 'mo
         _policy(project, relative, dirty, kind)
         identity = project._identity(path)
         if identity is None or not stat.S_ISREG(identity.st_mode):
-            raise DbtError(f'Select an existing regular {kind} file: {path}.')
+            noun = 'file' if kind == 'file' else f'{kind} file'
+            raise DbtError(f'Select an existing regular {noun}: {path}.')
         before = project.read(path)
         if kind == 'test' and relative.suffix.lower() in {'.yml', '.yaml'} and not _unit_test_file(before, path):
             raise DbtError('This YAML is not a standalone unit-test file. Edit its test entries instead; '

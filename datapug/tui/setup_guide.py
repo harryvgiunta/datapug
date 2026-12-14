@@ -269,11 +269,11 @@ class SetupGuide(ModalScreen[str]):
         if session.ai_credentials_missing:
             provider += " (remembered credentials unavailable)"
         mode_labels = {
+            "trusted_host": "Trusted host (default · host shell)",
             "overlay": "Confined overlay (no shell)",
             "sandbox": "Container sandbox",
-            "trusted_host": "Trusted host (uncontained)",
         }
-        mode = mode_labels.get(session.ai_execution_mode(), "Confined overlay (no shell)")
+        mode = mode_labels.get(session.ai_execution_mode(), "Trusted host (default · host shell)")
         hooks = " → ".join(session.ai_post_hooks) if session.ai_post_hooks else "none"
         hooks_auth = _on_off(session.ai_dbt_hooks_authorized)
         history = _on_off(session.chat_history_grant() is not None)

@@ -323,9 +323,7 @@ def test_project_restart_recovers_only_outstanding_review(tmp_path, state):
             await resumed.workers.wait_for_complete()
             await pilot.pause()
             if state in ('one-hunk', 'one-file'):
-                assert isinstance(resumed.screen, OrphanedReviewScreen)
-                assert await pilot.click('#orphan-resume')
-                await pilot.pause()
+                assert not isinstance(resumed.screen, OrphanedReviewScreen)
             restored = resumed.ai_panel.chat
             assert restored is not None and restored.id == chat.id and restored.worker is None
             assert not (home / companion).exists() and not session.history

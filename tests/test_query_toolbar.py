@@ -56,6 +56,20 @@ async def test_toolbar_new_query_opens_blank_page_without_running(size, tmp_path
         app.open_page(original)
         assert app.editor.text == draft and app.editor.cursor_location == (0, 7)
 
+        # Toolbar New query button (#toolbar-new-query) is always visible across wide, compact and tiny viewports
+        # and creates a scratch query page without running SQL.
+        toolbar_new = app.query_one("#toolbar-new-query", Button)
+        assert toolbar_new.display and toolbar_new.is_on_screen
+        assert await pilot.click(toolbar_new)
+        assert app._document_identity and app._document_identity != original and app.editor.text == ""
+        assert not session.history
+
+        # Even in tiny viewports or compact maximized-output (context-only), New query cannot be hidden.
+        await pilot.resize_terminal(44, 15)
+        await pilot.pause()
+        assert toolbar_new.display and toolbar_new.is_on_screen
+        assert new.display and new.is_on_screen
+
 
 @async_test
 async def test_run_at_caret_does_not_execute_neighbouring_statements(tmp_path, parquet_source):
@@ -458,3 +472,67 @@ async def test_run_context_tooltip_and_pointer_execute_only_the_caret_statement(
         assert await pilot.click("#run-statement")
         await app.workers.wait_for_complete()
         assert app._main_outcome.rows == [[";"]] and "unwanted" not in parquet_source.datasets
+
+
+@async_test
+async def test_datapug_brand_menu_accesses_sidebars_and_settings(sqlite_project):
+    from datapug.tui.query_toolbar import QueryActions
+    from datapug.tui.settings import SettingsScreen
+
+    app = DataPugApp(Session(dbt_root=sqlite_project))
+    async with app.run_test(size=(130, 38)) as pilot:
+        await app.workers.wait_for_complete()
+        await pilot.pause()
+        brand = app.query_one("#workspace-brand", Button)
+        explorer = app.query_one("#explorer-slot")
+        assistant = app.query_one("#assistant-slot")
+        assert brand.is_on_screen and explorer.is_on_screen and not assistant.is_on_screen
+
+        async def choose_brand_item(option_id: str, *, via: str = "click") -> None:
+            if via == "click":
+                assert await pilot.click("#workspace-brand")
+            elif via == "mark":
+                assert await pilot.click("#brand-mark")
+            else:
+                await pilot.press("alt+m")
+            await pilot.pause()
+            assert isinstance(app.screen, QueryActions)
+            menu = app.screen.query_one("#query-action-list", OptionList)
+            assert str(menu.border_title) == "DataPug"
+            idx = menu.get_option_index(option_id)
+            menu.highlighted = idx
+            await pilot.press("enter")
+            await pilot.pause()
+
+        # 1. Hide and reopen Left sidebar (Explorer).
+        await choose_brand_item("left-hide")
+        assert not explorer.is_on_screen
+        await choose_brand_item("left-open")
+        assert explorer.is_on_screen and explorer.has_focus_within
+
+        # 2. Open Right sidebar (AI Chat), switch to Runs, then hide Right sidebar.
+        await choose_brand_item("right-ai")
+        assert assistant.is_on_screen and app.ai_panel.is_on_screen
+        await choose_brand_item("right-runs")
+        assert assistant.is_on_screen and app._sidebar.view == "runs"
+        await choose_brand_item("right-hide")
+        assert not assistant.is_on_screen
+
+        # 3. Open Settings via clicking >_ brand mark.
+        await choose_brand_item("settings", via="mark")
+        assert isinstance(app.screen, SettingsScreen)
+        await pilot.press("escape")
+        await pilot.pause()
+
+        # 4. Keyboard Alt+M opens the menu even in narrow layout and Esc returns focus to editor.
+        app.editor.focus()
+        await pilot.resize_terminal(56, 26)
+        await pilot.pause()
+        assert not brand.is_on_screen
+        await pilot.press("alt+m")
+        await pilot.pause()
+        assert isinstance(app.screen, QueryActions)
+        await pilot.press("escape")
+        await pilot.pause()
+        assert app.editor.has_focus
+

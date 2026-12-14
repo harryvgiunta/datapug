@@ -22,7 +22,7 @@ from sqlglot.optimizer.scope import Scope, traverse_scope, walk_in_scope
 from sqlglot.tokenizer_core import Token, TokenType
 import yaml
 
-from datapug.dbt import DbtError, _UniqueLoader, yaml_error_hint
+from datapug.dbt import DbtError, _UniqueLoader, _refine_yaml_error, yaml_error_hint
 from datapug.dbt_index import DbtIndex, DbtResource, _calls, _tags, template_calls
 from datapug.dbt_jinja import syntax_span
 from datapug.dbt_lint import call_warnings, projection_problems, select_warnings, types_incompatible
@@ -288,6 +288,7 @@ def _yaml_analysis(text: str) -> DbtAnalysis:
                 todo.extend((child, depth + 1) for child in item.value)
         value = loader.construct_document(node) if node is not None else None
     except yaml.YAMLError as exc:
+        exc = _refine_yaml_error(text, exc)
         mark = getattr(exc, "problem_mark", None) or getattr(exc, "context_mark", None)
         offset = mark.index if mark else getattr(exc, "position", None)
         if type(offset) is not int or not 0 <= offset <= len(text):

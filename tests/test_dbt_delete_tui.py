@@ -6,11 +6,12 @@ from textual.widgets import Button, OptionList, Static
 
 from datapug.keybindings import DEFAULT_COMPLETION_KEYS
 from datapug.tui.app import DataPugApp
-from datapug.tui.dbt import DbtDeleteFolderScreen
+from datapug.tui.dbt import DbtDeleteFileScreen, DbtDeleteFolderScreen
 from datapug.tui.settings import binding_rows
 from tests.test_dbt_commands_tui import choose_project_item
 from tests.test_dbt_exchange import project, put, source
 from tests.test_dbt_workspace import open_home, select, tree_node, workspace
+from tests.test_integration_command_effects import command
 from tests.test_native_tui import async_test
 from tests.toolbar_support import action_available, choose_action
 
@@ -157,15 +158,27 @@ async def test_tree_delete_key_removes_empty_folder_and_protects_roots(tmp_path)
     app = DataPugApp(workspace(tmp_path))
     async with app.run_test(size=(130, 45)) as pilot:
         tree = await open_home(app, pilot, home)
-        assert "Delete delete folder" in str(app.query_one("#dbt-explorer-status", Static).content)
+        assert "Delete delete file/folder" in str(app.query_one("#dbt-explorer-status", Static).content)
 
-        # Pressing Delete on Actions or a file leaf does not open Delete Folder.
+        # Pressing Delete on Actions does nothing; pressing Delete on a file leaf opens Delete File (Cancel default).
         await focus_tree_node(tree, pilot, "actions")
         await pilot.press("delete")
-        assert not isinstance(app.screen, DbtDeleteFolderScreen)
+        assert not isinstance(app.screen, (DbtDeleteFolderScreen, DbtDeleteFileScreen))
         await focus_tree_node(tree, pilot, ("file", "models/keep.sql"))
         await pilot.press("delete")
-        assert not isinstance(app.screen, DbtDeleteFolderScreen)
+        assert isinstance(app.screen, DbtDeleteFileScreen)
+        assert app.screen.query_one("#dbt-close", Button).has_focus
+        await pilot.press("enter")
+        assert keep.is_file() and not isinstance(app.screen, DbtDeleteFileScreen)
+
+        # Pressing Delete on protected dbt_project.yml refuses safely.
+        await focus_tree_node(tree, pilot, ("file", "dbt_project.yml"))
+        await pilot.press("delete")
+        assert isinstance(app.screen, DbtDeleteFileScreen)
+        assert app.screen.query_one("#dbt-delete-confirm", Button).disabled
+        assert "protected" in str(app.screen.query_one("#dbt-message", Static).content).lower()
+        await pilot.press("escape")
+        assert (home / "dbt_project.yml").is_file()
 
         # Pressing Delete on configured root folders refuses safely.
         await focus_tree_node(tree, pilot, ("group", "tests"))
@@ -329,3 +342,95 @@ async def test_delete_folder_refuses_changed_review_without_detaching_pages(tmp_
 def test_delete_folder_keybinding_is_registered_in_settings():
     rows = binding_rows(DEFAULT_COMPLETION_KEYS, {})
     assert any(row.action == "edit-key" and row.value == "dbt_tree_delete_folder" for row in rows)
+
+
+@pytest.mark.parametrize("use_yaml_form", [False, True])
+@async_test
+async def test_editor_delete_yaml_file_preserves_unlinked_draft_and_model(tmp_path, use_yaml_form):
+    home = project(tmp_path)
+    model = put(home, "models/big_model.sql", "select 1 as id, 'active' as status\n")
+    yml_path = "models/big_model_tests.yml"
+    yml_text = (
+        "version: 2\n"
+        "models:\n"
+        "  - name: big_model\n"
+        "    columns:\n"
+        "      - name: id\n"
+        "        data_tests: [unique, not_null]\n"
+        "      - name: status\n"
+        "        data_tests:\n"
+        "          - accepted_values:\n"
+        "              values: ['active', 'closed']\n"
+    )
+    yml_file = put(home, yml_path, yml_text)
+    app = DataPugApp(workspace(tmp_path))
+    async with app.run_test(size=(135, 45)) as pilot:
+        tree = await open_home(app, pilot, home)
+        await select(tree, pilot, ("file", "dbt_project.yml"))
+        assert not await action_available(app, pilot, "dbt-delete-file")
+
+        await select(tree, pilot, ("file", "models/big_model.sql"))
+        model_page = app._document_identity
+        await select(tree, pilot, ("file", yml_path))
+        yml_page = app._document_identity
+        if use_yaml_form:
+            await pilot.press("alt+y")
+            assert app._yaml_form_page == yml_page
+
+        await choose_action(app, pilot, "dbt-delete-file")
+        assert isinstance(app.screen, DbtDeleteFileScreen)
+        assert app.screen.query_one("#dbt-delete-path", Static).content == str(yml_file)
+        assert app.screen.query_one("#dbt-close", Button).has_focus
+        await pilot.press("enter")  # Cancel is the safe default.
+        assert yml_file.read_text() == yml_text and app._document_identity == yml_page
+
+        await choose_action(app, pilot, "dbt-delete-file")
+        await pilot.press("tab", "enter")
+        await app.workers.wait_for_complete()
+        assert not yml_file.exists() and tree_node(tree.root, ("file", yml_path)) is None
+        assert model.read_text() == "select 1 as id, 'active' as status\n"
+        assert app._document_identity == model_page and yml_page not in app.session.open_page_ids()
+        assert app._yaml_form_page is None
+        archived = next(p for p in app.session.workspace["pages"] if p["id"] == yml_page)
+        assert archived["document"] == yml_text and "dbt_file" not in archived
+        app.open_page(yml_page)
+        assert app._dbt_file is None and app.editor.text == yml_text
+
+
+@pytest.mark.parametrize("entry", ["tree-key", "tree-action", "project-menu", "palette"])
+@async_test
+async def test_delete_file_from_tree_pickers_and_palette_removes_yaml_file(tmp_path, entry):
+    home = project(tmp_path)
+    model = put(home, "models/big_model.sql", "select 1 as id\n")
+    yml_path = "models/big_model_tests.yml"
+    yml_file = put(home, yml_path, "version: 2\nmodels:\n  - name: big_model\n    columns:\n      - name: id\n        data_tests: [unique, not_null]\n")
+    app = DataPugApp(workspace(tmp_path))
+    async with app.run_test(size=(135, 45)) as pilot:
+        tree = await open_home(app, pilot, home)
+        await select(tree, pilot, ("file", "models/big_model.sql"))
+        page = app._document_identity
+        if entry == "tree-key":
+            await focus_tree_node(tree, pilot, ("file", yml_path))
+            await pilot.press("delete")
+        else:
+            if entry == "tree-action":
+                await select(tree, pilot, ("action", "dbt-delete-file"))
+            elif entry == "project-menu":
+                await choose_action(app, pilot, "dbt-project-actions")
+                await choose_project_item(app, pilot, "dbt-delete-file")
+            else:
+                await command(app, pilot, "dbt-delete-file")
+            await app.workers.wait_for_complete()
+            picker = app.screen.query_one("#dbt-delete-files", OptionList)
+            assert "dbt_project.yml" not in {opt.id for opt in picker.options}
+            picker.highlighted = picker.get_option_index(yml_path)
+            picker.focus()
+            await pilot.press("enter")
+        assert isinstance(app.screen, DbtDeleteFileScreen)
+        assert app.screen.query_one("#dbt-delete-path", Static).content == str(yml_file)
+        assert app.screen.query_one("#dbt-close", Button).has_focus
+        assert await pilot.click("#dbt-delete-confirm")
+        await app.workers.wait_for_complete()
+        assert not yml_file.exists() and tree_node(tree.root, ("file", yml_path)) is None
+        assert model.read_text() == "select 1 as id\n"
+        assert app._document_identity == page and app.editor.text == "select 1 as id\n"

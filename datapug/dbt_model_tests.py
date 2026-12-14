@@ -414,7 +414,7 @@ def collect_model_tests(
         if path not in yaml_cache:
             try:
                 text = index.read(path)
-                yaml_cache[path] = yaml.compose(text, Loader=yaml.BaseLoader)
+                yaml_cache[path] = yaml.compose(text, Loader=getattr(yaml, "CBaseLoader", yaml.BaseLoader))
             except (DbtError, OSError, yaml.YAMLError, RecursionError):
                 yaml_cache[path] = None
         return yaml_cache[path]

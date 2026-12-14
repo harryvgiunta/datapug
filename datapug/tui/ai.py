@@ -8,6 +8,7 @@ import traceback
 from collections.abc import Callable
 from dataclasses import asdict, dataclass, field, replace
 from functools import cached_property, partial
+from io import StringIO
 from pathlib import Path
 from time import monotonic
 from typing import TYPE_CHECKING, Any, Literal, Self, cast
@@ -17,13 +18,11 @@ from rich.text import Text
 from textual import events, on
 from textual.app import ComposeResult
 from textual.binding import Binding
-from textual.color import Color
 from textual.containers import Horizontal, HorizontalScroll, Vertical, VerticalScroll
-from textual.content import Content, Span
+from textual.content import Content
 from textual.css.query import NoMatches
 from textual.message import Message
 from textual.screen import ModalScreen
-from textual.style import Style
 from textual.timer import Timer
 from textual.widgets import Button, Checkbox, Input, OptionList, Select, Static, TextArea
 from textual.widgets.option_list import Option
@@ -33,7 +32,7 @@ from textual.worker import Worker
 from datapug.ai import client
 from datapug.ai.context import AIProposal
 from datapug.ai.dbt_naming import naming_examples
-from datapug.ai.diagnostics import AIDiagnostics
+from datapug.ai.diagnostics import AIDiagnostics, secret_forms
 from datapug.ai.evidence import Attachment, EVIDENCE_SYSTEM, reviewed_answer
 from datapug.ai.host_tools import HostToolBroker, ToolReceipt
 from datapug.ai.overlay import StagedFunctionDraft, WorkspaceOverlay
@@ -73,81 +72,162 @@ _REPLY_COMPLETE = "Response complete. Reply below to continue."
 _EXECUTION_BADGE: dict[str, str] = {
     "overlay": "Confined",
     "sandbox": "Container sandbox",
-    "trusted_host": "Trusted host · UNCONTAINED",
+    "trusted_host": "Trusted host · Host shell",
 }
 
-STAGE_SAYINGS = {
-    "general": (
-        "Starting agent session...",
-        "Inspecting workspace context...",
-        "Reviewing your request...",
-    ),
-    "schema": (
-        "Inspecting schema metadata...",
-        "Checking tables and columns...",
-    ),
-    "query_history": ("Checking permitted query history...",),
-    "functions": ("Inspecting saved local functions...",),
-    "generating": (
-        "Drafting response and staged changes...",
-        "Working through the task...",
-    ),
-    "validate_sql": ("Checking SQL syntax and structure...",),
-    "test_query": ("Running read-only database check...",),
-    "files": ("Reading and staging files in isolated overlay...",),
-    "dbt": ("Coordinating approved dbt execution...",),
-    "shell": ("Running command inside workspace runner...",),
+# Only these local labels (never RPC tool names, arguments or results) reach the activity line.
+_TOOL_LABELS = {
+    "list_files": "File list",
+    "read_file": "File read",
+    "search_files": "File search",
+    "write_file": "File draft",
+    "edit_file": "File edit",
+    "delete_file": "File deletion draft",
+    "move_file": "File move draft",
+    "read_current_sql": "SQL read",
+    "stage_sql_page": "SQL draft",
+    "inspect_schema": "Schema lookup",
+    "refresh_schema": "Schema refresh",
+    "validate_sql": "SQL validation",
+    "explain_query": "Query plan",
+    "test_query": "Query test",
+    "sample_table": "Table sample",
+    "profile_table": "Table profile",
+    "read_query_history": "History lookup",
+    "list_local_functions": "Function list",
+    "stage_function_draft": "Function draft",
+    "request_save_function": "Function save request",
+    "run_dbt": "dbt request",
+    "run_command": "Command request",
 }
 
 
-def stage_saying(stage: str, turn: int) -> str:
-    """Stable for a whole stage and turn; never advance on a clock or token."""
-    sayings = STAGE_SAYINGS.get(stage) or STAGE_SAYINGS["general"]
-    saying = sayings[max(0, turn - 1) % len(sayings)]
-    if stage == "validate_sql":
-        saying += " Offline lexical/template checks only; not server execution."
-    return saying
+_MAX_STREAM_STEPS = 24
+_MAX_THINKING_CHARS = 1800
+_SAFE_PATH_TOOLS = frozenset({
+    "read_file", "write_file", "edit_file", "delete_file",
+    "move_file", "list_files", "search_files",
+})
 
 
-class ChatStatus(Static):
-    """Sweep the theme accent over the saying, without changing the status text."""
+def _clean_stream_chunk(text: str) -> str:
+    return "".join(ch for ch in text if ch in "\n\t" or (ch.isprintable() and ord(ch) >= 32))
 
-    _wave_length = 0
 
-    def set_status(self, text: str, *, wave_length: int = 0) -> None:
-        self._wave_length = wave_length
-        self.display = bool(text)
-        if text != self.content:
-            self.update(text)
-        self._sync_animation()
+def _safe_tool_hint(tool_name: str, data: dict[str, Any], stream_secrets: tuple[str, ...]) -> str:
+    """Extract only safe workspace-relative path/glob hints for file tools; never query/content/result payloads."""
+    if tool_name not in _SAFE_PATH_TOOLS:
+        return ""
+    args = data.get("args")
+    if not isinstance(args, dict):
+        return ""
+    hint = ""
+    if tool_name == "move_file":
+        src, dst = args.get("source"), args.get("destination")
+        if isinstance(src, str) and isinstance(dst, str) and src.strip() and dst.strip():
+            hint = f"{src.strip()} → {dst.strip()}"
+    elif tool_name == "list_files":
+        prefix = args.get("prefix")
+        if isinstance(prefix, str) and prefix.strip():
+            hint = prefix.strip()
+    elif tool_name == "search_files":
+        glob = args.get("glob")
+        if isinstance(glob, str) and glob.strip():
+            hint = glob.strip()
+    else:
+        path = args.get("path")
+        if isinstance(path, str) and path.strip():
+            hint = path.strip()
+    if not hint:
+        return ""
+    hint = " ".join(hint.split())[:100]
+    if not hint or not hint.isprintable():
+        return ""
+    try:
+        client.reject_credentials(hint, stream_secrets)
+    except client.CredentialEcho:
+        return ""
+    return hint
 
-    def _sync_animation(self) -> None:
-        animate = self._wave_length and self.is_on_screen and self.app.animation_level != "none"
-        interval = 1 / 12 if animate else None
-        if self.auto_refresh != interval:
-            self.auto_refresh = interval
-            self.refresh()
 
-    def on_show(self) -> None:
-        self._sync_animation()
+@dataclass
+class _TurnActivity:
+    """Ephemeral live turn snapshot + bounded hideable stream (never persisted to chat transcript)."""
 
-    def on_hide(self) -> None:
-        self.auto_refresh = None
+    phase: str
+    started: float = field(default_factory=monotonic)
+    last_event: float | None = None
+    tools: int = 0
+    retries: int = 0
+    reply: StringIO = field(default_factory=StringIO, repr=False)
+    steps: list[str] = field(default_factory=list, repr=False)
+    thinking: str = field(default="", repr=False)
+    thinking_chars: int = 0
+    thinking_withheld: bool = False
+    stream_version: int = 0
 
-    def render(self):
-        if self.auto_refresh is None:
-            return super().render()
-        accent = Color.parse(self.app.theme_variables["accent"])
-        base = self.visual_style.foreground
-        if base is None:
-            return super().render()
-        radius = 5
-        peak = int(monotonic() * 12) % (self._wave_length + 2 * radius) - radius
-        spans = [
-            Span(i, i + 1, Style(foreground=base.blend(accent, 1 - abs(i - peak) / radius)))
-            for i in range(max(0, peak - radius + 1), min(self._wave_length, peak + radius))
-        ]
-        return Content(str(self.content), spans)
+    def note(self, phase: str) -> None:
+        self.phase = phase
+        self.last_event = monotonic()
+
+    def add_step(self, line: str, *, replace_prefix: str = "") -> None:
+        cleaned = " ".join(_clean_stream_chunk(line).split())[:140]
+        if not cleaned:
+            return
+        if replace_prefix and self.steps and self.steps[-1].startswith(replace_prefix):
+            self.steps[-1] = cleaned
+        elif not self.steps or self.steps[-1] != cleaned:
+            self.steps.append(cleaned)
+            if len(self.steps) > _MAX_STREAM_STEPS:
+                del self.steps[:-_MAX_STREAM_STEPS]
+        self.stream_version += 1
+        self.last_event = monotonic()
+
+    def append_thinking(self, delta: str) -> None:
+        cleaned = _clean_stream_chunk(delta)
+        if not cleaned:
+            return
+        self.thinking_chars += len(cleaned)
+        combined = self.thinking + cleaned
+        if len(combined) > _MAX_THINKING_CHARS:
+            combined = "…" + combined[-(_MAX_THINKING_CHARS - 1):]
+        self.thinking = combined
+        self.stream_version += 1
+        self.last_event = monotonic()
+
+    def stream_text(self) -> str:
+        sections: list[str] = []
+        if self.steps:
+            sections.append("\n".join(self.steps))
+        if self.thinking_withheld:
+            sections.append("Thinking:\n[reasoning withheld]")
+        elif self.thinking.strip():
+            sections.append(f"Thinking:\n{self.thinking.strip()}")
+        return "\n".join(sections)
+
+    def summary(self) -> str:
+        now = monotonic()
+        minutes, seconds = divmod(int(now - self.started), 60)
+        quiet = int(now - (self.last_event or self.started))
+        parts = [f"{minutes}:{seconds:02}"]
+        if quiet >= 5:
+            parts.append(f"{quiet}s quiet")  # Keep silence visible even when the phase is clipped.
+        parts.append(self.phase)
+        if chars := self.reply.tell():
+            parts.append(f"{chars} char{'s' if chars != 1 else ''}")
+        elif self.thinking_chars and not self.thinking_withheld:
+            parts.append(f"{self.thinking_chars} thought")
+        if self.tools:
+            parts.append(f"{self.tools} tool{'s' if self.tools != 1 else ''}")
+        if self.retries:
+            parts.append(f"{self.retries} {'retry' if self.retries == 1 else 'retries'}")
+        return " · ".join(parts)
+
+
+class ActivityToggle(Button):
+    """Keep the steering draft focused on a mouse toggle; still reachable with Tab."""
+
+    FOCUS_ON_CLICK = False
 
 
 class ComposerArea(DraftTextArea):
@@ -516,7 +596,8 @@ class AIChat:
     attachment: Attachment | None = field(default=None, repr=False)
     pending_prompt: str = ""
     request_messages: list[dict] = field(default_factory=list)
-    partial: str = ""
+    activity: _TurnActivity | None = None
+    activity_hidden: bool = False
     diagnostics: AIDiagnostics = field(default_factory=AIDiagnostics)
     save_error: str = ""
     ui_request: RpcUIRequest | None = None
@@ -525,7 +606,7 @@ class AIChat:
     ui_other: str = ""
     stage: str = ""
     settled: bool = True
-    execution_mode: ExecutionMode = "overlay"
+    execution_mode: ExecutionMode = "trusted_host"
     placeholder: bool = False
     _patch_proposal: AIProposal | None = field(default=None, init=False, repr=False)
     _patches: dict[str | None, LinePatch] = field(default_factory=dict, init=False, repr=False)
@@ -699,19 +780,15 @@ class AIChats:
     def is_read(self, chat: AIChat) -> bool:
         return any(self._foreground(chat, panel) for panel in self.panels())
 
-    def changed(self, chat: AIChat, *, conversations: bool = True) -> None:
+    def changed(self, chat: AIChat) -> None:
         if self.closing or self.chats.get(chat.id) is not chat:
             return
         for panel in self.panels():
             if panel.chat_id == chat.id:
-                if conversations:
-                    panel._draw_chat()
-                else:
-                    panel._draw_transcript(chat)
-            elif conversations and panel.review is not None:
+                panel._draw_chat()
+            elif panel.review is not None:
                 panel.review.sync()
-        if conversations:
-            self.refresh_conversations()
+        self.refresh_conversations()
 
     def refresh_conversations(self) -> None:
         refresh_badges = getattr(self.app, "refresh_model_badges", None)
@@ -936,13 +1013,6 @@ class AIChats:
                 panel.open()
         self.refresh_conversations()
 
-    def set_stage(self, chat: AIChat, stage: str, generation: int) -> None:
-        if generation != chat.generation or chat.status != "working":
-            return
-        chat.stage = stage
-        chat.status_text = stage_saying(stage, chat.turns)
-        self.changed(chat)
-
     def discard(self, chat_ids: list[str]) -> None:
         """Revoke requests and detach views before any autosave can run again."""
         removed = set(chat_ids)
@@ -958,7 +1028,7 @@ class AIChats:
             self._spawn_bg(self.runtime.cancel_chat(chat_id))
             chat.request_messages = []
             chat.pending_prompt = ""
-            chat.partial = ""
+            chat.activity = None
             chat.proposal = None
         for panel in self.panels():
             if panel.chat_id in removed:
@@ -1057,9 +1127,7 @@ class AIChats:
             self.changed(chat)
             return False
         config = self.effective_config(chat)
-        chat.diagnostics.protect([
-            config.api_key,
-            config.headers,
+        source_secrets = [
             *(profile.get("password", "") for profile in self.session.postgres_profiles),
             *(source.postgres.get("password", "") for source in self.session.sources.values()),
             *(profile.get("api_token", "") for profile in self.session.d1_profiles),
@@ -1068,7 +1136,8 @@ class AIChats:
                 for source in self.session.sources.values()
                 if source.kind == "d1-live"
             ),
-        ])
+        ]
+        chat.diagnostics.protect([config.api_key, config.headers, *source_secrets])
         try:
             config.validate()
         except CredentialError as exc:
@@ -1133,12 +1202,12 @@ class AIChats:
             chat.pending_prompt = prompt
             chat.transcript += f"You: {prompt}\n\n"
             chat.input = ""
-            chat.partial = ""
+            chat.activity = _TurnActivity("Waiting for evidence reply")
             chat.status = "working"
             chat.settled = True
             chat.unread = False
-            chat.stage = "general"
-            chat.status_text = "Asking configured provider about reviewed evidence…"
+            chat.stage = ""
+            chat.status_text = ""
             chat.worker = self.app.run_worker(
                 partial(
                     self._respond_evidence,
@@ -1309,7 +1378,11 @@ class AIChats:
             return await self._prompt_ui(chat, generation, req)
 
         dbt_action = (
-            ChatDbtAction(self, chat, target, generation, ask_approval=ask_ui_request)
+            ChatDbtAction(
+                self, chat, target, generation,
+                ask_approval=ask_ui_request,
+                preapproved=(exec_mode == "trusted_host"),
+            )
             if dbt_home and not advice_only
             else None
         )
@@ -1354,6 +1427,9 @@ class AIChats:
                 return False, f"Failed to save function: {exc}"
 
         def on_tool_receipt(receipt: ToolReceipt) -> None:
+            if chat.generation == generation and chat.activity is not None:
+                label = _TOOL_LABELS.get(receipt.tool, "Tool")
+                chat.activity.note(f"{label} ended" if receipt.ok else f"{label} error")
             chat.diagnostics.record(f"Tool receipt · {receipt.tool}", f"{'OK' if receipt.ok else 'ERR'}: {receipt.summary}")
 
         broker = HostToolBroker(
@@ -1397,13 +1473,11 @@ class AIChats:
         chat.pending_prompt = "" if problem or run_fix else prompt
         chat.transcript += f"You: {prompt}\n\n"
         chat.input = ""
-        chat.partial = ""
+        chat.activity = _TurnActivity("Steering" if steering else "Waiting for reply")
         chat.status = "working"
         chat.unread = False
-        chat.stage = "general"
-        chat.status_text = (
-            "Interrupting & steering with your follow-up…" if steering else stage_saying("general", chat.turns)
-        )
+        chat.stage = ""
+        chat.status_text = ""
         chat.diagnostics.record(
             f"Turn {chat.turns} started (OMP)",
             json.dumps(
@@ -1426,6 +1500,7 @@ class AIChats:
                 self._respond_omp,
                 chat,
                 config,
+                secrets + secret_forms(source_secrets),
                 envelope,
                 context,
                 broker,
@@ -1467,8 +1542,8 @@ class AIChats:
         self._checkpoint_review(chat)
 
     def _supersede(self, chat: AIChat) -> None:
-        if chat.partial:
-            chat.diagnostics.record("Interrupted assistant text (not applicable)", chat.partial)
+        if chat.activity and chat.activity.reply.tell():
+            chat.diagnostics.record("Interrupted assistant text (not applicable)", chat.activity.reply.getvalue())
         chat.transcript += "DataPug: Response interrupted by a follow-up.\n\n"
         chat.diagnostics.record("Turn steered", "Sending abort_and_prompt with new instruction.")
         self._clear_ui_request(chat)
@@ -1477,7 +1552,8 @@ class AIChats:
         chat.generation += 1
         chat.worker = None
         chat.proposal = None
-        chat.partial = chat.pending_prompt = ""
+        chat.activity = None
+        chat.pending_prompt = ""
         chat.status = "cancelled"
         chat.status_text = "Interrupted for follow-up."
         self._resume_review(chat)
@@ -1624,7 +1700,9 @@ class AIChats:
                     chat.ui_request = None
                     chat.ui_answer = None
                     if generation == chat.generation and chat.status == "working":
-                        chat.status_text = "Continuing with your input…"
+                        chat.status_text = ""
+                        if chat.activity:
+                            chat.activity.note("Input received")
                     self.changed(chat)
 
         # Inline rendering in #ai-question (select, approval:true, confirm, single input, single ask)
@@ -1684,7 +1762,9 @@ class AIChats:
                 chat.ui_choice = 0
                 chat.ui_other = ""
                 if generation == chat.generation and chat.status == "working":
-                    chat.status_text = "Continuing with your answer…"
+                    chat.status_text = ""
+                    if chat.activity:
+                        chat.activity.note("Answer received")
                 self.changed(chat)
 
     def answer_ui_request(self, chat: AIChat, value: str, *, is_other: bool = False) -> bool:
@@ -1773,6 +1853,7 @@ class AIChats:
         self,
         chat: AIChat,
         config: client.AIConfig,
+        stream_secrets: tuple[str, ...],
         envelope: TaskEnvelope,
         context: OverlayReviewContext,
         broker: HostToolBroker,
@@ -1782,55 +1863,91 @@ class AIChats:
         on_usage: client.UsageCallback,
     ) -> None:
         secrets = client.credential_values(config)
-        answer_chunks: list[str] = []
+        # Keep incomplete credential prefixes out of the *live* reply and thinking stream, even across frames.
+        credentials = client._CredentialStream(stream_secrets)
+        thinking_credentials = client._CredentialStream(stream_secrets)
+        withheld = False
 
         def on_event(ev: RuntimeEvent) -> None:
+            nonlocal withheld
             if self.closing or generation != chat.generation:
                 return
-            if ev.kind == "text_delta":
-                if chat.stage != "generating":
-                    self.set_stage(chat, "generating", generation)
-                answer_chunks.append(ev.text)
-                chat.partial += ev.text
-                self.changed(chat, conversations=False)
-            elif ev.kind == "tool_start":
-                name = ev.text
-                if name in {"list_files", "read_file", "search_files", "write_file", "edit_file", "delete_file", "move_file"}:
-                    self.set_stage(chat, "files", generation)
-                elif name in {"inspect_schema", "refresh_schema"}:
-                    self.set_stage(chat, "schema", generation)
-                elif name in {"validate_sql", "explain_query"}:
-                    self.set_stage(chat, "validate_sql", generation)
-                elif name in {"test_query", "sample_table", "profile_table"}:
-                    self.set_stage(chat, "test_query", generation)
-                elif name == "run_dbt":
-                    self.set_stage(chat, "dbt", generation)
-                elif name == "run_command":
-                    self.set_stage(chat, "shell", generation)
-                elif name == "read_query_history":
-                    self.set_stage(chat, "query_history", generation)
-                elif name in {"list_local_functions", "stage_function_draft", "request_save_function"}:
-                    self.set_stage(chat, "functions", generation)
-                chat.diagnostics.record("Tool start", name)
-            elif ev.kind == "tool_end":
-                chat.diagnostics.record("Tool end", ev.text)
+            if ev.kind == "settled":
+                chat.settled = True
+                if chat.activity is None:
+                    self.changed(chat)
+                return
+            # The runtime may retain this handler after yield. Don't capture the reply buffer.
+            activity = chat.activity
+            if activity is None:
+                return
+            if ev.kind == "text_delta" and ev.text and not withheld:
+                try:
+                    activity.reply.write(credentials.feed(ev.text, final=False))
+                except client.CredentialEcho:
+                    withheld = True
+                    activity.note("Reply withheld")
+                    activity.add_step("! Reply withheld")
+                else:
+                    activity.note("Receiving reply")
+            elif ev.kind == "thinking_delta":
+                activity.note("Thinking")
+                if ev.text and not activity.thinking_withheld:
+                    try:
+                        safe_thought = thinking_credentials.feed(ev.text, final=False)
+                    except client.CredentialEcho:
+                        activity.thinking_withheld = True
+                        activity.thinking = ""
+                        activity.stream_version += 1
+                    else:
+                        if safe_thought:
+                            activity.append_thinking(safe_thought)
+            elif ev.kind == "status":
+                # Host-generated preparation status, NOT extension UI messages or RPC payloads.
+                status = " ".join(ev.text[:96].split())
+                try:
+                    client.reject_credentials((ev.text, status), stream_secrets)
+                except client.CredentialEcho:
+                    return
+                if status and status.isprintable():
+                    activity.note(status)
+                    prefix = "▸ Downloading OMP" if status.startswith("Downloading OMP") else ""
+                    activity.add_step(f"▸ {status}", replace_prefix=prefix)
+            elif ev.kind in {"tool_start", "tool_end"}:
+                label = _TOOL_LABELS.get(ev.text, "Tool")
+                hint = _safe_tool_hint(ev.text, ev.data, stream_secrets)
+                detail = f"{label} · {hint}" if hint else label
+                if ev.kind == "tool_start":
+                    activity.tools += 1
+                    activity.note(label)
+                    activity.add_step(f"▸ {detail}")
+                    chat.diagnostics.record("Tool start", label)
+                else:
+                    failed = ev.data.get("isError") is True
+                    activity.note(f"{label} error" if failed else f"{label} ended")
+                    activity.add_step(f"{'✗' if failed else '✓'} {detail}")
+                    chat.diagnostics.record("Tool end", label)
             elif ev.kind == "retry":
-                chat.status_text = "Provider retry in progress…"
-                chat.diagnostics.record("Retry", ev.text)
-                self.changed(chat)
+                if ev.text == "auto_retry_end":
+                    activity.note("Retry ended")
+                    activity.add_step("✓ Retry ended")
+                else:
+                    activity.retries += 1
+                    activity.note("Retrying")
+                    activity.add_step(f"▸ Retrying (attempt {activity.retries})")
+                chat.diagnostics.record("Retry", activity.phase)
             elif ev.kind == "compaction":
-                chat.status_text = "Compacting conversation context…"
-                chat.diagnostics.record("Compaction", ev.text)
-                self.changed(chat)
+                ended = ev.text.endswith("_end")
+                activity.note("Compaction ended" if ended else "Compacting context")
+                activity.add_step("✓ Compaction ended" if ended else "▸ Compacting context")
+                chat.diagnostics.record("Compaction", activity.phase)
+            elif ev.kind == "queue_update":
+                activity.note("Queue updated")
             elif ev.kind == "yielded":
                 chat.settled = bool(ev.data.get("settled", True))
-                if not chat.settled and chat.status == "working":
-                    chat.status_text = "Yielded; waiting for background work to settle…"
-                    self.changed(chat)
-            elif ev.kind == "settled":
-                chat.settled = True
-                self.changed(chat)
             elif ev.kind == "error":
+                activity.note("RPC error")
+                activity.add_step("! RPC error")
                 chat.diagnostics.record("RPC error", ev.text)
 
         def on_diag(label: str, detail: str) -> None:
@@ -1856,13 +1973,17 @@ class AIChats:
             if self.closing or generation != chat.generation or not self._provider_current(chat):
                 raise asyncio.CancelledError
 
-            answer = "".join(answer_chunks).strip()
-            client.reject_credentials(answer, secrets)
+            if withheld:
+                raise client.CredentialEcho()
+            activity = chat.activity
+            assert activity is not None
+            activity.reply.write(credentials.feed("", final=True))
+            answer = activity.reply.getvalue().strip()
+            client.reject_credentials((answer, outcome.error_message), stream_secrets)
             if answer:
                 chat.transcript += f"Assistant: {answer}\n\n"
                 chat.messages.append({"role": "user", "content": prompt})
                 chat.messages.append({"role": "assistant", "content": answer})
-            chat.partial = ""
             chat.pending_prompt = ""
             chat.settled = outcome.session_settled
 
@@ -1969,10 +2090,22 @@ class AIChats:
                     and chat.validation_error is None
                     and self.session.ai_auto_accept
                 ):
+                    background_dbt_files = (
+                        chat.proposal.kind == "dbt"
+                        and chat.proposal.dbt_document is None
+                        and chat.source_key == self.session.source_key()
+                        and not self.closing
+                        and not self.app._closing
+                    )
+                    applied_auto = False
                     for panel in self.panels():
                         if self._foreground(chat, panel) and panel.snapshot() == chat.target:
-                            self.apply(chat, panel, automatic=True)
+                            applied_auto = self.apply(chat, panel, automatic=True)
                             break
+                    if not applied_auto and background_dbt_files:
+                        panel = self.app.ai_panel
+                        if panel is not None:
+                            self.apply(chat, panel, automatic=True)
                 self._checkpoint_review(chat)
                 if context.saved_functions:
                     chat.status_text += "\nSaved functions: " + ", ".join(context.saved_functions)
@@ -1990,7 +2123,7 @@ class AIChats:
                 if panel.chat_id == chat.id:
                     panel._set_input(chat.input)
         chat.pending_prompt = ""
-        chat.partial = ""
+        chat.activity = None
 
     def target_applicable(self, chat: AIChat, current: AITarget, *, path: str | None = None) -> bool:
         self._sync_reconnected_source(chat)
@@ -2029,11 +2162,19 @@ class AIChats:
         lineage_key: str | None = None,
         entry: EntryKey | None = None,
     ) -> bool:
+        background_dbt_auto = (
+            automatic
+            and patch is None
+            and chat.proposal is not None
+            and chat.proposal.kind == "dbt"
+            and chat.proposal.dbt_document is None
+            and chat.source_key == self.session.source_key()
+        )
         if (
             self.closing
             or self.chats.get(chat.id) is not chat
-            or panel.chat is not chat
-            or chat.closed
+            or (panel.chat is not chat and not background_dbt_auto)
+            or (chat.closed and not background_dbt_auto)
             or chat.worker is not None
             or chat.validation_error is not None
             or chat.proposal is None
@@ -2068,7 +2209,7 @@ class AIChats:
             if (chat.source_key != self.session.source_key()
                     or not panel.inline_review_current(chat, path, patch, lineage_key=lineage_key, entry=entry)):
                 return False
-        elif not self._foreground(chat, panel):
+        elif not background_dbt_auto and not self._foreground(chat, panel):
             return False
         live = panel.snapshot()
         if not self.target_applicable(chat, live, path=path):
@@ -2136,7 +2277,7 @@ class AIChats:
                 if error:
                     raise DbtError(error)
             if path is not None:
-                result, written = panel.apply_file(publication, target)
+                result, written = panel.apply_file(publication, target, enter_ai_review=automatic, chat=chat)
                 context.record_publication(path, written)
                 if target.dbt_file and target.dbt_file[1] == path:
                     chat.target = replace(
@@ -2145,8 +2286,22 @@ class AIChats:
                         dbt_file=(*target.dbt_file[:2], written.revision),
                     )
             else:
-                result = panel.apply_document(publication)
-                chat.target = replace(target, document=text) if (patch is not None and text is not None) else panel.snapshot()
+                if dbt:
+                    result = self.app._apply_dbt_drafts(
+                        publication,
+                        target=target if publication.dbt_document is None else None,
+                        enter_ai_review=automatic,
+                        chat=chat,
+                    )
+                else:
+                    result = panel.apply_document(publication)
+                chat.target = (
+                    replace(target, document=text)
+                    if (patch is not None and text is not None)
+                    else target
+                    if background_dbt_auto
+                    else panel.snapshot()
+                )
         except DbtError as exc:
             chat.status = "error"
             chat.status_text = str(exc)
@@ -2301,8 +2456,8 @@ class AIChats:
     def cancel(self, chat: AIChat) -> None:
         if chat.worker is None:
             return
-        if chat.partial:
-            chat.diagnostics.record("Incomplete assistant text (not applicable)", chat.partial)
+        if chat.activity and chat.activity.reply.tell():
+            chat.diagnostics.record("Incomplete assistant text (not applicable)", chat.activity.reply.getvalue())
         chat.diagnostics.record("Turn cancelled", "Incomplete response discarded. Prior actions are not undone.")
         chat.generation += 1
         self._clear_ui_request(chat)
@@ -2871,6 +3026,7 @@ class AIPanel(Vertical):
         Binding("tab", "next_control", "Next control", show=False, priority=True),
         Binding("shift+tab", "previous_control", "Previous control", show=False, priority=True),
         Binding("ctrl+enter", "send", "Send", show=False, priority=True, id="ai_send"),
+        Binding("alt+i", "toggle_activity", "Toggle chat activity", show=False, priority=True),
         Binding("ctrl+n", "clear", "New chat", show=False, priority=True),
         Binding("escape", "close", "Back to query", show=False, priority=True, id="ai_close"),
     ]
@@ -2898,6 +3054,10 @@ class AIPanel(Vertical):
         self._target_key: str | None = None
         self._composer: ComposerArea | None = None
         self._save_timer: Timer | None = None
+        self._stream_timer: Timer | None = None
+        self._rendered_chars = 0
+        self._rendered_stream_version = -1
+        self._activity_painted = 0.0
         self._context_summary = ""
         self._model_summary = ""
         self._draft_target: AITarget | None = None
@@ -2945,7 +3105,7 @@ class AIPanel(Vertical):
         with VerticalScroll(id="ai-review"):
             with VerticalScroll(id="ai-conversation"):
                 yield Static("", id="ai-transcript", markup=False)
-            yield ChatStatus("", id="ai-status", markup=False)
+            yield Static("", id="ai-status", markup=False)
             with Vertical(id="ai-question"):
                 yield Static("Clarification", classes="pane-title", id="ai-question-heading", markup=False)
                 yield Static("", id="ai-question-text", markup=False)
@@ -2957,6 +3117,11 @@ class AIPanel(Vertical):
             yield Static("", id="ai-function-details", markup=False)
             yield OptionList(id="ai-review-files", markup=False, compact=True)
             yield TextArea("", read_only=True, show_line_numbers=True, id="ai-proposal")
+        yield Static("", id="ai-activity", markup=False)
+        stream_box = VerticalScroll(id="ai-stream-box")
+        stream_box.can_focus = False
+        with stream_box:
+            yield Static("", id="ai-stream", markup=False)
         yield ApplyProposalButton("Apply", id="ai-apply", disabled=True, variant="success", compact=True)
         composer = ComposerArea(
             placeholder="Ask a question…",
@@ -2976,8 +3141,14 @@ class AIPanel(Vertical):
                 tooltip=binding_tooltip([b for b in self.BINDINGS if isinstance(b, Binding)], "send", context="AI pane focused"),
             )
             yield Button("Cancel", id="ai-cancel", disabled=True, compact=True)
+            yield ActivityToggle(
+                "Hide activity", id="ai-activity-toggle", compact=True,
+                tooltip="Hide or show live activity in this chat (Alt+I). Replies keep streaming.",
+            )
 
     def on_mount(self) -> None:
+        for btn in self.query(Button):
+            btn.active_effect_duration = 0
         self._composer = self.query_one("#ai-input", ComposerArea)
         self._ready = True
         self.target_changed()
@@ -3238,7 +3409,13 @@ class AIPanel(Vertical):
             self.chat.status_text = text
             self._draw_chat()
         elif self._ready:
-            self.query_one(ChatStatus).set_status(text)
+            self._draw_status(text)
+
+    def _draw_status(self, text: str) -> None:
+        status = self.query_one("#ai-status", Static)
+        status.display = bool(text)
+        if status.content != text:
+            status.update(text)
 
     def _draw_review_files(self, chat: AIChat | None) -> bool:
         proposal = chat.proposal if chat else None
@@ -3273,8 +3450,8 @@ class AIPanel(Vertical):
             return bool(path and self.review and self.app.lineage.can_apply_direct(lineage_key, path, patch, entry))
         return self.review is not None and self.review.displayed(chat, path, patch)
 
-    def apply_file(self, proposal: AIProposal, target: AITarget):
-        return self.app._apply_ai_file(proposal, target)
+    def apply_file(self, proposal: AIProposal, target: AITarget, *, enter_ai_review: bool = False, chat: AIChat | None = None):
+        return self.app._apply_ai_file(proposal, target, enter_ai_review=enter_ai_review, chat=chat)
 
     def _draw_proposal(self, chat: AIChat | None, inline: bool, *, enabled: bool) -> None:
         proposal = chat.proposal if chat and not chat.worker else None
@@ -3345,7 +3522,9 @@ class AIPanel(Vertical):
         send = self.query_one("#ai-send", Button)
         cancel = self.query_one("#ai-cancel", Button)
         attach = self.query_one("#ai-evidence", Button)
-        restore_focus = cancel.has_focus or (not composer.display and self.has_focus_within)
+        restore_focus = cancel.has_focus or self.query_one(ActivityToggle).has_focus or (
+            not composer.display and self.has_focus_within
+        )
         composer.display = send.display = not waiting
         send.disabled = waiting or not matching or bool(current.unavailable) or self.manager.closing
         send.label = "Send" if not busy else "Replace" if attached else "Steer"
@@ -3375,14 +3554,113 @@ class AIPanel(Vertical):
         else:
             composer.border_subtitle = "Shift+Enter: newline" if self.size.width < 39 else "Enter: send · Shift+Enter: newline"
 
-    def _draw_transcript(self, chat: AIChat) -> None:
+    def _draw_transcript(self, chat: AIChat, *, streaming: bool = False) -> None:
         text = chat.transcript
-        if chat.worker is not None and chat.partial:
-            text += f"Assistant: {chat.partial}"
+        activity = chat.activity
+        self._rendered_chars = activity.reply.tell() if activity else 0
+        if activity and self._rendered_chars:
+            text += f"Assistant: {activity.reply.getvalue()}"
         transcript = self.query_one("#ai-transcript", Static)
-        if str(transcript.content) != text:
+        if transcript.content != text:
+            conversation = self.query_one("#ai-conversation", VerticalScroll)
+            follow = not streaming or conversation.is_vertical_scroll_end
             transcript.update(text)
-            self.query_one("#ai-conversation", VerticalScroll).scroll_end(animate=False)
+            if follow:
+                conversation.scroll_end(animate=False)
+
+    def action_toggle_activity(self) -> None:
+        chat = self.chat
+        if chat and chat.activity and not chat.ui_request:
+            chat.activity_hidden = not chat.activity_hidden
+            self._sync_activity(chat)
+
+    def _sync_activity(self, chat: AIChat | None) -> None:
+        # One timer per visible view, never one per chat, token or tool call.
+        activity = chat.activity if chat and not chat.ui_request else None
+        toggle = self.query_one(ActivityToggle)
+        toggle.display = activity is not None
+        line = self.query_one("#ai-activity", Static)
+        stream_box = self.query_one("#ai-stream-box", VerticalScroll)
+        stream = self.query_one("#ai-stream", Static)
+        show_live = bool(activity and chat and not chat.activity_hidden)
+        line.display = show_live
+        if activity and chat:
+            action = "Show" if chat.activity_hidden else "Hide"
+            toggle.label = action + (" activity" if self.size.width >= 25 else "")
+        if not line.display and line.content:
+            line.update("")
+        if show_live and activity is not None:
+            self._draw_stream_box(activity)
+        else:
+            stream_box.display = False
+            self._rendered_stream_version = -1
+            if stream.content:
+                stream.update("")
+        if activity and self.display:
+            if self._stream_timer is None:
+                self._stream_timer = self.set_interval(0.1, self._refresh_stream)
+            if line.display:
+                self._draw_activity_line(activity)
+        else:
+            self._stop_stream_timer()
+
+    def _draw_stream_box(self, activity: _TurnActivity) -> None:
+        stream_box = self.query_one("#ai-stream-box", VerticalScroll)
+        stream = self.query_one("#ai-stream", Static)
+        text = activity.stream_text()
+        self._rendered_stream_version = activity.stream_version
+        if not text:
+            stream_box.display = False
+            if stream.content:
+                stream.update("")
+            return
+        was_hidden = not stream_box.display
+        follow = was_hidden or stream_box.is_vertical_scroll_end
+        stream_box.display = True
+        if stream.content != text:
+            stream.update(text)
+            if follow:
+                stream_box.scroll_end(animate=False)
+
+    def _stop_stream_timer(self) -> None:
+        if self._stream_timer is not None:
+            self._stream_timer.stop()
+            self._stream_timer = None
+
+    def on_hide(self) -> None:
+        self._stop_stream_timer()
+
+    def on_show(self) -> None:
+        if self._ready:
+            self._sync_activity(self.chat)
+
+    def _draw_activity_line(self, activity: _TurnActivity) -> None:
+        self._activity_painted = monotonic()
+        line = self.query_one("#ai-activity", Static)
+        text = activity.summary()
+        if line.content != text:
+            line.update(text)
+
+    def _refresh_stream(self) -> None:
+        chat = self.chat
+        if not chat or not chat.activity or chat.ui_request:
+            return
+        activity = chat.activity
+        reply_changed = activity.reply.tell() != self._rendered_chars
+        stream_changed = not chat.activity_hidden and activity.stream_version != self._rendered_stream_version
+        painted = self._activity_painted
+        update_line = not chat.activity_hidden and (
+            (activity.last_event or activity.started) > painted
+            or int(monotonic() - activity.started) != int(painted - activity.started)
+        )
+        if not (reply_changed or stream_changed or update_line) or not self.manager._foreground(chat, self):
+            return
+        if reply_changed:
+            self._draw_transcript(chat, streaming=True)
+        if stream_changed:
+            self._draw_stream_box(activity)
+        if update_line:
+            self._draw_activity_line(activity)
 
     def _draw_chat(self) -> None:
         if not self._ready:
@@ -3393,11 +3671,11 @@ class AIPanel(Vertical):
         inline = self._draw_review_files(chat)
         matching = chat is None or chat.matches_target(current)
         self._draw_controls(chat, current, matching=matching)
-        status_view = self.query_one(ChatStatus)
+        self._sync_activity(chat)
         if chat is None:
             self._draw_proposal(None, inline, enabled=False)
             self.query_one("#ai-transcript", Static).update("")
-            status_view.set_status(current.unavailable)
+            self._draw_status(current.unavailable)
             self.query_one("#ai-question").display = False
             self.query_one("#ai-question-other", Input).value = ""
             self.query_one("#ai-question-options", OptionList).clear_options()
@@ -3436,18 +3714,14 @@ class AIPanel(Vertical):
             status += "\n" + guard_error
         if chat.save_error:
             status += "\n" + chat.save_error
-        is_saying = (
-            chat.status == "working"
-            and chat.stage in STAGE_SAYINGS
-            and chat.status_text == stage_saying(chat.stage, chat.turns)
-        )
-        status_view.set_status(status.strip(), wave_length=len(chat.status_text) if is_saying else 0)
+        self._draw_status(status.strip())
         self._draw_ui_prompt(chat, matching=matching, stale=stale)
 
     def on_resize(self) -> None:
         if self._ready:
             self._fit_header()
             self._composer_hint()
+            self._sync_activity(self.chat)
 
     def _fit_header(self) -> None:
         """Keep the whole model and context when they fit. Wrap controls before clipping either."""
@@ -3517,14 +3791,12 @@ class AIPanel(Vertical):
             badge = "Evidence only · No page, history or tools" if chat and chat.attachment else "Advice only · No tools"
         else:
             badge = _EXECUTION_BADGE.get(mode, mode)
-            if mode == "trusted_host":
-                badge += "\nMay write outside Apply"
             if auto:
                 badge += " · Auto-apply on"
             elif mode != "trusted_host":
                 badge += " · Review before writing"
         tier.set_class(auto and not restricted, "caution")
-        tier.set_class(mode == "trusted_host" and not restricted, "uncontained")
+        tier.set_class(False, "uncontained")
         if tier.content != badge:
             tier.update(badge)
 
@@ -3711,8 +3983,8 @@ class AIPanel(Vertical):
 
     def _focus_control(self, direction: int) -> None:
         names = ("question-options", "question-other", "question-submit") if self.query_one("#ai-question").display else ()
-        names += ("review-files", "proposal", "apply", "input", "send", "cancel", "evidence", "more", "model-pick",
-                  "conversation")
+        names += ("review-files", "proposal", "apply", "input", "send", "cancel", "activity-toggle", "evidence",
+                  "more", "model-pick", "conversation")
         controls = [self.query_one(f"#ai-{name}") for name in names]
         controls.append(self.query_one("#conversation-new"))
         controls = [widget for widget in controls if widget.display and not widget.disabled]
@@ -3728,6 +4000,7 @@ class AIPanel(Vertical):
             "ai-send": self.action_send,
             "conversation-new": self.action_clear,
             "ai-cancel": self.action_cancel,
+            "ai-activity-toggle": self.action_toggle_activity,
             "ai-more": self.action_more,
             "ai-evidence": self.action_evidence,
             "ai-model-pick": self.action_model_pick,
@@ -4018,5 +4291,6 @@ class AIPanel(Vertical):
 
     def on_unmount(self) -> None:
         self._ready = False
+        self._stop_stream_timer()
         self._flush_chat()
         self._composer = None

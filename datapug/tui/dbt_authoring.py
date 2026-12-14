@@ -151,6 +151,7 @@ class DbtAuthoring:
         self._index: DbtIndex | None = None
         self._index_key: tuple | None = None
         self._index_drafts: dict[str, str] = {}
+        self._overlay_gen = 0
         self._requested: _Site | None = None
         self._published: _Site | None = None
         self._pending_navigation: tuple[_Site, int, Callable[[], None]] | None = None
@@ -158,6 +159,7 @@ class DbtAuthoring:
         self._timer = None
         self._running = False
         self._editor: QueryTextArea | None = None
+        self._badge_invalidated_for: tuple[str, str] | None = None
 
     def _site(self) -> _Site | None:
         ide = self.ide
@@ -199,7 +201,28 @@ class DbtAuthoring:
 
     def invalidate(self) -> None:
         self._epoch += 1
+        self._badge_invalidated_for = None
         self.request()
+
+    def saved(self, home: str, path: str, text: str, *, new: bool = False) -> None:
+        """Advance the cached SQL model overlay after autosave without a full project re-index."""
+        if (
+            not new
+            and path.lower().endswith('.sql')
+            and self._index is not None
+            and self._index_key is not None
+            and home == self._index_key[1]
+        ):
+            updated = model_overlay(self._index, self._index_drafts, {**self._index_drafts, path: text})
+            if updated is not None:
+                self._index = updated
+                next_drafts = dict(self._index_drafts)
+                next_drafts.pop(path, None)
+                self._index_drafts = next_drafts
+                self._overlay_gen += 1
+                self.request()
+                return
+        self.invalidate()
 
     def opened(self, home: str, path: str, text: str) -> None:
         """A newly read disk baseline can supersede a cached graph input."""
@@ -220,15 +243,19 @@ class DbtAuthoring:
         if site == previous:
             return
         self._requested = site
-        # Immediately invalidate/recompute cached execution badges on any edit (zero I/O)
-        # so pre-edit passing badges downgrade to stale on the very first keystroke.
+        # Immediately invalidate/recompute cached execution badges on the first edit to a file
+        # (zero I/O) so pre-edit passing badges downgrade to stale immediately without
+        # re-collecting all workspace badges on every subsequent keystroke.
         if (
             site is not None
             and previous is not None
             and site.text != previous.text
             and self.ide.runs.records
         ):
-            self.ide.refresh_model_badges()
+            edit_key = (site.home, site.path)
+            if self._badge_invalidated_for != edit_key:
+                self._badge_invalidated_for = edit_key
+                self.ide.refresh_model_badges()
         if self._pending_navigation is not None and self._pending_navigation[0] != site:
             self._pending_navigation = None
         if self._timer is not None:
@@ -311,11 +338,13 @@ class DbtAuthoring:
 
         cached = self._index if key == self._index_key else None
         previous_drafts = self._index_drafts
+        start_gen = self._overlay_gen
         try:
             index, feedback = await asyncio.to_thread(build)
             current = self._site()
-            if current is not None and (current.workspace, current.home, current.dialect, current.target, current.source_identity) == (
-                    site.workspace, site.home, site.dialect, site.target, site.source_identity) and current.epoch == site.epoch:
+            if (current is not None and self._overlay_gen == start_gen
+                    and (current.workspace, current.home, current.dialect, current.target, current.source_identity) == (
+                    site.workspace, site.home, site.dialect, site.target, site.source_identity) and current.epoch == site.epoch):
                 self._index_key, self._index, self._index_drafts = key, index, drafts
             if site != current or site != self._requested:
                 return
@@ -329,6 +358,7 @@ class DbtAuthoring:
             if site.trace:
                 self.ide.lineage.publish(site, feedback.graph)
                 await self.ide.query_one(DbtLineage).show(index, site.path if site.linked else '', feedback)
+            self._badge_invalidated_for = None
             self.ide.refresh_model_badges()
             if not self.ide.function_mode and (self.ide.palette.is_open or self.ide.focused is editor and not site.native):
                 self.ide.palette.queue_sync()

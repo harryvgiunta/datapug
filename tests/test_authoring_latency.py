@@ -84,3 +84,52 @@ def test_history_ranking_only_parses_new_rows_and_rebinds_new_snapshot(tmp_path,
     assert seen[1:] == [row.doc for row in history]
     history.clear()
     assert not session.completion_usage()
+
+
+def test_dbt_authoring_saved_uses_incremental_overlay_instead_of_full_rebuild(tmp_path):
+    from types import SimpleNamespace
+    from datapug.tui.dbt_authoring import DbtAuthoring
+
+    root = project(tmp_path)
+    put(root, 'models/orders.sql', 'select 1 as id\n')
+    put(root, 'models/revenue.sql', "select * from {{ ref('orders') }}\n")
+    base = DbtIndex(DbtFiles(root), {})
+    authoring = DbtAuthoring(SimpleNamespace(_workspace_ready=False, _closing=True))
+    authoring._index = base
+    authoring._index_key = ('ws', str(root), 'postgres', None, 0, 'src')
+    authoring._index_drafts = {'models/revenue.sql': "select id from {{ ref('orders') }}\n"}
+
+    # Autosaving an edited SQL model advances _index incrementally via model_overlay without bumping epoch!
+    updated_sql = "select id, 2 as extra from {{ ref('orders') }}\n"
+    put(root, 'models/revenue.sql', updated_sql)
+    authoring.saved(str(root), 'models/revenue.sql', updated_sql, new=False)
+    assert authoring._epoch == 0
+    assert authoring._index is not None
+    assert authoring._index.resources is base.resources
+    assert authoring._index.read('models/revenue.sql') == updated_sql
+    assert authoring._index_drafts == {}
+
+    # Saving a YAML file bumps epoch so full discovery runs.
+    authoring.saved(str(root), 'models/schema.yml', 'version: 2\n', new=False)
+    assert authoring._epoch == 1
+
+
+def test_model_overlay_survives_unrelated_warnings_but_bails_on_edited_path_or_limits(tmp_path):
+    from datapug.dbt_profiles import DbtTargetSettings
+
+    root = project(tmp_path)
+    put(root, 'models/orders.sql', 'select 1 as id\n')
+    put(root, 'models/revenue.sql', "select * from {{ ref('orders') }}\n")
+    # Unconfigured target_settings triggers an unrelated artifact warning (path='')!
+    idx = DbtIndex(DbtFiles(root), {}, dialect='postgres', target_settings=DbtTargetSettings(override='missing_target'))
+    assert any(not note.path for note in idx.warning_notes)
+    updated = model_overlay(idx, {}, {'models/revenue.sql': "select id from {{ ref('orders') }}\n"})
+    assert updated is not None and updated.resources is idx.resources
+
+    # A warning on the edited file itself must still trigger full discovery so fixing it clears the warning.
+    put(root, 'models/broken.sql', "select * from {{ ref('orders')\n")
+    broken_idx = DbtIndex(DbtFiles(root), {})
+    assert any(note.path == 'models/broken.sql' for note in broken_idx.warning_notes)
+    assert model_overlay(broken_idx, {}, {'models/broken.sql': "select * from {{ ref('orders') }}\n"}) is None
+    # Editing a DIFFERENT healthy model while broken.sql has a warning still uses overlay!
+    assert model_overlay(broken_idx, {}, {'models/revenue.sql': "select 2 from {{ ref('orders') }}\n"}) is not None

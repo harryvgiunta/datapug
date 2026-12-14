@@ -116,6 +116,191 @@ async def send(app: ConversationHost, pilot, prompt: str = "Show one value"):
     return app.panel.chat
 
 
+async def wait_for_text(pilot, widget: Static, text: str) -> None:
+    async with asyncio.timeout(3):
+        while text not in str(widget.content):
+            await pilot.pause(0.02)
+
+
+@async_test
+async def test_compact_live_activity_and_reply_survive_hiding_redraw_and_reopen(session):
+    started, finish = asyncio.Event(), asyncio.Event()
+
+    async def handler(transport, frame):
+        started.set()
+        await finish.wait()
+        await transport.emit_text(" Done.")
+        await transport.finish_turn(frame["id"])
+
+    transports = install_omp(session, handler, config=None)
+    app = ConversationHost(session)
+    async with app.run_test(size=(26, 25)) as pilot:
+        chat = await send(app, pilot, "A long task")
+        await asyncio.wait_for(started.wait(), 3)
+        transport = transports[0]
+        line = app.panel.query_one("#ai-activity", Static)
+        stream_box = app.panel.query_one("#ai-stream-box")
+        stream = app.panel.query_one("#ai-stream", Static)
+        toggle = app.panel.query_one("#ai-activity-toggle", Button)
+        transcript = app.panel.query_one("#ai-transcript", Static)
+        composer = app.panel.query_one("#ai-input", TextArea)
+        await pilot.pause()
+        assert line.is_on_screen and line.region.height == 1 and "Hide" in str(toggle.label)
+        assert app.get_widget_at(*toggle.region.center)[0] is toggle
+        assert app.panel.query_one("#ai-cancel").is_on_screen and composer.has_focus
+        clock = str(line.content).split(" · ")[0]
+        async with asyncio.timeout(3):
+            while str(line.content).split(" · ")[0] == clock:
+                await pilot.pause(0.05)
+        assert str(transcript.content) == "You: A long task\n\n"
+        await transport.push({"type": "message_update", "assistantMessageEvent": {
+            "type": "thinking_delta", "delta": "Checking upstream int models...",
+        }})
+        await wait_for_text(pilot, line, "Thinking")
+        await wait_for_text(pilot, stream, "Checking upstream int models...")
+        assert stream_box.display
+        assert "Checking upstream int models" not in str(transcript.content) + chat.diagnostics.text
+        await transport.emit_text("First part.")
+        await wait_for_text(pilot, transcript, "Assistant: First part.")
+        assert "Receiving reply" in str(line.content) and composer.has_focus
+        composer.load_text("keep this draft")
+        await pilot.press("ctrl+a", "alt+i")
+        assert not line.display and not stream_box.display and "Show" in str(toggle.label)
+        await transport.emit_text(" Still streaming.")
+        await wait_for_text(pilot, transcript, "First part. Still streaming.")
+        assert await pilot.click(toggle)
+        assert line.display and stream_box.display and composer.has_focus and composer.selected_text == "keep this draft"
+        await pilot.press("tab", "tab", "tab")
+        assert toggle.has_focus
+        await pilot.press("enter", "escape")
+        app.panel.open()
+        await pilot.resize_terminal(44, 28)
+        await pilot.pause()
+        assert app.panel.chat is chat and not line.display and not stream_box.display and "Show activity" in str(toggle.label)
+        assert composer.text == "keep this draft"
+        await pilot.press("alt+i")
+        assert line.is_on_screen and stream_box.display and "Receiving reply" in str(line.content)
+        assert not chat.messages and chat.transcript == "You: A long task\n\n"
+        finish.set()
+        await finish_chat(app, pilot)
+        assert not line.display and not stream_box.display and not toggle.display and composer.has_focus
+        assert composer.text == "keep this draft"
+        assert chat.messages[-1] == {"role": "assistant", "content": "First part. Still streaming. Done."}
+        expected = "You: A long task\n\nAssistant: First part. Still streaming. Done.\n\n"
+        assert str(transcript.content) == chat.transcript == session.load_chats()[chat.id]["transcript"] == expected
+
+
+@async_test
+async def test_runtime_activity_only_shows_safe_phases_between_reply_bursts(session):
+    started = asyncio.Event()
+
+    async def handler(transport, frame):
+        await transport.emit_text("Beginning. ")
+        started.set()
+        await asyncio.Event().wait()
+
+    transports = install_omp(session, handler, config=None)
+    app = ConversationHost(session)
+    async with app.run_test(size=(54, 30)) as pilot:
+        chat = await send(app, pilot)
+        await asyncio.wait_for(started.wait(), 3)
+        transport = transports[0]
+        line = app.panel.query_one("#ai-activity", Static)
+        stream = app.panel.query_one("#ai-stream", Static)
+        transcript = app.panel.query_one("#ai-transcript", Static)
+        await wait_for_text(pilot, transcript, "Assistant: Beginning.")
+        app.focus_editor()
+        await pilot.pause()
+        await transport.push({"type": "tool_execution_start", "toolName": "read_file",
+                              "args": {"path": "models/intermediate/int_orders.sql"}})
+        await wait_for_text(pilot, stream, "File read · models/intermediate/int_orders.sql")
+        for kind, name, expected in (
+            ("tool_execution_start", "inspect_schema", "Schema lookup"),
+            ("tool_execution_end", "inspect_schema", "Schema lookup ended"),
+            ("tool_execution_start", "[link]PRIVATE\n" * 100, "Tool"),
+            ("tool_execution_end", "PRIVATE", "Tool ended"),
+            ("auto_retry_start", "", "Retrying"),
+            ("auto_retry_end", "", "Retry ended"),
+            ("manual_compaction_start", "", "Compacting context"),
+            ("manual_compaction_end", "", "Compaction ended"),
+        ):
+            await transport.push({"type": kind, "toolName": name, "args": {"query": "PRIVATE"},
+                                  "result": "PRIVATE", "error": "PRIVATE", "reason": "PRIVATE"})
+            await wait_for_text(pilot, line, expected)
+            assert "PRIVATE" not in str(line.content) + str(stream.content) + str(transcript.content)
+            assert line.region.height == 1 and app.query_one("#editor").has_focus
+        for _ in range(200):
+            await transport.emit_text("x")
+        await transport.emit_text(" end.")
+        await wait_for_text(pilot, transcript, " end.")
+        assert str(transcript.content).endswith("Assistant: Beginning. " + "x" * 200 + " end.")
+        assert "Receiving reply" in str(line.content) and app.query_one("#editor").has_focus
+        assert await pilot.click("#ai-cancel")
+        assert not line.display and not app.panel.query_one("#ai-stream-box").display
+        assert not app.panel.query_one("#ai-activity-toggle").display
+        assert chat.status == "cancelled" and "Beginning" not in str(transcript.content)
+
+
+@async_test
+async def test_split_credential_never_reaches_live_or_saved_reply(session):
+    started, finish = asyncio.Event(), asyncio.Event()
+
+    async def handler(transport, frame):
+        await transport.emit_text("Visible. test-secret-")
+        started.set()
+        await finish.wait()
+        await transport.finish_turn(frame["id"])
+
+    transports = install_omp(session, handler, config=None)
+    app = ConversationHost(session)
+    async with app.run_test() as pilot:
+        chat = await send(app, pilot)
+        await asyncio.wait_for(started.wait(), 3)
+        transcript = app.panel.query_one("#ai-transcript", Static)
+        await wait_for_text(pilot, transcript, "Assistant: Visible.")
+        assert "test-secret-" not in str(transcript.content)
+        await transports[0].emit_text("key")
+        await wait_for_text(pilot, app.panel.query_one("#ai-activity", Static), "Reply withheld")
+        assert "test-secret-" not in str(transcript.content)
+        finish.set()
+        await finish_chat(app, pilot)
+        assert chat.status == "error" and not chat.messages
+        assert "credential" in str(app.panel.query_one("#ai-status", Static).content)
+        assert "test-secret-" not in str(session.load_chats()[chat.id]) + str(transcript.content)
+        assert not app.panel.query_one("#ai-activity").display
+
+
+@async_test
+async def test_split_credential_never_reaches_live_thinking_stream(session):
+    started, finish = asyncio.Event(), asyncio.Event()
+
+    async def handler(transport, frame):
+        await transport.push({"type": "message_update", "assistantMessageEvent": {
+            "type": "thinking_delta", "delta": "Analyzing... test-secret-",
+        }})
+        started.set()
+        await finish.wait()
+        await transport.emit_text("Safe final answer.")
+        await transport.finish_turn(frame["id"])
+
+    transports = install_omp(session, handler, config=None)
+    app = ConversationHost(session)
+    async with app.run_test() as pilot:
+        await send(app, pilot)
+        await asyncio.wait_for(started.wait(), 3)
+        stream = app.panel.query_one("#ai-stream", Static)
+        await wait_for_text(pilot, stream, "Analyzing...")
+        assert "test-secret-" not in str(stream.content)
+        await transports[0].push({"type": "message_update", "assistantMessageEvent": {
+            "type": "thinking_delta", "delta": "key",
+        }})
+        await wait_for_text(pilot, stream, "[reasoning withheld]")
+        assert "test-secret-" not in str(stream.content)
+        finish.set()
+        await finish_chat(app, pilot)
+        assert "Safe final answer." in str(app.panel.query_one("#ai-transcript", Static).content)
+
+
 @async_test
 async def test_composer_select_all_and_accelerated_navigation(session):
     app = ConversationHost(session)
@@ -149,6 +334,7 @@ async def test_c04_placeholder_new_chat_opens_blank_chat(session):
 @async_test
 async def test_multi_chat_concurrency_tab_switch_and_close_never_abort_other_chat(session):
     gate_first = asyncio.Event()
+    gate_second = asyncio.Event()
     started_first = asyncio.Event()
     started_second = asyncio.Event()
 
@@ -162,6 +348,7 @@ async def test_multi_chat_concurrency_tab_switch_and_close_never_abort_other_cha
             await transport.emit_text("Slow done.")
         else:
             started_second.set()
+            await gate_second.wait()
             await transport.call_host_tool("stage_sql_page", {"sql": "SELECT 222 AS fast_val"})
             await transport.emit_text("Fast done.")
         await transport.finish_turn(pid, status="completed", settled=True)
@@ -171,9 +358,13 @@ async def test_multi_chat_concurrency_tab_switch_and_close_never_abort_other_cha
     async with app.run_test(size=(110, 42)) as pilot:
         chat1 = await send(app, pilot, "Run slow-one")
         await asyncio.wait_for(started_first.wait(), 3)
+        await pilot.press("alt+i")
         # Switch to a new chat while chat1 is actively working!
         chat2 = await send(app, pilot, "Run fast-two")
         await asyncio.wait_for(started_second.wait(), 3)
+        await pilot.pause()
+        assert app.panel.query_one("#ai-activity").is_on_screen  # First chat's preference is local.
+        gate_second.set()
         async with asyncio.timeout(3):
             while chat2.worker is not None:
                 await pilot.pause(0.02)
@@ -181,6 +372,11 @@ async def test_multi_chat_concurrency_tab_switch_and_close_never_abort_other_cha
         assert chat2.proposal is not None and "222" in chat2.proposal.body
         # chat1 must STILL be working cleanly in the background!
         assert chat1.status == "working"
+        app.panel.select_chat(chat1.id)
+        await pilot.pause()
+        assert not app.panel.query_one("#ai-activity").display
+        assert "Show" in str(app.panel.query_one("#ai-activity-toggle", Button).label)
+        assert "Fast done" not in str(app.panel.query_one("#ai-transcript", Static).content)
         # Hide panel while chat1 finishes
         app.panel.action_close()
         gate_first.set()
@@ -199,7 +395,7 @@ async def test_narrow_chat_keeps_tier_controls_and_selection_accessible(session)
         app.panel.open()
         panel = app.panel
         tier = panel.query_one("#ai-tier", Static)
-        assert "UNCONTAINED" in str(tier.content) and "Auto-apply" in str(tier.content)
+        assert "Trusted host" in str(tier.content) and "Auto-apply" in str(tier.content)
         assert "Review before writing" not in str(tier.content)
         assert not panel.query_one("#ai-apply").display and not panel.query_one("#ai-cancel").display
         composer = panel.query_one("#ai-input", TextArea)
@@ -267,6 +463,7 @@ async def test_send_while_working_uses_abort_and_prompt_steering(session):
         seen_frames.append(frame)
         msg = str(frame.get("message") or "")
         if "initial-long" in msg:
+            await transport.emit_text("Superseded reply.")
             started_first.set()
             await asyncio.Event().wait()  # cancelled when steered!
         else:
@@ -283,6 +480,9 @@ async def test_send_while_working_uses_abort_and_prompt_steering(session):
         await pilot.pause()
         assert app.panel.query_one("#ai-cancel").is_on_screen
         assert str(app.panel.query_one("#ai-send", Button).label) == "Steer"
+        transcript = app.panel.query_one("#ai-transcript", Static)
+        await wait_for_text(pilot, transcript, "Superseded reply.")
+        await pilot.press("alt+i")
         # Send follow-up while running -> must steer via abort_and_prompt on the same chat!
         composer = app.panel.query_one("#ai-input", TextArea)
         composer.load_text("Actually return steered")
@@ -293,6 +493,8 @@ async def test_send_while_working_uses_abort_and_prompt_steering(session):
         assert not app.panel.query_one("#ai-cancel").display
         assert str(app.panel.query_one("#ai-apply", Button).label) == "Apply query draft"
         assert any(f.get("type") == "abort_and_prompt" for f in transports[0].sent)
+        assert "Superseded reply." not in str(transcript.content) and "Steered cleanly." in str(transcript.content)
+        assert not app.panel.query_one("#ai-activity").display
 
 
 @async_test
@@ -347,6 +549,8 @@ async def test_rpc_ui_approval_has_no_other_bypass_and_secret_input_is_masked_an
         # No "Other" option and free-text input hidden on approval:true!
         assert options.option_count == 2
         assert other.display is False
+        assert not app.panel.query_one("#ai-activity").display
+        assert not app.panel.query_one("#ai-activity-toggle").display
         assert not app.ai_chats.answer_ui_request(chat, "not listed")
         confirm = app.panel.query_one("#ai-question-submit", Button)
         assert confirm.disabled

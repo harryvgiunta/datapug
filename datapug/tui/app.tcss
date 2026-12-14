@@ -256,7 +256,8 @@ Tabs Tab:disabled {
 #document-header.narrow #active-page-tab { width: 24; min-width: 24; max-width: 24; }
 #document-header.narrow #pinned-pages > .pinned-tab { width: 24; min-width: 24; max-width: 24; }
 #document-header.narrow #pinned-pages { max-width: 24; }
-#document-header.context-only #tab-new, #document-header.context-only #dbt-close-file { visibility: hidden; }
+/* GUARD: Never hide #tab-new (New query) in context-only mode — scratch pages must always stay reachable. */
+#document-header.context-only #dbt-close-file { visibility: hidden; }
 #document-header.single-line, #document-header.single-line #brand-tools,
 #document-header.single-line #page-pin-bar { height: 1; }
 #document-header.single-line #workspace-brand { display: none; }
@@ -283,6 +284,19 @@ Tabs Tab:disabled {
 }
 
 #brand-mark { color: $primary; }
+#workspace-brand {
+    min-width: 0;
+    padding: 0;
+    border: none;
+    background: $panel;
+    color: $foreground;
+}
+#workspace-brand:hover, #workspace-brand:focus {
+    background: $primary 20%;
+    border: none;
+    color: $primary;
+}
+#brand-mark:hover { background: $primary 20%; }
 
 #query-targets Select {
     height: 1;
@@ -786,6 +800,8 @@ CommandPalette.open {
     padding: 0 1;
 }
 
+/* GUARD: Keep #output-splitter-grip transparent and flexible (1fr) inside #editor-splitter
+ * so results resizing stays grab-friendly across every workbench width and theme. */
 #output-splitter-grip {
     display: none;
     width: 1fr;
@@ -1200,6 +1216,31 @@ AIPanel #ai-status {
     margin: 0;
 }
 
+AIPanel #ai-activity {
+    height: 1;
+    text-wrap: nowrap;
+    text-overflow: ellipsis;
+    color: $text-accent;
+}
+
+AIPanel #ai-stream-box {
+    display: none;
+    height: auto;
+    max-height: 7;
+    border-left: solid $accent 50%;
+    padding: 0 1;
+    margin: 0;
+    background: $surface;
+    scrollbar-size-vertical: 1;
+}
+
+AIPanel #ai-stream {
+    height: auto;
+    color: $text-muted;
+}
+
+AIPanel #ai-activity-toggle { width: auto; max-width: 14; }
+
 AIPanel #ai-question {
     display: none;
     height: auto;
@@ -1475,10 +1516,14 @@ App.-theme-datapug-dark {
     PaneSplitter.horizontal:hover, PaneSplitter.horizontal:focus, PaneSplitter.horizontal.dragging {
         hatch: horizontal $primary;
     }
-    #output-splitter-grip { hatch: horizontal $border; }
+    /* GUARD: Keep #output-splitter-grip transparent and flexible (1fr) inside #editor-splitter
+ * so results resizing stays grab-friendly across every workbench width and theme. */
+#output-splitter-grip { hatch: horizontal $border; }
     #editor-splitter:hover #output-splitter-grip,
     #editor-splitter:focus #output-splitter-grip,
-    #editor-splitter.dragging #output-splitter-grip {
+    #editor-splitter.dragging /* GUARD: Keep #output-splitter-grip transparent and flexible (1fr) inside #editor-splitter
+ * so results resizing stays grab-friendly across every workbench width and theme. */
+#output-splitter-grip {
         hatch: horizontal $primary;
     }
     #editor-splitter:focus .pane-title, #editor-splitter.dragging .pane-title { color: $primary; }

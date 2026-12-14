@@ -16,6 +16,8 @@ import shutil
 from time import monotonic
 from typing import Any
 
+from datapug.omp_bundle import OMP_VERSION, OMP_VERSION_TUPLE
+
 from .client import AIConfig, AIError, AIUsage, UsageCallback
 from .host_tools import HostToolBroker
 from .omp_rpc import (
@@ -99,13 +101,23 @@ class OmpSessionRuntime:
         self._provider_revision = 0
         self._closing = False
 
-    def check_runtime(self) -> OmpRuntimeInfo:
+    def check_runtime(
+        self,
+        *,
+        download: bool = False,
+        progress: Callable[[int], None] | None = None,
+    ) -> OmpRuntimeInfo:
         if self._transport_factory is not None:
             return OmpRuntimeInfo(
-                available=True, path="<injected-test-transport>", version="19.4.4",
-                version_tuple=(19, 4, 4), compatible=True,
+                available=True, path="<injected-test-transport>", version=OMP_VERSION,
+                version_tuple=OMP_VERSION_TUPLE, compatible=True, managed=True, source="test",
             )
-        return check_omp_runtime(self.configured_omp_bin)
+        return check_omp_runtime(
+            self.configured_omp_bin,
+            data_dir=self.data_dir,
+            download=download,
+            progress=progress,
+        )
 
     def _chat_dirs(self, source_key: str, chat_id: str) -> tuple[Path, Path, Path]:
         base = self.data_dir / "omp" / _source_slug(source_key) / chat_id
@@ -159,6 +171,7 @@ class OmpSessionRuntime:
         effort: str,
         on_diagnostic: DiagnosticCallback | None,
         on_usage: UsageCallback | None,
+        on_event: RuntimeEventCallback | None = None,
     ) -> _ChatWorker:
         async with self._lock:
             existing = self._workers.get(chat_id)
@@ -201,10 +214,29 @@ class OmpSessionRuntime:
                 )
                 transport = self._transport_factory(cmd, build_omp_env(agent_dir), scratch_cwd)
             else:
-                info = self.check_runtime()
+                loop = asyncio.get_running_loop()
+                last_pct = -1
+
+                def on_download_progress(pct: int) -> None:
+                    nonlocal last_pct
+                    clamped = max(0, min(100, int(pct)))
+                    if clamped == last_pct:
+                        return
+                    last_pct = clamped
+                    if on_event is not None:
+                        loop.call_soon_threadsafe(
+                            on_event,
+                            RuntimeEvent("status", f"Downloading OMP {OMP_VERSION} ({clamped}%)…"),
+                        )
+
+                if on_event is not None:
+                    on_event(RuntimeEvent("status", f"Checking OMP {OMP_VERSION} runtime…"))
+                info = await asyncio.to_thread(self.check_runtime, download=True, progress=on_download_progress)
                 if not info.available or not info.compatible:
                     self._proxy.revoke(grant.nonce)
                     raise AIError(info.error or "OMP runtime is unavailable or incompatible.")
+                if on_event is not None:
+                    on_event(RuntimeEvent("status", "Starting OMP agent…"))
                 cmd = build_omp_command(
                     info.path,
                     scratch_cwd=scratch_cwd,
@@ -258,6 +290,7 @@ class OmpSessionRuntime:
             effort=effort,
             on_diagnostic=on_diagnostic,
             on_usage=on_usage,
+            on_event=on_event,
         )
         worker.busy = True
         worker.settled = False
@@ -366,6 +399,7 @@ class OmpSessionRuntime:
                     worker.effort = omp_thinking
                 except OmpRpcError:
                     pass
+            on_event(RuntimeEvent("status", "Sending request to model…"))
             outcome_fut = await worker.client.prompt(prompt, abort_existing=abort_existing)
             raw_ceiling = envelope.task_elapsed_seconds
             ceiling = 0 if raw_ceiling == 0 else max(30, int(raw_ceiling or DEFAULT_TASK_ELAPSED_SECONDS))

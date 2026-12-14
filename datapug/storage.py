@@ -37,6 +37,7 @@ _DBT_PREFERENCE_FIELDS = {field.name for field in fields(DbtPreferences)}
 DEFAULT_QUERY_TIMEOUT = 30
 MAX_QUERY_TIMEOUT = 3600
 AI_EXECUTION_MODES = ("overlay", "sandbox", "trusted_host")
+DEFAULT_AI_EXECUTION_MODE = "trusted_host"
 
 
 def validate_query_timeout(value: object) -> int:

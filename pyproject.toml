@@ -47,8 +47,27 @@ dev = [
 requires = ["hatchling"]
 build-backend = "hatchling.build"
 
+[tool.hatch.build]
+# Only the wheel hook may supply native binaries, never the source tree.
+exclude = ["/datapug/_bin"]
+
 [tool.hatch.build.targets.wheel]
 packages = ["datapug"]
+
+[tool.hatch.build.targets.wheel.hooks.custom]
+path = "hatch_build.py"
+
+# OMP release targets and their wheel compatibility tags. Recheck the minimum
+# glibc symbols and macOS deployment targets when changing the pinned binaries.
+[tool.hatch.build.targets.wheel.hooks.custom.platforms]
+linux-x64 = "manylinux_2_17_x86_64"
+linux-arm64 = "manylinux_2_17_aarch64"
+linux-musl-x64 = "musllinux_1_2_x86_64"
+linux-musl-arm64 = "musllinux_1_2_aarch64"
+darwin-x64 = "macosx_13_0_x86_64"
+darwin-arm64 = "macosx_13_0_arm64"
+windows-x64 = "win_amd64"
+windows-arm64 = "win_arm64"
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

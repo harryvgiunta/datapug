@@ -60,7 +60,9 @@ async def test_chat_dbt_action_requires_explicit_approval_and_supports_task_reus
         await transport.finish_turn(pid, status="completed", settled=True)
 
     # Decoupled from SQL booleans: ai_test_queries=False and ai_allow_query_execution=False!
+    # Explicitly opt into confined overlay mode to test mid-turn approval prompts and task reuse.
     sess = Session(data_dir=tmp_path / "dbt-act", dbt_root=sqlite_project)
+    sess.set_ai_execution_mode("overlay")
     sess.update_settings(
         ai=DEFAULT_TEST_AI,
         remember_ai_key=False,
@@ -144,3 +146,56 @@ async def test_post_apply_hooks_preserve_order_and_require_explicit_dbt_hook_aut
         await finish_chat(app, pilot)
         assert (sqlite_project / "models/orders.sql").read_text() == "select 3 as id\n"
         assert executed == ["compile", "test"]
+
+
+@run_async
+async def test_default_trusted_host_runs_dbt_without_approval_even_when_user_clicks_away(
+    tmp_path, sqlite_project, monkeypatch
+):
+    from datapug.tui.settings import SettingsScreen
+
+    put(sqlite_project, "models/orders.sql", "select 1 as id\n")
+    executed: list[str] = []
+    started = asyncio.Event()
+    proceed = asyncio.Event()
+
+    async def fake_execute(run, args, events):
+        executed.append(run.verb)
+        _event(events, "MainReportVersion", "A001")
+        _event(events, "NodeFinished", "Q025", node_info={"unique_id": "model.demo.orders", "node_status": "success"})
+        return 0
+
+    monkeypatch.setattr(dbt_run, "_execute", fake_execute)
+
+    receipts: list[dict[str, Any]] = []
+
+    async def handler(transport: ScriptedOmpTransport, frame: dict[str, Any]) -> None:
+        pid = str(frame.get("id") or "")
+        started.set()
+        await proceed.wait()
+        r1 = await transport.call_host_tool("run_dbt", {"command": "compile", "scope": "project"})
+        receipts.append(r1["data"])
+        await transport.emit_text("Compiled without interruption.")
+        await transport.finish_turn(pid, status="completed", settled=True)
+
+    sess = Session(data_dir=tmp_path / "dbt-trusted", dbt_root=sqlite_project)
+    assert sess.ai_execution_mode() == "trusted_host"
+    sess.update_settings(ai=DEFAULT_TEST_AI, remember_ai_key=False)
+    install_omp(sess, handler, config=None)
+    app = DataPugApp(sess)
+    async with app.run_test(size=(145, 55)) as pilot:
+        await settle(app, pilot)
+        app.action_ai()
+        await pilot.pause()
+        app.ai_panel.query_one("#ai-input", TextArea).load_text("Compile the project")
+        app.ai_panel.action_send()
+        await asyncio.wait_for(started.wait(), 3)
+        # User clicks away to a modal screen while the AI runs a dbt command!
+        app.push_screen(SettingsScreen(app))
+        await pilot.pause()
+        proceed.set()
+        await finish_chat(app, pilot)
+        chat = app.ai_panel.chat
+        assert chat is not None and chat.ui_request is None
+        assert len(receipts) == 1 and receipts[0]["ok"] is True
+        assert executed == ["compile"]

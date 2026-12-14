@@ -197,6 +197,36 @@ async def test_click_stage_and_unstage_commit_index_only_then_push_and_pull(tmp_
 
 
 @async_test
+async def test_review_staged_distinguishes_file_headers_from_changed_sql_comments(tmp_path):
+    _, work, home = _init_repo_with_remote(tmp_path)
+    path = "models/orders.sql"
+    put(home, path, "-- a/old [note]\nselect 1\n")
+    _run_git(work, "commit", "-qam", "comment")
+    put(home, path, "-- b/new [note]\nselect 1\n")
+    _run_git(work, "add", "project/" + path)
+    app = project_app(tmp_path, home)
+    async with app.run_test(size=(100, 32)) as pilot:
+        await open_git(app, pilot)
+        await click(app, pilot, "staged-diff")
+        area = app.screen.query_one("#dbt-diff-text", TextArea)
+        assert area.read_only and not area.soft_wrap
+        lines = area.text.splitlines()
+
+        def style(prefix):
+            row = next(i for i, line in enumerate(lines) if line.startswith(prefix))
+            return next(s.style for s in area.render_line(row) if s.text.strip())
+
+        assert style("diff --git ").bold and style("@@ ").bold
+        assert style("--- a/project/").bold and style("+++ b/project/").bold
+        removed = style("--- a/old [note]").color.get_truecolor()
+        added = style("+-- b/new [note]").color.get_truecolor()
+        assert removed.red > removed.green and added.green > added.red
+        assert style(" select 1").color not in (style("--- a/old").color, style("+-- b/new").color)
+        await pilot.press("ctrl+a")
+        assert area.selected_text == area.text and "\x1b" not in area.selected_text
+
+
+@async_test
 async def test_compact_staged_review_targets_exact_version_and_returns_to_origin(tmp_path):
     _, work, home = _init_repo_with_remote(tmp_path)
     first, second = "models/a.sql", "models/b.sql"

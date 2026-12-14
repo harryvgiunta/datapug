@@ -664,3 +664,182 @@ def test_initialize_git_repository_preserves_existing_gitignore_and_reports_miss
     assert (custom / ".gitignore").read_text(encoding="utf-8") == "custom_secret.txt\n"
 
 
+def test_loose_object_tree_updates_pass_git_fsck_strict_with_canonical_sorting_and_crlf(tmp_path):
+    """Loose-object tree/commit/hunk fast paths must produce git-fsck-strict objects."""
+    repo = _init_repo(tmp_path / "repo")
+    cache = tmp_path / "cache"
+    # Names specifically chosen around '/' (0x2f) to test canonical Git tree sort order:
+    # '-' (0x2d) < '.' (0x2e) < '/' (0x2f, dir 'a/') < '_' (0x5f).
+    (repo / "a").mkdir()
+    (repo / "a-b.sql").write_bytes(b"select 1\n")
+    (repo / "a.sql").write_bytes(b"select 2\n")
+    (repo / "a" / "nested.sql").write_bytes(b"select 3\n")
+    (repo / "a_b.sql").write_bytes(b"select 4\n")
+    crlf_file = repo / "crlf.sql"
+    crlf_base = (
+        b"\xef\xbb\xbf-- header\r\n"
+        + b"".join(f"  col_{i},\r\n".encode() for i in range(1, 20))
+        + b"from raw.orders"  # deliberate no trailing newline
+    )
+    crlf_file.write_bytes(crlf_base)
+    _run_git(repo, "add", ".")
+    _run_git(repo, "commit", "-m", "init")
+
+    state = DiffStateManager(repo, cache_dir=cache)
+    state.begin_ai_turn(["a/nested.sql", "crlf.sql"], prompt="Turn 1")
+    (repo / "a" / "nested.sql").write_bytes(b"select 30\n")
+    crlf_ai = crlf_base.replace(b"-- header\r\n", b"-- header v2\r\n").replace(
+        b"from raw.orders", b"from raw.orders_v2"
+    )
+    crlf_file.write_bytes(crlf_ai)
+    diffs = state.finish_ai_turn(["a/nested.sql", "crlf.sql"])
+    assert len(diffs["crlf.sql"].hunks) == 2
+    _run_git(repo, "fsck", "--full", "--strict")
+
+    # Follow-up turn adds a new nested directory & deletes an existing file in a/
+    state.begin_ai_turn(["a/sub/brand_new.sql", "a-b.sql"], prompt="Turn 2")
+    (repo / "a" / "sub").mkdir()
+    (repo / "a" / "sub" / "brand_new.sql").write_bytes(b"select 'new'\n")
+    (repo / "a-b.sql").unlink()
+    diffs = state.finish_ai_turn(["a/sub/brand_new.sql", "a-b.sql"])
+    assert set(diffs) == {"a/nested.sql", "crlf.sql", "a/sub/brand_new.sql", "a-b.sql"}
+    _run_git(repo, "fsck", "--full", "--strict")
+
+    # Accept hunk 0 on CRLF+BOM+no-trailing-newline file (in-memory forward patch + loose tree update)
+    tr0 = state.accept_hunk("crlf.sql", 0)
+    assert not tr0.unlocked
+    crlf_diff = state.file_diff("crlf.sql")
+    assert crlf_diff is not None and len(crlf_diff.hunks) == 1
+    _run_git(repo, "fsck", "--full", "--strict")
+
+    # Revert remaining hunk 0 on CRLF file (in-memory reverse patch) -> preserves accepted hunk 0 & exact bytes!
+    tr1 = state.revert_hunk("crlf.sql", 0)
+    assert tr1.unlocked
+    assert crlf_file.read_bytes() == crlf_base.replace(b"-- header\r\n", b"-- header v2\r\n")
+    _run_git(repo, "fsck", "--full", "--strict")
+
+    # Accept remaining files one by one down to the last file (fast clear path)
+    state.accept_file("a/nested.sql")
+    _run_git(repo, "fsck", "--full", "--strict")
+    state.accept_file("a/sub/brand_new.sql")
+    _run_git(repo, "fsck", "--full", "--strict")
+    tr_last = state.accept_file("a-b.sql")
+    assert tr_last.transitioned_to_git_diff
+    assert state.shadow.ai_base_commit() is None
+    _run_git(repo, "fsck", "--full", "--strict")
+
+
+def test_packed_objects_and_packed_refs_work_transparently_including_oversized_blob_guard(tmp_path):
+    """After git gc + pack-refs (zero loose objects/refs), batch cat-file/ls-tree handles everything."""
+    repo = _init_repo(tmp_path / "repo")
+    cache = tmp_path / "cache"
+    (repo / "models").mkdir()
+    (repo / "models" / "m1.sql").write_text("select\n  1 as a,\n  2 as b\n" + "  3 as c,\n" * 15 + "  4 as d\n", encoding="utf-8", newline="\n")
+    (repo / "models" / "m2.sql").write_text("select 2 as x\n", encoding="utf-8", newline="\n")
+    (repo / "huge.bin").write_bytes(b"X" * (2 * 1024 * 1024 + 64))
+    _run_git(repo, "add", ".")
+    _run_git(repo, "commit", "-m", "packed init")
+    _run_git(repo, "gc", "--prune=now")
+    _run_git(repo, "pack-refs", "--all", "--prune")
+
+    state = DiffStateManager(repo, cache_dir=cache)
+    head = state.shadow.head_commit()
+    assert head is not None
+    # Batch read packed blobs cleanly
+    texts = state.shadow.show_ref_files(head, ["models/m1.sql", "models/m2.sql", "models/missing.sql"])
+    assert texts["models/m1.sql"] is not None and "1 as a" in texts["models/m1.sql"]
+    assert texts["models/m2.sql"] == "select 2 as x\n"
+    assert texts["models/missing.sql"] is None
+
+    # Oversized packed blob must be rejected before loading into memory
+    with pytest.raises(ShadowGitError, match="exceeds the 2 MiB limit"):
+        state.shadow.show_ref_file(head, "huge.bin")
+
+    # Full AI review lifecycle on packed HEAD objects passes git fsck --strict
+    state.begin_ai_turn(["models/m1.sql", "models/m2.sql"], prompt="Edit packed")
+    m1_after = (repo / "models" / "m1.sql").read_text(encoding="utf-8").replace("1 as a", "10 as a").replace("4 as d", "40 as d")
+    (repo / "models" / "m1.sql").write_text(m1_after, encoding="utf-8", newline="\n")
+    (repo / "models" / "m2.sql").write_text("select 20 as x\n", encoding="utf-8", newline="\n")
+    diffs = state.finish_ai_turn(["models/m1.sql", "models/m2.sql"])
+    assert set(diffs) == {"models/m1.sql", "models/m2.sql"}
+    assert len(diffs["models/m1.sql"].hunks) == 2
+    state.accept_hunk("models/m1.sql", 0)
+    state.revert_all()
+    assert "10 as a" in (repo / "models" / "m1.sql").read_text(encoding="utf-8")
+    assert "4 as d" in (repo / "models" / "m1.sql").read_text(encoding="utf-8")
+    assert (repo / "models" / "m2.sql").read_text(encoding="utf-8") == "select 2 as x\n"
+    _run_git(repo, "fsck", "--full", "--strict")
+
+
+def test_ai_review_operations_scale_in_o1_git_subprocesses(tmp_path, monkeypatch):
+    """Multi-file AI turn, diff, accept, revert, and lineage analysis must not spawn O(N) git processes."""
+    from datapug.dbt_files import DbtFiles
+    from datapug.dbt_index import DbtIndex
+    from datapug.lineage_diff import analyze_lineage_diff
+
+    repo = _init_repo(tmp_path / "repo")
+    cache = tmp_path / "cache"
+    (repo / "models").mkdir()
+    (repo / "dbt_project.yml").write_text("name: scale_test\nversion: '1.0'\nmodel-paths: ['models']\n", encoding="utf-8", newline="\n")
+    paths: list[str] = []
+    for i in range(12):
+        rel = f"models/m_{i:02d}.sql"
+        body = f"-- header {i}\n" + "\n".join(f"  c{j}," for j in range(15)) + f"\nselect {i}\n"
+        (repo / rel).write_text(body, encoding="utf-8", newline="\n")
+        paths.append(rel)
+    _run_git(repo, "add", ".")
+    _run_git(repo, "commit", "-m", "init 12 models")
+
+    calls: list[str] = []
+    orig_exec = ShadowGit._exec
+    orig_batch = ShadowGit._exec_cat_file_batch
+
+    def counted_exec(self, *args, **kwargs):
+        calls.append(args[0] if args else "?")
+        return orig_exec(self, *args, **kwargs)
+
+    def counted_batch(self, *args, **kwargs):
+        calls.append("cat-file-batch")
+        return orig_batch(self, *args, **kwargs)
+
+    monkeypatch.setattr(ShadowGit, "_exec", counted_exec)
+    monkeypatch.setattr(ShadowGit, "_exec_cat_file_batch", counted_batch)
+
+    state = DiffStateManager(repo, cache_dir=cache)
+    index = DbtIndex(DbtFiles(repo), {})
+
+    calls.clear()
+    state.begin_ai_turn(paths, prompt="Edit 12 models")
+    assert len(calls) <= 5, f"begin_ai_turn spawned too many git calls: {calls}"
+
+    for rel in paths:
+        fp = repo / rel
+        txt = fp.read_text(encoding="utf-8")
+        fp.write_text(txt.replace("-- header", "-- updated").replace("select ", "select 100 + "), encoding="utf-8", newline="\n")
+
+    calls.clear()
+    diffs = state.finish_ai_turn(paths)
+    assert len(diffs) == 12
+    assert len(calls) <= 2, f"finish_ai_turn spawned too many git calls: {calls}"
+
+    calls.clear()
+    assert len(state.shadow.diff_ai_review()) == 12
+    assert len(calls) == 0, f"warm diff_ai_review should use 0 git calls, got: {calls}"
+
+    calls.clear()
+    report = analyze_lineage_diff(state, index=index)
+    assert report.modified_count == 12
+    assert len(calls) == 0, f"analyze_lineage_diff on loose ai-base should use 0 git calls, got: {calls}"
+
+    calls.clear()
+    tr = state.accept_hunk(paths[0], 0)
+    assert not tr.unlocked
+    assert len(calls) <= 3, f"accept_hunk spawned too many git calls: {calls}"
+
+    calls.clear()
+    tr2 = state.revert_hunk(paths[0], 0)
+    assert tr2.unlocked
+    assert len(calls) <= 1, f"revert_hunk spawned too many git calls: {calls}"
+
+
+

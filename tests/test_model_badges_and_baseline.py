@@ -335,8 +335,7 @@ async def test_pending_ai_review_badge_pre_apply_and_post_apply_across_views(tmp
 
         # Open Lineage once so graph is indexed, then switch back to SQL to run AI.
         app.lineage.open_graph()
-        await pilot.pause(0.35)
-        await app.workers.wait_for_complete()
+        await _wait_for_condition(pilot, lambda: app.lineage.graph is not None)
         stg_key = next(k for k, n in app.lineage.graph.nodes.items() if n.display_name == "stg_orders")
         app.lineage.show_sql()
         await pilot.pause()
@@ -356,8 +355,28 @@ async def test_pending_ai_review_badge_pre_apply_and_post_apply_across_views(tmp
         title_text = str(app.query_one("#lineage-title", Static).content)
         assert "[AI]" in title_text
 
-        # 2) Clicking Apply enters post-Apply shadow-git AI_REVIEW -> [AI] badge remains active!
+        # 2) Clicking manual Apply writes unlocked directly to GIT_DIFF -> [AI] clears and [GIT~] appears!
         assert await pilot.click(app.ai_panel.query_one("#ai-apply", Button))
+        await pilot.pause(0.3)
+        await app.workers.wait_for_complete()
+        await pilot.pause(0.15)
+        mgr = app.diff_controller.active_manager()
+        assert mgr is not None and mgr.mode == DiffMode.GIT_DIFF
+        assert "[AI]" not in _schema_label(app, "stg_orders") and "[GIT~]" in _schema_label(app, "stg_orders")
+        assert "[AI]" not in _dbt_file_label(app, "models/staging/stg_orders.sql") and "[GIT~]" in _dbt_file_label(app, "models/staging/stg_orders.sql")
+
+        # 3) Auto-accept writes automatically and enters post-Apply shadow-git AI_REVIEW -> [AI] badge active!
+        app.session.update_settings(ai_auto_accept=True)
+        ai_sql_v2 = ai_sql + "-- auto-accepted edit\n"
+        install_omp(
+            app.session,
+            script_steps([("write_file", {"path": "models/staging/stg_orders.sql", "content": ai_sql_v2})], reply="Auto-updated stg_orders."),
+            config=None,
+        )
+        app.ai_chats.providers_changed()
+        app.ai_panel.query_one("#ai-input", TextArea).load_text("Annotate stg_orders")
+        app.ai_panel.action_send()
+        await finish(app, pilot)
         await pilot.pause(0.3)
         await app.workers.wait_for_complete()
         mgr = app.diff_controller.active_manager()
@@ -374,7 +393,7 @@ async def test_pending_ai_review_badge_pre_apply_and_post_apply_across_views(tmp
         app.lineage.show_sql()
         await pilot.pause()
 
-        # 3) Accepting all AI edits transitions to GIT_DIFF -> [AI] clears and [GIT~] appears!
+        # 4) Accepting all AI edits transitions to GIT_DIFF -> [AI] clears and [GIT~] appears!
         assert await pilot.click("#diff-bulk")
         assert await pilot.click("#diff-accept-all")
         await pilot.pause(0.3)
@@ -399,25 +418,31 @@ async def test_lineage_accept_clears_only_published_model_with_companion_still_s
     updated = (repo / orders).read_text() + "-- reviewed\n"
     install_omp(app.session, script_steps([
         ("write_file", {"path": orders, "content": updated}),
-        ("write_file", {"path": revenue, "content": original + "-- staged\n"}),
     ]), config=None)
+    app.session.update_settings(ai_auto_accept=True)
 
     async with app.run_test(size=(160, 56)) as pilot:
         await settle_catalog(app, pilot)
         app.open_dbt_file(str(repo), orders)
         app.action_ai()
         await pilot.pause()
-        app.ai_panel.query_one("#ai-input", TextArea).load_text("Annotate staging and revenue")
+        app.ai_panel.query_one("#ai-input", TextArea).load_text("Annotate staging")
+        app.ai_panel.action_send()
+        await finish(app, pilot)
+        assert (repo / orders).read_text() == updated
+        mgr = app.diff_controller.active_manager()
+        assert mgr is not None and mgr.mode == DiffMode.AI_REVIEW and mgr.is_locked(orders)
+
+        app.session.update_settings(ai_auto_accept=False)
+        install_omp(app.session, script_steps([
+            ("write_file", {"path": revenue, "content": original + "-- staged\n"}),
+        ]), config=None)
+        app.ai_chats.providers_changed()
+        app.ai_panel.query_one("#ai-input", TextArea).load_text("Annotate revenue")
         app.ai_panel.action_send()
         await finish(app, pilot)
         chat = app.ai_panel.chat
-        assert chat is not None and set(chat.file_patches()) == {orders, revenue}
-        assert await pilot.click("#proposal-group")
-        assert await pilot.click("#apply-file")
-        await pilot.pause()
-        assert set(chat.file_patches()) == {revenue} and (repo / orders).read_text() == updated
-        mgr = app.diff_controller.active_manager()
-        assert mgr is not None and mgr.mode == DiffMode.AI_REVIEW and mgr.is_locked(orders)
+        assert chat is not None and set(chat.file_patches()) == {revenue}
         assert not mgr.is_locked(revenue)
 
         app.ai_panel.action_close()

@@ -109,7 +109,9 @@ class ChatDbtAction:
 
         def review_guard() -> None:
             guard()
-            if not app._dbt_action_allowed(f"AI dbt {dbt_command}"):
+            if app.runs.busy:
+                raise DbtError("A dbt run is already in progress. Retry when it finishes.")
+            if not app._workspace_ready or app._closing or session.busy:
                 raise DbtError("The workspace is busy or unavailable. Retry when ready.")
 
         try:

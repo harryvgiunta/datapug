@@ -163,7 +163,7 @@ class WorkspaceLayout:
                 laid_out = ((brand_mark.outer_size.width if brand_mark.display else 0)
                             + (brand_tools.outer_size.width if brand_tools.display else 0))
                 if laid_out == 0:
-                    brand_w = 11 if not header.has_class("single-line") else 3
+                    brand_w = 15 if not header.has_class("single-line") else 3
                 else:
                     mark_w = (brand_mark.outer_size.width + brand_mark.styles.margin.width) if brand_mark.display else 0
                     tools_w = (brand_tools.outer_size.width + brand_tools.styles.margin.width) if brand_tools.display else 0
@@ -177,9 +177,11 @@ class WorkspaceLayout:
             pin_bar.styles.margin = margin
         if fn_heading.styles.margin != margin:
             fn_heading.styles.margin = margin
-        available = app.size.width - offset - (0 if header.has_class("narrow") else 11)
+        available = app.size.width - offset - (0 if header.has_class("narrow") else 15)
+        # GUARD: Never hide #tab-new; always keep New query reachable in the header.
         new = app.query_one("#tab-new", Button)
-        new.label = "+ Query" if available >= 66 else "+"
+        new.display = True
+        new.label = "+ Query" if available >= 64 else "+"
         links = app.query_one("#workspace-links")
         # Leave the first three fixed-width tab slots fully clickable before adding shortcuts.
         slots = min(3, len(app._open_pages))
@@ -230,8 +232,9 @@ class WorkspaceLayout:
                 target.focus(scroll_visible=False)
 
     def _fits_split_output(self) -> bool:
-        # Leave room for the editor, context row, handle and a usable grid.
-        return not self.app.function_mode and self.app.size.height >= 18
+        # GUARD: Keep split-output resizing available down to compact short terminals (>=14 rows)
+        # so results never lock at maximized height and ignore drag or keyboard resizes.
+        return not self.app.function_mode and self.app.size.height >= 14
 
     def can_split_output(self) -> bool:
         return self.compact and self._output and self._fits_split_output()
@@ -386,11 +389,31 @@ class PaneSplitter(Widget, can_focus=True):
         available = getattr(parent.content_size, self.dimension)
         # Handles occupy one terminal cell. Target margins are outside their size.
         margins = sum(getattr(pane.styles.margin, self.dimension) for pane in targets)
+        fixed_used = 0
+        flex_others = 0
         for child in children:
             if child not in targets and child not in handles:
                 size = getattr(child.styles, self.dimension)
-                available -= int(size.value) if size is not None and size.is_cells else reserved
-        return handles, max(0, available - len(handles) - margins)
+                if size is not None and size.is_cells:
+                    fixed_used += int(size.value)
+                else:
+                    flex_others += 1
+        usable = max(0, available - len(handles) - margins - fixed_used)
+        # GUARD: On very short terminals (e.g. 14-row splits), relax the reserved
+        # sibling floor gracefully instead of clamping available < min_size and freezing
+        # the results splitter solid. On normal terminals usable >= min_size + reserved,
+        # so reserved stays exact.
+        min_targets = sum(handle.min_size for handle in handles)
+        if flex_others and usable < min_targets + flex_others * reserved:
+            relaxed = min(reserved, max(3, (usable - min(min_targets, max(2, usable // 2))) // flex_others))
+            available_for_targets = max(0, usable - flex_others * relaxed)
+        else:
+            available_for_targets = max(0, usable - flex_others * reserved)
+        return handles, available_for_targets
+
+    def _effective_min(self, handle: PaneSplitter, available: int) -> int:
+        # GUARD: Never let min_size exceed available space and freeze a pane splitter.
+        return handle.min_size if available >= handle.min_size else max(2, available // 2)
 
     def refresh_size(self) -> None:
         """Reclamp all sibling panes to the viewport, preserving their preferences."""
@@ -403,11 +426,11 @@ class PaneSplitter(Widget, can_focus=True):
         sizes = []
         for handle in handles:
             if handle.preferred_size is None:
-                handle.preferred_size = max(handle.min_size, min(
+                handle.preferred_size = max(self._effective_min(handle, available), min(
                     handle.max_size, getattr(handle.pane.outer_size, handle.dimension),
                 ))
             sizes.append(handle.preferred_size)
-        minimums = [handle.min_size for handle in handles]
+        minimums = [self._effective_min(handle, available) for handle in handles]
         if sum(sizes) > available:
             floor = sum(minimums)
             if floor >= available:
@@ -437,8 +460,11 @@ class PaneSplitter(Widget, can_focus=True):
 
     def _adjust(self, size: int) -> None:
         handles, available = self._space()
-        maximum = max(self.min_size, available - sum(handle.min_size for handle in handles if handle is not self))
-        self.preferred_size = max(self.min_size, min(self.max_size, maximum, size))
+        # GUARD: Use effective min so dragging/stepping works even on short terminals.
+        min_self = self._effective_min(self, available)
+        other_mins = sum(self._effective_min(handle, available) for handle in handles if handle is not self)
+        maximum = max(min_self, available - other_mins)
+        self.preferred_size = max(min_self, min(self.max_size, maximum, size))
         self.refresh_size()
 
     def _can_reveal(self) -> bool:
@@ -472,7 +498,8 @@ class PaneSplitter(Widget, can_focus=True):
         return self.pane.display or self._can_reveal()
 
     def on_mouse_down(self, event: events.MouseDown) -> None:
-        # A toolbar button embedded in the handle owns its click, not a resize.
+        # GUARD: A toolbar button embedded in the handle owns its click, not a resize,
+        # while every non-button area on #editor-splitter / #output-controls MUST start a drag.
         if event.button != 1:
             return
         if self.app.mouse_captured is not self and (

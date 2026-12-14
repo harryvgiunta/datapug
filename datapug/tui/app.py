@@ -69,6 +69,7 @@ from datapug.completion.models import CompletionStyle
 from datapug.cte_selection import SelectedCte, selected_cte_query
 from datapug.dbt import DbtCompileRequired, DbtError, has_query_jinja
 from datapug.dbt_create import ArtifactFolder, create_project_file
+from datapug.dbt_delete import can_delete_file_path
 from datapug.dbt_edits import DbtDraft, add_description, save_dbt_drafts
 from datapug.dbt_exposures import exposure_upstream_selector
 from datapug.dbt_files import DbtFile, DbtFiles, file_revision, is_ai_candidate_path, reference_at
@@ -309,40 +310,56 @@ class OutputControls(Horizontal):
         title = self.query_one(ActivityOutput)
         grip = self.query_one("#output-splitter-grip")
         actions = self.query_one("#results-actions")
-        width = self.size.width
-        wide = width >= 76
+        total_w = self.size.width
+        # GUARD: Keep a wide, obvious drag grip (#output-splitter-grip) on #editor-splitter
+        # at every workbench width so query results are never stuck or crushed to 0-3 cells.
+        wide = total_w >= 104
         close = self.query_one("#output-close", Button)
         close.label = "Hide output" if wide else "Hide"
-        buttons = Content.from_text(close.label).cell_length + 1
-        close.styles.width = buttons
         copy = self.query_one("#results-copy", Button)
-        copy.label = "Copy" if width < 42 else self.copy_label
+        copy.label = self.copy_label if total_w >= 58 else "Copy"
         pin = self.query_one("#results-pin", Button)
         pin.label = "Unpin" if pin.has_class("pinned") else "Keep snapshot" if wide else "Keep"
-        self.query_one("#results-close", Button).label = "Close tab" if wide else "Tab ×"
-        if actions.display:
-            for button in actions.query(Button):
-                if button.display:
-                    width = Content.from_text(button.label).cell_length
-                    button.styles.width = width
-                    buttons += width + 1
-        # Keep a drag target even when both sidebars leave only a few cells.
-        available = self.size.width - buttons
-        grip.display = available > 1
-        title.display = available >= 8
+        close_tab = self.query_one("#results-close", Button)
+        close_tab.label = "Close tab" if wide else "Tab ×"
+
+        def _measure_buttons() -> int:
+            close_w = Content.from_text(close.label).cell_length + 1
+            close.styles.width = close_w
+            used = close_w
+            if actions.display:
+                for button in actions.query(Button):
+                    if button.display:
+                        bw = Content.from_text(button.label).cell_length
+                        button.styles.width = bw
+                        used += bw + 1
+            return used
+
+        buttons = _measure_buttons()
+        # GUARD: On ultra-narrow workbenches (e.g. both sidebars open), shorten close/tab buttons
+        # before ever letting them crowd out #output-splitter-grip.
+        if total_w > 0 and total_w - buttons < 4:
+            close.label = "×"
+            close_tab.label = "×"
+            copy.label = "Copy"
+            if not pin.has_class("pinned"):
+                pin.label = "Pin"
+            buttons = _measure_buttons()
+        available = max(0, total_w - buttons)
+        grip.display = available > 0
+        min_grip = 8 if available >= 16 else 4
+        title_budget = max(0, available - min_grip - 1)  # reserve grip + right margin
+        title.display = title_budget >= 6
         title.styles.width = "auto" if title._started is not None else Content(str(title.content)).cell_length + 2
-        title.styles.max_width = max(0, available - 4)  # three grip cells and its margin
+        title.styles.max_width = title_budget
 
 
 class OutputSlot(Vertical):
-    """Resizable results pane; keeps rows visible when tight and supports keyboard resizing."""
+    """Resizable results pane; keeps rows visible when tight.
 
-    BINDINGS = [
-        Binding("alt+up", "resize_results(-1)", "Taller results window", show=False, id="results_grow_window"),
-        Binding("alt+down", "resize_results(1)", "Shorter results window", show=False, id="results_shrink_window"),
-        Binding("alt+shift+up", "resize_results(-5)", "Taller results window (5 rows)", show=False, id="results_grow_window_fast"),
-        Binding("alt+shift+down", "resize_results(5)", "Shorter results window (5 rows)", show=False, id="results_shrink_window_fast"),
-    ]
+    GUARD: Keyboard resize bindings live globally on DataPugApp so users can resize
+    query results from anywhere in the workspace, not only when OutputSlot has focus.
+    """
 
     def on_resize(self, event: events.Resize) -> None:
         if event.size.height:
@@ -351,12 +368,6 @@ class OutputSlot(Vertical):
     def on_show(self) -> None:
         if self.size.height:
             self.set_class(self.size.height <= 6, "tight-output")
-
-    def action_resize_results(self, delta: int) -> None:
-        ide = cast("DataPugApp", self.app)
-        if ide._modal_open():
-            return
-        ide.query_one("#editor-splitter", PaneSplitter).step(delta)
 
 
 class ExplorerSlot(Vertical):
@@ -486,6 +497,12 @@ class _SourceAction(Enum):
     REMOVE_PROJECT = "remove-project"
 
 
+class _BrandMenuButton(Button):
+    """Keep the current pane focused on mouse click while staying Tab-reachable."""
+
+    FOCUS_ON_CLICK = False
+
+
 class _WorkspaceSourceSelect(Select[str | _SourceAction]):
     def compose(self) -> ComposeResult:
         yield SelectCurrent(self.prompt)
@@ -555,6 +572,7 @@ class DataPugApp(App):
     # editor claims ctrl+k for "delete to line end" and the app needs it.
     BINDINGS = [
         Binding("ctrl+q", "back_or_quit", "Back / Quit", show=False, id="app_back_or_quit"),
+        Binding("alt+m", "datapug_menu", "DataPug menu", priority=True, show=False, id="app_datapug_menu"),
         Binding("ctrl+j", "conversations", "Conversations", priority=True, id="app_conversations"),
         Binding("alt+1", "workspace_drawer", "Toggle Explorer", priority=True, show=False, id="app_workspace_drawer"),
         Binding("alt+2", "workspace_surface", "Switch editor/output", priority=True, show=False, id="app_workspace_surface"),
@@ -577,6 +595,12 @@ class DataPugApp(App):
         Binding("ctrl+k", "compile", "SQL preview", priority=True, id="editor_compile"),
         Binding("ctrl+w", "close_result_tab", "Close result tab", show=False, id="app_close_result_tab"),
         Binding("escape", "close_output", "Hide results window", show=False, id="app_close_output"),
+        # GUARD: Keep results resize bindings global so users can resize query results
+        # from anywhere (editor, explorer, AI sidebar, results, tabs), never stuck.
+        Binding("alt+up", "resize_results(-1)", "Taller results window", show=False, id="results_grow_window"),
+        Binding("alt+down", "resize_results(1)", "Shorter results window", show=False, id="results_shrink_window"),
+        Binding("alt+shift+up", "resize_results(-5)", "Taller results window (5 rows)", priority=True, show=False, id="results_grow_window_fast"),
+        Binding("alt+shift+down", "resize_results(5)", "Shorter results window (5 rows)", priority=True, show=False, id="results_shrink_window_fast"),
         Binding("f6", "compile", "SQL preview", priority=True, show=False, id="editor_compile_f6"),
         Binding("ctrl+r", "preview_function", "Preview function", show=False, id="editor_preview_function"),
         Binding("ctrl+d", "delete_function", "Delete function", priority=True, show=False, id="editor_delete_function"),
@@ -732,9 +756,9 @@ class DataPugApp(App):
                 if self._workspace_ready and not self._closing:
                     self.active_sql_editor().dismiss_feedback_hover()
             elif event.button == 1:
-                # A terminal can deliver the entire drag in one read. Capture before
-                # Textual queues MouseDown on the title/grip, or the move and release
-                # will already have been routed to the editor or grid underneath.
+                # GUARD: A terminal can deliver an entire splitter drag in one read. Capture
+                # before Textual queues MouseDown on the title/grip, or MouseMove/MouseUp will
+                # route to the editor or results grid and leave query results stuck.
                 target = self.screen.get_focusable_widget_at(*event.screen_offset)
                 if isinstance(target, PaneSplitter) and target.can_drag:
                     target.capture_mouse()
@@ -744,9 +768,15 @@ class DataPugApp(App):
 
     def compose(self) -> ComposeResult:
         with Horizontal(id="document-header"):
-            yield Static(">_", id="brand-mark")
+            brand_tip = binding_tooltip(self.BINDINGS, "datapug_menu")
+            mark = Static(">_", id="brand-mark")
+            mark.tooltip = brand_tip
+            yield mark
             with Vertical(id="brand-tools"):
-                yield Static("DataPug", id="workspace-brand")
+                brand = _BrandMenuButton("DataPug ▾", id="workspace-brand", name="DataPug menu",
+                                         compact=True, tooltip=brand_tip)
+                brand.active_effect_duration = 0
+                yield brand
                 yield Button("◧", id="show-explorer", name="Toggle Explorer", classes="pane-opener",
                              compact=True, tooltip="toggle Explorer")
             with Horizontal(id="page-pin-bar"):
@@ -823,6 +853,10 @@ class DataPugApp(App):
                                                                         description="Hide inline Git diff"),
                                         )
                                     with Horizontal(id="editor-actions"):
+                                        # GUARD: Never hide #toolbar-new-query in the query console —
+                                        # scratch query pages must always remain one click away.
+                                        yield Button("New query", id="toolbar-new-query", name="New Query Page", compact=True,
+                                                     tooltip=binding_tooltip(self.BINDINGS, "new_query", description="New Query Page"))
                                         yield Button("Find", id="open-find", name="Find / Replace", compact=True,
                                                      tooltip=binding_tooltip(self.BINDINGS, "find_sql"))
                                         yield Button("Format", id="format-query", name="Format", compact=True,
@@ -1297,8 +1331,11 @@ class DataPugApp(App):
         if search:
             pages = [page for page in pages if any(search in text.casefold() for text in (
                 page["title"], page.get("description", ""), page["document"], page.get("dbt_file", {}).get("path", "")))]
-        rows = tuple((page["id"], page["title"], page.get("description", ""),
-                      page["document"], page["source"], page.get("dbt_file")) for page in pages)
+        rows = tuple(
+            (page["id"], page_title(page), page["source"],
+             page["dbt_file"]["path"] if page.get("dbt_file") else "")
+            for page in pages
+        )
         # Keep each page in one row, without wrapping the next page off screen.
         # A hidden tab has no layout of its own: build with a floor and rebuild
         # for real when the tab activates (`_explorer_tab_changed`).
@@ -1336,7 +1373,7 @@ class DataPugApp(App):
     @on(Input.Changed, "#page-search")
     def _search_pages(self) -> None:
         if self._workspace_ready:
-            self._flush_workspace()
+            self._refresh_pages()
 
     @on(Button.Pressed, ".pinned-page")
     def _open_pinned_page(self, event: Button.Pressed) -> None:
@@ -1404,7 +1441,7 @@ class DataPugApp(App):
 
         self.push_screen(CopyPageScreen([(label, key) for key, (label, _) in targets.items()]), copy_to)
 
-    @on(Button.Pressed, "#tab-new")
+    @on(Button.Pressed, "#tab-new, #toolbar-new-query")
     def action_new_query(self) -> None:
         """Open a blank query without discarding query, function or chat drafts."""
         if self._modal_open() or self._navigation_busy("New query page") or not self._finish_yaml_edit():
@@ -2670,6 +2707,9 @@ class DataPugApp(App):
             if "keybindings" in changes:
                 self.query_one(DbtExplorer).refresh_status_hint()
                 self._sync_query_toolbar()
+                brand_tip = f"DataPug menu · {shortcut(self, 'datapug_menu')}"
+                self.query_one("#workspace-brand").tooltip = brand_tip
+                self.query_one("#brand-mark").tooltip = brand_tip
                 self.workspace_layout.apply()
         if {"intellisense", "completion_keys", "keybindings", "completion_auto_from", "completion_auto_cte_from",
                 "completion_qualify_columns", "ai", "ai_completion", "ai_allow_schema_refreshes"} & changes.keys():
@@ -2716,6 +2756,90 @@ class DataPugApp(App):
         self.workspace_layout.show_output()
 
     # -- panes --------------------------------------------------------------
+
+    @on(events.Click, "#brand-mark")
+    def _brand_mark_clicked(self, event: events.Click) -> None:
+        event.stop()
+        self.action_datapug_menu()
+
+    @on(Button.Pressed, "#workspace-brand")
+    def action_datapug_menu(self) -> None:
+        """Open the DataPug menu for the main sidebars and Settings."""
+        if not self._workspace_ready or self._modal_open():
+            return
+        self.palette.close()
+        previous_focus = self.screen.focused
+        brand = self.query_one("#workspace-brand", Button)
+        anchor: Widget = brand
+        if not anchor.is_on_screen:
+            mark = self.query_one("#brand-mark")
+            anchor = mark if mark.is_on_screen else self.query_one("#document-header")
+
+        explorer_open = self.query_one(ExplorerSlot).display
+        sidebar_open = self._sidebar.display
+        sidebar_view = self._sidebar.view if sidebar_open else None
+
+        explorer_key = shortcut(self, "workspace_drawer")
+        ai_key = shortcut(self, "conversations")
+        runs_key = shortcut(self, "runs")
+        settings_key = shortcut(self, "settings")
+
+        options: list[Option] = []
+        actions: dict[str, Callable[[], None]] = {}
+
+        if explorer_open:
+            options.append(Option(Content(f"Hide left sidebar (Explorer)  {explorer_key}"), id="left-hide"))
+            actions["left-hide"] = self._close_explorer
+        else:
+            options.append(Option(Content(f"Left sidebar · Explorer  {explorer_key}"), id="left-open"))
+            actions["left-open"] = self._show_explorer
+
+        if sidebar_open:
+            options.append(Option(Content("Hide right sidebar"), id="right-hide"))
+            actions["right-hide"] = self._close_assistant
+            if sidebar_view != "conversations":
+                options.append(Option(Content(f"Right sidebar · AI Chat  {ai_key}"), id="right-ai"))
+                actions["right-ai"] = self.action_conversations
+        else:
+            options.append(Option(Content(f"Right sidebar · AI Chat  {ai_key}"), id="right-ai"))
+            actions["right-ai"] = self.action_conversations
+
+        if self.session.dbt_enabled and sidebar_view != "runs":
+            options.append(Option(Content(f"Right sidebar · Runs  {runs_key}"), id="right-runs"))
+            actions["right-runs"] = self.action_runs
+        if self._sidebar.ai_edits.display and sidebar_view != "ai-edits":
+            options.append(Option(Content("Right sidebar · AI Edits"), id="right-ai-edits"))
+            actions["right-ai-edits"] = lambda: self._show_sidebar_view("ai-edits")
+        if self._sidebar.git.display and sidebar_view != "git":
+            options.append(Option(Content("Right sidebar · Git"), id="right-git"))
+            actions["right-git"] = lambda: self._show_sidebar_view("git")
+
+        options.append(Option(Content(f"Settings…  {settings_key}"), id="settings"))
+        actions["settings"] = self.action_settings
+
+        aliases = {
+            "left-open": "explorer schema pages functions dbt sidebar",
+            "left-hide": "explorer close sidebar",
+            "right-ai": "conversations assistant sidebar chat",
+            "right-hide": "assistant close ai sidebar",
+            "right-runs": "dbt history output sidebar",
+            "right-ai-edits": "review changes diff sidebar",
+            "right-git": "changes staged diff sidebar",
+            "settings": "preferences options config keybindings theme",
+        }
+
+        def choose(choice: str | None) -> None:
+            if choice is None:
+                if previous_focus is not None and previous_focus.is_mounted and previous_focus.is_on_screen:
+                    previous_focus.focus()
+                else:
+                    self._focus_editor()
+                return
+            invoke = actions.get(choice)
+            if invoke is not None:
+                invoke()
+
+        self.push_screen(QueryActions(options, anchor, aliases=aliases, title="DataPug"), choose)
 
     @on(Button.Pressed, "#show-explorer")
     def _show_explorer(self) -> None:
@@ -2941,6 +3065,18 @@ class DataPugApp(App):
         self.call_after_refresh(self._refresh_pages)
         self.call_after_refresh(self.lineage.reposition_overlays)
 
+    def action_resize_results(self, delta: int) -> None:
+        # GUARD: Query results MUST remain resizable from anywhere in the workspace
+        # (editor, explorer, AI sidebar, results, tabs), never stuck in Focus/compact mode.
+        if self._modal_open() or not self._workspace_ready:
+            return
+        splitter = self.query_one("#editor-splitter", PaneSplitter)
+        if not splitter.display and self.workspace_layout.compact and self.workspace_layout._editor_only and delta < 0:
+            self.workspace_layout._editor_only = False
+            self.workspace_layout.apply()
+        if splitter.display:
+            splitter.step(delta)
+
     def action_back_or_quit(self) -> None:
         if self.function_mode and not self._modal_open():
             self.return_to_query()
@@ -2977,7 +3113,9 @@ class DataPugApp(App):
         if action == "compile":
             return self._workspace_ready and not self._modal_open()
         if action == "git_status":
-            return self._workspace_ready and not self._modal_open() and self.git_badge.display
+            return (self._workspace_ready and not self._modal_open()
+                    and (self.git_badge.display
+                         or (self.git_badge._target is not None and not self.git_badge.status_ready)))
         if action == "inline_git_diff":
             return self._workspace_ready and not self._modal_open() and self._inline_git_target() is not None
         if action == "cycle_pinned":
@@ -4434,6 +4572,9 @@ class DataPugApp(App):
                 yield "dbt-rename-model", "Rename Model…", not busy, self.action_dbt_rename
                 yield "dbt-delete-model", "Delete Model…", not busy and not self.runs.busy, (
                     lambda: self.action_dbt_delete_model(link["path"]))
+            elif not self._opened_singular_test() and can_delete_file_path(link["path"]):
+                yield "dbt-delete-file", "Delete File…", not busy and not self.runs.busy, (
+                    lambda: self.action_dbt_delete_file(link["path"]))
             if sql:
                 yield "dbt-inspect", "Inspect", True, self.action_dbt_inspect
                 yield "dbt-lineage-graph", "Open Lineage", True, self.action_lineage_graph
@@ -4660,7 +4801,8 @@ class DataPugApp(App):
                 file_path.update(Content.assemble((directory + slash, "$text-muted"), (name, "bold")))
             file_path.tooltip = Content(str(Path(project_file["project_dir"]) / path))
             state = self.query_one("#dbt-file-state", Static)
-            state.update(mode)
+            if str(state.content) != mode:
+                state.update(mode)
             state.set_class(mode == "✓ Saved", "saved")
             details = self.query_one("#page-details", PageDetails)
             details.display = False
@@ -4693,7 +4835,7 @@ class DataPugApp(App):
                 form.clear_document()
         self.query_one("#open-find", Button).disabled = show
         self._sync_inline_git()
-        self.pending_edits.sync()
+        self.pending_edits.sync(refresh_diff=False)
         self.diff_controller.sync_editor(defer_git_diff=defer_diff)
 
     def _inline_git_target(self) -> tuple[str, str, str, str] | None:
@@ -6165,14 +6307,17 @@ class DataPugApp(App):
             if Path(path).suffix.lower() in {".yml", ".yaml"} and (not ai_only or is_ai_candidate_path(path))
         )
 
-    def _apply_ai_file(self, proposal: AIProposal, target: AITarget) -> tuple[str, DbtFile]:
+    def _apply_ai_file(self, proposal: AIProposal, target: AITarget, *,
+                       enter_ai_review: bool = False, chat=None) -> tuple[str, DbtFile]:
         written: dict[str, DbtFile] = {}
-        status = self._apply_dbt_drafts(proposal, target, written=written)
+        status = self._apply_dbt_drafts(proposal, target, written=written,
+                                        enter_ai_review=enter_ai_review, chat=chat)
         return status, written[proposal.dbt_drafts[0].path]
 
     def _apply_dbt_drafts(self, proposal: AIProposal, target: AITarget | None = None, *,
-                          written: dict[str, DbtFile] | None = None) -> str:
-        chat = self.ai_panel.chat
+                          written: dict[str, DbtFile] | None = None,
+                          enter_ai_review: bool = False, chat=None) -> str:
+        chat = chat if chat is not None else self.ai_panel.chat
         target = target or (chat.target if chat and chat.target and proposal.dbt_document is None else self.ai_panel.snapshot())
         if (not target.dbt_home or target.dbt_home != self._dbt_home or target.source_id != self.session.active_id
                 or target.unavailable) or proposal.dbt_document is not None and (
@@ -6198,11 +6343,14 @@ class DataPugApp(App):
         if chat is not None:
             user_msgs = [m.get("content", "") for m in chat.messages if m.get("role") == "user" and isinstance(m.get("content"), str)]
             ai_prompt = user_msgs[-1] if user_msgs else chat.title
-        if target_paths:
+        if target_paths and enter_ai_review:
             self.diff_controller.capture_before_ai(home, target_paths, prompt=ai_prompt)
         status = self._publish_dbt_edits(project, proposal.dbt_drafts, proposal.dbt_document, written=receipts)
-        if target_paths:
+        if target_paths and enter_ai_review:
             self.diff_controller.finish_ai_write(home, target_paths)
+        elif target_paths:
+            self.diff_controller.schedule_draft_refresh(immediate=True)
+            self.diff_controller.sync_editor(check_external=False)
         # Inline Apply records the receipt against its originating chat in AIChats.apply.
         if written is None and isinstance(context, OverlayReviewContext) and receipts:
             for path, contents in receipts.items():
@@ -6438,6 +6586,16 @@ class DataPugApp(App):
                                     occupied=self._dbt_open_paths(home))
             return self._finish_dbt_paths(home, {Path(move.source): (move.destination, saved)},
                                           f"Moved {move.source} → {move.destination} · nothing executed")
+
+    def action_dbt_delete_file(self, path: str | None = None) -> None:
+        if not self._dbt_action_allowed("Delete file") or not self._finish_yaml_edit():
+            return
+        home = self.session.dbt_project_dir
+        if not home or self._dbt_home != home:
+            self._set_status("Open this workspace's dbt project first.")
+            return
+        self.palette.close()
+        self.push_screen(DbtDeleteFileScreen(self, home, path, kind="file"))
 
     def action_dbt_delete_model(self, path: str | None = None) -> None:
         if not self._dbt_action_allowed("Delete model") or not self._finish_yaml_edit():
@@ -6792,6 +6950,12 @@ class DataPugApp(App):
                 expression = project.relation_call_at(document, offset, **self._dbt_conversion_target())
                 call = reference_at(expression, 0) if expression else None
             if call is not None:
+                cached = self.dbt_authoring._index
+                if cached is not None and str(cached.project.root) == home:
+                    resolved = cached.resolve(*call)
+                    if resolved is not None and resolved.path:
+                        self.open_dbt_file(home, resolved.path, row=resolved.row)
+                        return
                 path, row = DbtFiles(home).definition(*call, drafts=self._dbt_yaml_drafts(home))
                 self.open_dbt_file(home, path, row=row)
         except (DbtError, OSError) as exc:
@@ -6831,7 +6995,7 @@ class DataPugApp(App):
         if not self._closing:
             self.git_badge.request_status()
             self._sync_dbt_controls()
-            self.dbt_authoring.invalidate()
+            self.dbt_authoring.saved(link["project_dir"], link["path"], saved.text, new=new)
             self.ai_panel.target_changed()
             if new or link["path"] == "dbt_project.yml":
                 self.query_one(DbtExplorer).refresh_project(force=True)
@@ -8377,6 +8541,7 @@ class DataPugApp(App):
             "dbt": self.action_dbt,
             "dbt-new-file": self.action_new_dbt_file,
             "dbt-new-model": lambda: self.action_new_dbt_file(model=True),
+            "dbt-delete-file": self.action_dbt_delete_file,
             "dbt-move-model": self.action_dbt_move_model,
             "dbt-run": lambda: self._run_dbt_model("run"),
             "dbt-run-with-deps": lambda: self._run_dbt_model("run-with-deps"),

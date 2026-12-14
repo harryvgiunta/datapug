@@ -7,7 +7,7 @@ import pytest
 
 from datapug.dbt import DbtError
 from datapug.dbt_delete import (
-    apply_folder_delete, apply_file_delete, deletable_folders, deletable_files,
+    apply_folder_delete, apply_file_delete, can_delete_file_path, deletable_folders, deletable_files,
     plan_folder_delete, plan_file_delete,
 )
 from datapug.dbt_files import DbtFiles
@@ -497,3 +497,108 @@ def test_folder_entry_limit_blocks_oversized_folder(tmp_path, monkeypatch):
     with pytest.raises(DbtError, match='safety limit'):
         plan_folder_delete(files, 'models/big')
     assert (root / 'models/big/m3.sql').is_file()
+
+
+@pytest.mark.parametrize(('path', 'text'), [
+    ('models/big_model_tests.yml', 'version: 2\nmodels:\n  - name: big_model\n    columns:\n      - name: id\n        data_tests: [unique, not_null]\n'),
+    ('models/sources/raw.yaml', 'version: 2\nsources:\n  - name: raw\n    tables: [{name: orders}]\n'),
+    ('macros/helper.sql', '{% macro helper() %}1{% endmacro %}\n'),
+    ('seeds/lookup.csv', 'id,label\n1,a\n'),
+    ('docs/overview.md', '{% docs overview %}Notes{% enddocs %}\n'),
+])
+def test_delete_editable_project_file_preserves_neighbors(tmp_path, path, text):
+    root = project(tmp_path)
+    target = put(root, path, '\ufeff' + text.replace('\n', '\r\n'))
+    neighbors = {
+        'models/big_model.sql': 'select 1 as id\n',
+        'models/schema.yml': 'version: 2\nmodels: [{name: other}]\n',
+    }
+    before = {p: put(root, p, body).read_bytes() for p, body in neighbors.items()}
+    before['dbt_project.yml'] = (root / 'dbt_project.yml').read_bytes()
+    files = DbtFiles(root)
+    assert can_delete_file_path(path)
+    assert path in deletable_files(files, kind='file')
+    plan = plan_file_delete(files, path, kind='file', dirty=('models/big_model.sql',))
+    assert (plan.root, plan.path, plan.kind, plan.before.bom) == (root, path, 'file', True)
+    assert target.is_file()
+    apply_file_delete(files, plan, dirty=('models/big_model.sql',))
+    assert not target.exists()
+    assert all((root / p).read_bytes() == data for p, data in before.items())
+    assert not list(root.rglob('.datapug-*'))
+
+
+def test_delete_file_picker_and_review_protect_fixed_hidden_companion_nested_and_ignored(tmp_path):
+    root = project(tmp_path, extra={'target-path': 'out/build'})
+    put(root, '.gitignore', '# root ignore\n')
+    put(root, '.dbtignore', 'models/ignored.yml\n')
+    put(root, 'models/.gitignore', '/private/\n*.tmp.yml\n')
+    put(root, 'models/pkg/dbt_project.yml', 'name: child\n')
+    eligible = (
+        'README.md',
+        'macros/helper.sql',
+        'models/big_model.sql',
+        'models/big_model_tests.yml',
+        'models/sub/extra.yaml',
+        'seeds/codes.csv',
+        'tests/check.sql',
+    )
+    excluded = (
+        'dbt_project.yml',
+        'packages.yml',
+        'dependencies.yml',
+        'package-lock.yml',
+        'selectors.yml',
+        'models/packages.yml',
+        'profiles.yml',
+        '.gitignore',
+        '.dbtignore',
+        '.env',
+        '.sqlfluff',
+        '.github/workflows/ci.yml',
+        'pyproject.toml',
+        'scripts/deploy.sh',
+        'models/notes.txt',
+        'models/.hidden.yml',
+        'models/ignored.yml',
+        'models/private/secret.yml',
+        'models/scratch.tmp.yml',
+        'models/pkg/nested.yml',
+        'out/build/compiled.sql',
+        'dbt_packages/dep/models/a.sql',
+    )
+    for path in (*eligible, *excluded):
+        if path not in {'dbt_project.yml', '.dbtignore', '.gitignore'}:
+            put(root, path, 'example: true\n')
+    files = DbtFiles(root)
+    assert deletable_files(files, kind='file') == tuple(sorted(eligible, key=str.casefold))
+    for path in excluded:
+        with pytest.raises(DbtError):
+            plan_file_delete(files, path, kind='file')
+        assert (root / path).is_file()
+    for protected in ('dbt_project.yml', 'packages.yml', 'profiles.yml', '.gitignore', '.github/workflows/ci.yml', 'pyproject.toml'):
+        assert not can_delete_file_path(protected)
+
+
+def test_delete_file_refuses_broken_project_config_and_late_policy_change(tmp_path, monkeypatch):
+    root = project(tmp_path)
+    target = put(root, 'models/big_model_tests.yml', 'version: 2\nmodels: [{name: big}]\n')
+    files = DbtFiles(root)
+    plan = plan_file_delete(files, 'models/big_model_tests.yml', kind='file')
+    with pytest.raises(DbtError, match='Save or discard'):
+        apply_file_delete(files, plan, dirty=('models/big_model_tests.yml',))
+    publish = DbtFiles._publish
+
+    def capture_then_exclude(*args, **kwargs):
+        change = publish(*args, **kwargs)
+        put(root, 'dbt_project.yml', 'name: demo\ntarget-path: models\n')
+        return change
+
+    monkeypatch.setattr(DbtFiles, '_publish', capture_then_exclude)
+    with pytest.raises(DbtError):
+        apply_file_delete(files, plan)
+    assert target.read_text() == 'version: 2\nmodels: [{name: big}]\n'
+    put(root, 'dbt_project.yml', 'name: [broken\n')
+    with pytest.raises(DbtError, match='Fix dbt_project.yml'):
+        plan_file_delete(DbtFiles(root), 'models/big_model_tests.yml', kind='file')
+    with pytest.raises(DbtError, match='Fix dbt_project.yml'):
+        deletable_files(DbtFiles(root), kind='file')

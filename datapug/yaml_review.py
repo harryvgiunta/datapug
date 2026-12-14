@@ -2,6 +2,8 @@
 
 from dataclasses import dataclass
 
+from functools import lru_cache
+
 from datapug.dbt import DbtError
 from datapug.dbt_index import _resource_name
 from datapug.yaml_form import YamlFormDocument, YamlFormError, YamlPath
@@ -157,6 +159,7 @@ def _changes(old: _Index, new: _Index) -> set[EntryKey]:
     return changed
 
 
+@lru_cache(maxsize=128)
 def changed_entries(before: str, after: str) -> frozenset[EntryKey]:
     """Find selectable changes in two bounded parses, not one parse per resource."""
     if before == after:

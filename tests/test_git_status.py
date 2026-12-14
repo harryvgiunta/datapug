@@ -48,6 +48,10 @@ def test_nested_status_rename_and_both_diff_layers(repo):
     rows = {row.path: row for row in status.changes}
     renamed = rows["nested/new \u03bb.md"]
     assert (renamed.xy, renamed.original) == ("R ", "nested/old [1].md")
+    staged = dbt_git.git_staged_diff(home, status)
+    assert "similarity index 100%\nrename from nested/old [1].md\nrename to nested/new \u03bb.md\n" in staged
+    assert "--- a/nested/model.sql\n+++ b/nested/model.sql\n@@ -1 +1 @@\n-select 'head'\n+select 'index'\n" in staged
+    assert "select 'disk'" not in staged and "private" not in staged
     assert rows["nested/model.sql"].xy == "MM"
     assert rows["nested/notes/new.sql"].xy == "??"
     patch = git_change_diff(home, status, rows["nested/model.sql"])
@@ -76,6 +80,21 @@ def test_diff_refuses_an_index_changed_since_status(repo, already_staged):
         git_change_diff(root, before, before.changes[0])
     after = snapshot(root)
     assert "+second version" in git_change_diff(root, after, after.changes[0])
+
+
+def test_staged_patch_matches_git_for_added_empty_and_deleted_files(repo):
+    root, git = repo
+    old = put(root, "removed.sql", "select 1\n")
+    git("add", ".")
+    git("commit", "-qm", "base")
+    old.unlink()
+    put(root, "new.sql", "select 2")
+    put(root, "empty.sql", "")
+    git("add", "-A")
+    status = snapshot(root)
+    expected = git("diff", "--cached", "--no-color", "--abbrev=7", "--src-prefix=a/", "--dst-prefix=b/")
+    assert dbt_git.git_staged_diff(root, status) == expected.decode()
+    assert "+++ /dev/null\n" in dbt_git.git_staged_diff(root, status, "removed.sql")
 
 
 def test_branch_preserves_index_worktree_and_rejects_stale_targets(repo, tmp_path, monkeypatch):
@@ -187,6 +206,8 @@ def test_rename_from_profile_never_previews_either_side(repo):
     row, = status.changes
     assert row.original == "profiles.yml" and row.path == "visible.yml"
     assert "Metadata only" in git_change_diff(root, status, row)
+    staged = dbt_git.git_staged_diff(root, status)
+    assert "Metadata only" in staged and "secret" not in staged
 
 
 def test_missing_project_file_never_exposes_profiles_or_former_artifacts(repo):

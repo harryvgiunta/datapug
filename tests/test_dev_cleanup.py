@@ -1285,8 +1285,8 @@ def test_git_init_in_flight_blocks_ai_publication_and_preserves_clean_transition
             ).stdout
             assert committed == "select 1 as id\n"
 
-            # After Git init finishes, the same AI proposal applies cleanly and enters AI_REVIEW.
-            app._apply_dbt_drafts(proposal)
+            # After Git init finishes, the same AI proposal applies cleanly and enters AI_REVIEW when auto-accepted.
+            app._apply_dbt_drafts(proposal, enter_ai_review=True)
             await pilot.pause(0.1)
             mgr = app.diff_controller.active_manager()
             assert mgr is not None and mgr.is_real_git and mgr.mode == DiffMode.AI_REVIEW

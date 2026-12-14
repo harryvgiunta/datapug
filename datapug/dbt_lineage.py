@@ -8,7 +8,7 @@ from __future__ import annotations
 import asyncio
 from bisect import bisect_right
 from collections import defaultdict, deque
-from collections.abc import Callable, Collection, Iterable, Mapping
+from collections.abc import Callable, Collection, Iterable, Iterator, Mapping
 from dataclasses import dataclass, replace
 from itertools import chain, islice
 import re
@@ -193,6 +193,59 @@ def compact_type(type_name: str) -> str:
 def layer_badge(layer: str) -> str:
     """Stable compact labels for indexed layers and resource categories."""
     return _LAYER_BADGES.get(layer.strip().lower(), 'SQL')
+
+
+class _LazyNodeEvidence(Mapping[str, NodeEvidence]):
+    """Compute unanalyzed SQL dynamic-Jinja provenance only for inspected nodes."""
+
+    def __init__(self, base: Mapping[str, NodeEvidence], pending_sql: Mapping[str, str], index: DbtIndex) -> None:
+        self._base = base
+        self._pending_sql = pending_sql
+        self._index = index
+        self._cache: dict[str, NodeEvidence] = {}
+
+    def __getitem__(self, key: str) -> NodeEvidence:
+        if key in self._cache:
+            return self._cache[key]
+        ev = self._base[key]
+        path = self._pending_sql.get(key)
+        if not path:
+            return ev
+        try:
+            raw_sql = self._index.read(path)
+        except (DbtError, OSError):
+            raw_sql = ''
+        if raw_sql:
+            from datapug.dbt_analysis import _detect_dynamic_jinja_constructs
+            dynamic_constructs = _detect_dynamic_jinja_constructs(raw_sql)
+            if dynamic_constructs:
+                sources_list = list(ev.sources)
+                reasons = list(ev.reasons)
+                insert_at = sources_list.index('analysis_limit') if 'analysis_limit' in sources_list else len(sources_list)
+                if 'dynamic_jinja' not in sources_list:
+                    sources_list.insert(insert_at, 'dynamic_jinja')
+                msg = 'Unresolved or partial column lineage due to dynamic Jinja: ' + ', '.join(dynamic_constructs)
+                if reasons and reasons[-1].startswith('Column lineage not analyzed'):
+                    reasons.insert(len(reasons) - 1, msg)
+                else:
+                    reasons.append(msg)
+                ev = NodeEvidence(
+                    key=ev.key,
+                    sources=tuple(sources_list),
+                    complete=ev.complete,
+                    reasons=tuple(reasons),
+                    dynamic_constructs=dynamic_constructs,
+                    unresolved_refs=ev.unresolved_refs,
+                    coverage_note=ev.coverage_note,
+                )
+        self._cache[key] = ev
+        return ev
+
+    def __iter__(self) -> Iterator[str]:
+        return iter(self._base)
+
+    def __len__(self) -> int:
+        return len(self._base)
 
 
 class LineageGraph:
@@ -425,6 +478,7 @@ class LineageGraph:
         self.row_influences: Mapping[str, tuple[RowInfluence, ...]] = MappingProxyType(row_inf)
 
         node_ev: dict[str, NodeEvidence] = {}
+        pending_dynamic_sql: dict[str, str] = {}
         for key, node in chain(self.nodes.items(), self.test_nodes.items()):
             res = index.resources.get(key)
             sources_list: list[EvidenceSource] = []
@@ -488,19 +542,7 @@ class LineageGraph:
                         elif not dynamic_constructs:
                             reasons.append('Static SQL analysis is partial (e.g. wildcard/unresolved input schema).')
                 elif node.path.lower().endswith('.sql') and node.kind in {'model', 'snapshot', 'analysis'}:
-                    try:
-                        raw_sql = index.read(node.path)
-                    except (DbtError, OSError):
-                        raw_sql = ''
-                    if raw_sql:
-                        from datapug.dbt_analysis import _detect_dynamic_jinja_constructs
-                        dynamic_constructs = _detect_dynamic_jinja_constructs(raw_sql)
-                        if dynamic_constructs:
-                            sources_list.append('dynamic_jinja')
-                            reasons.append(
-                                'Unresolved or partial column lineage due to dynamic Jinja: '
-                                + ', '.join(dynamic_constructs)
-                            )
+                    pending_dynamic_sql[key] = node.path
                     sources_list.append('analysis_limit')
                     is_complete = False
                     reasons.append('Column lineage not analyzed for this node yet (bounded neighborhood limit; focus node to analyze).')
@@ -514,7 +556,9 @@ class LineageGraph:
                 unresolved_refs=tuple(unresolved_refs),
                 coverage_note=coverage_note,
             )
-        self.node_evidence: Mapping[str, NodeEvidence] = MappingProxyType(node_ev)
+        self.node_evidence: Mapping[str, NodeEvidence] = (
+            _LazyNodeEvidence(node_ev, pending_dynamic_sql, index) if pending_dynamic_sql else MappingProxyType(node_ev)
+        )
 
         cols_by_edge: dict[tuple[str, str], list[str]] = defaultdict(list)
         for cedge in self.column_edges:

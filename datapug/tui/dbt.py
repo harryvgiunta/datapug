@@ -21,7 +21,9 @@ from textual.message import Message
 from textual.screen import ModalScreen
 from textual.strip import Strip
 from textual.suggester import SuggestFromList
-from textual.widgets import Button, Input, OptionList, Select, Static, Switch, TabbedContent, TabPane, TextArea, Tree
+from textual.widgets import (
+    Button, Checkbox, Input, OptionList, Select, Static, Switch, TabbedContent, TabPane, TextArea, Tree,
+)
 from textual.widgets.option_list import Option
 from textual.widgets.tree import TreeNode
 
@@ -56,8 +58,8 @@ from datapug.dbt_profiles import DbtTargetSettings, diagnose_postgres_route
 from datapug.dbt_references import DbtReferences
 from datapug.dbt_rename import DbtRenamePlan, apply_rename, plan_rename
 from datapug.dbt_run import (
-    INDIRECT_SELECTION_MODES, MODEL_RUN_SCOPES, DbtModelCommand, DbtNodeResult, DbtRun, DbtRunResult, DbtRuntime,
-    IndirectSelection, dbt_named_selectors, find_dbt_runtime, prepare_dbt_run,
+    INDIRECT_SELECTION_MODES, MODEL_RUN_SCOPES, UV_RUN_DBT_RUNTIME, DbtModelCommand, DbtNodeResult, DbtRun,
+    DbtRunResult, DbtRuntime, IndirectSelection, dbt_named_selectors, find_dbt_runtime, prepare_dbt_run,
 )
 from datapug.dbt_source_edits import validate_source_path
 from datapug.dbt_vars import VariableBaseline, read_project_vars, save_project_vars, validate_run_vars
@@ -716,6 +718,8 @@ class DBTScreen(DbtDialog):
         self.focus_field = focus_field
         self.open_profile_maker = open_profile_maker
         self.homes = {os.path.normcase(home): home for home in ide.session.dbt_project_homes()} if ide.session.dbt_enabled else {}
+        current_runtime = ide.session.dbt_runtime_path.strip()
+        self._custom_runtime_path = "" if current_runtime == UV_RUN_DBT_RUNTIME else current_runtime
 
     def compose(self) -> ComposeResult:
         session = self.ide.session
@@ -747,8 +751,14 @@ class DBTScreen(DbtDialog):
             yield Static("Check Setup to see the resolved target, profiles path, and native match.", id="dbt-profile-targets",
                          markup=False)
             yield Static("", id="dbt-route-status", markup=False)
-            yield Static("dbt runtime override (environment, executable or uv:dbt-sqlite)")
-            yield Input(self.ide.session.dbt_runtime_path, placeholder="Blank: choose a runtime for the resolved target",
+            yield Static("dbt runtime")
+            yield Checkbox(
+                "Use uv run dbt (run dbt through uv in this project)",
+                value=self.ide.session.dbt_runtime_path.strip() == UV_RUN_DBT_RUNTIME,
+                id="dbt-use-uv-run",
+                compact=True,
+            )
+            yield Input(self.ide.session.dbt_runtime_path, placeholder="Blank: auto-detect dbt Core (or enter environment / executable / uv:dbt-sqlite)",
                         id="dbt-runtime-path", compact=True)
             yield Static("", id="dbt-runtime-status", markup=False)
             yield Static("", id="dbt-message", markup=False)
@@ -762,6 +772,7 @@ class DBTScreen(DbtDialog):
         for button in self.query(Button):
             button.active_effect_duration = 0
         self.watch(self.query_one("#dbt-project-dir", Input), "value", self._home_changed, init=False)
+        self.watch(self.query_one("#dbt-runtime-path", Input), "value", self._runtime_input_changed, init=False)
         if self.ide.session.dbt_enabled and self.ide.session.dbt_project_dir:
             self._check_setup()
         self.query_one(f"#{self.focus_field}", Input).focus()
@@ -792,8 +803,15 @@ class DBTScreen(DbtDialog):
         except (OSError, RuntimeError, ValueError):
             home = None
         config = session.dbt_project_config(home) if home else None
+        runtime_val = config.runtime_path if config else ""
+        self._custom_runtime_path = "" if runtime_val.strip() == UV_RUN_DBT_RUNTIME else runtime_val.strip()
         self.query_one("#dbt-profiles-path", Input).value = config.profiles_path if config else ""
-        self.query_one("#dbt-runtime-path", Input).value = config.runtime_path if config else ""
+        runtime_input = self.query_one("#dbt-runtime-path", Input)
+        with self.prevent(Input.Changed):
+            runtime_input.value = runtime_val
+        use_uv = self.query_one("#dbt-use-uv-run", Checkbox)
+        with self.prevent(Checkbox.Changed):
+            use_uv.value = runtime_val.strip() == UV_RUN_DBT_RUNTIME
         self.query_one("#dbt-sources-path", Input).value = config.sources_path if config else ""
         target = self.query_one("#dbt-target-override", Input)
         target.suggester = None
@@ -844,6 +862,32 @@ class DBTScreen(DbtDialog):
 
     def _runtime_path(self) -> str:
         return self.query_one("#dbt-runtime-path", Input).value.strip()
+
+    @on(Checkbox.Changed, "#dbt-use-uv-run")
+    def _toggle_uv_run(self, event: Checkbox.Changed) -> None:
+        runtime_input = self.query_one("#dbt-runtime-path", Input)
+        current = runtime_input.value.strip()
+        if event.value:
+            if current and current != UV_RUN_DBT_RUNTIME:
+                self._custom_runtime_path = current
+            runtime_input.value = UV_RUN_DBT_RUNTIME
+        elif current == UV_RUN_DBT_RUNTIME:
+            runtime_input.value = self._custom_runtime_path
+        try:
+            project = self._project()
+        except (DbtError, OSError):
+            return
+        self._check_runtime(project)
+
+    def _runtime_input_changed(self, value: str) -> None:
+        stripped = value.strip()
+        is_uv = stripped == UV_RUN_DBT_RUNTIME
+        if not is_uv:
+            self._custom_runtime_path = stripped
+        use_uv = self.query_one("#dbt-use-uv-run", Checkbox)
+        if use_uv.value != is_uv:
+            with self.prevent(Checkbox.Changed):
+                use_uv.value = is_uv
 
     def _check_runtime(self, project: DbtFiles, target=None) -> DbtRuntime | None:
         status = self.query_one("#dbt-runtime-status", Static)
@@ -2062,7 +2106,7 @@ class DbtDeleteFileScreen(DbtDialog):
         super().__init__()
         self.ide, self.home, self.path = ide, home, path
         self.kind: DeleteFileKind = kind
-        self.delete_label = "Delete Model" if kind == "model" else "Delete Test File"
+        self.delete_label = {"model": "Delete Model", "test": "Delete Test File", "file": "Delete File"}[kind]
         self.source = ide.session.source
         self.origin = ide._workspace_key, ide._document_identity
         self.plan: DbtFileDelete | None = None
@@ -2073,7 +2117,8 @@ class DbtDeleteFileScreen(DbtDialog):
             yield Static(self.home, id="dbt-delete-path", markup=False)
             if self.path is None:
                 yield OptionList(id="dbt-delete-files", markup=False)
-            yield Static(f"Loading {self.kind} files…" if self.path is None else "", id="dbt-message", markup=False)
+            loading = {"model": "Loading model files…", "test": "Loading test files…", "file": "Loading project files…"}[self.kind]
+            yield Static(loading if self.path is None else "", id="dbt-message", markup=False)
             with Horizontal(classes="dbt-buttons"):
                 yield Button("Cancel", id="dbt-close")
                 yield Button(self.delete_label, id="dbt-delete-confirm", variant="error", disabled=True)
@@ -2102,11 +2147,15 @@ class DbtDeleteFileScreen(DbtDialog):
         picker = self.query_one(OptionList)
         picker.add_options(Option(Text(path), id=path) for path in paths)
         if paths:
-            self._message(f"Select a {self.kind} file to review.")
+            noun = "project" if self.kind == "file" else self.kind
+            self._message(f"Select a {noun} file to review.")
             picker.focus()
         else:
-            self._message("No SQL or Python models found under the configured model paths." if self.kind == "model" else
-                          "No SQL test files or standalone unit-test YAML files found in the configured project paths.")
+            self._message({
+                "model": "No SQL or Python models found under the configured model paths.",
+                "test": "No SQL test files or standalone unit-test YAML files found in the configured project paths.",
+                "file": "No deletable project files found in this dbt project.",
+            }[self.kind])
 
     @on(OptionList.OptionSelected, "#dbt-delete-files")
     def _select_file(self, event: OptionList.OptionSelected) -> None:
@@ -2126,12 +2175,15 @@ class DbtDeleteFileScreen(DbtDialog):
             return
         if self.path is None:
             self.query_one(OptionList).display = False
-        self._message("Permanently delete this local model file? Linked Pages are kept as unlinked drafts. "
-                      "Properties, tests and downstream references are not updated. No database objects are dropped."
-                      if self.kind == "model" else
-                      "Permanently delete this entire local test file, including every test defined in it? "
-                      "Linked Pages are kept as unlinked drafts. Other files and references are not updated. "
-                      "No tests are run and no database objects are changed.")
+        self._message({
+            "model": ("Permanently delete this local model file? Linked Pages are kept as unlinked drafts. "
+                      "Properties, tests and downstream references are not updated. No database objects are dropped."),
+            "test": ("Permanently delete this entire local test file, including every test defined in it? "
+                     "Linked Pages are kept as unlinked drafts. Other files and references are not updated. "
+                     "No tests are run and no database objects are changed."),
+            "file": ("Permanently delete this local project file? Linked Pages are kept as unlinked drafts. "
+                     "Other files and references are not updated. No database objects are changed."),
+        }[self.kind])
         self.query_one("#dbt-delete-confirm", Button).disabled = False
         self.query_one("#dbt-close", Button).focus()
 
@@ -2771,9 +2823,9 @@ class DbtRenameScreen(DbtDialog):
 
 
 class DbtFilesTree(Tree):
-    """Delete applies only to the highlighted project folder in dbt → Files."""
+    """Delete applies to the highlighted project file or folder in dbt → Files."""
 
-    BINDINGS = [Binding("delete", "delete_selected", "Delete folder", show=False, id="dbt_tree_delete_folder")]
+    BINDINGS = [Binding("delete", "delete_selected", "Delete file or folder", show=False, id="dbt_tree_delete_folder")]
 
     class DeleteRequested(Message):
         def __init__(self, tree: DbtFilesTree, node: TreeNode) -> None:
@@ -2848,8 +2900,8 @@ class DbtExplorer(Vertical):
 
     _PROJECT_ACTIONS = (
         ("dbt-home", "Project Home"), ("new-file", "New File"), ("new-model", "New Model"),
-        ("dbt-delete-model", "Delete Model"), ("dbt-delete-folder", "Delete Folder"),
-        ("dbt-delete-test-file", "Delete Test File"),
+        ("dbt-delete-file", "Delete File"), ("dbt-delete-model", "Delete Model"),
+        ("dbt-delete-folder", "Delete Folder"), ("dbt-delete-test-file", "Delete Test File"),
         ("test", "Create Data Test"), ("dbt-move-model", "Move Model"), ("vars", "Edit Project Variables"),
         ("exposures", "Exposures…"), ("new-exposure", "New Exposure…"),
         ("format-project", "Format Project"), ("document-project", "Document Project"),
@@ -2873,7 +2925,7 @@ class DbtExplorer(Vertical):
             return
         for key, label in self._PROJECT_ACTIONS:
             enabled = ide.runs.available if key == "results" else not ide.session.busy
-            if key in {"dbt-delete-model", "dbt-delete-test-file", "dbt-delete-folder"}:
+            if key in {"dbt-delete-file", "dbt-delete-model", "dbt-delete-test-file", "dbt-delete-folder"}:
                 enabled = enabled and not ide.runs.busy
             yield key, label, enabled, partial(self._select_action, key)
         if not ide.diff_controller.is_real_git_project(self.home):
@@ -3102,7 +3154,7 @@ class DbtExplorer(Vertical):
         default_delete_key = first_binding.key if isinstance(first_binding, Binding) else first_binding[0]
         delete_key = key_label(self.ide.session.keybindings.get("dbt_tree_delete_folder", default_delete_key))
         self.query_one("#dbt-explorer-status", Static).update(
-            self._status_warning or f"Enter open · {delete_key} delete folder · Ctrl+click / F12 follow dbt references"
+            self._status_warning or f"Enter open · {delete_key} delete file/folder · Ctrl+click / F12 follow dbt references"
         )
 
     @on(Button.Pressed, "#dbt-diff-baseline")
@@ -3143,6 +3195,8 @@ class DbtExplorer(Vertical):
             return
         if isinstance(node.data, str):
             self.ide.action_dbt_delete_folder(node.data)
+        elif isinstance(node.data, tuple) and len(node.data) == 2 and node.data[0] == "file":
+            self.ide.action_dbt_delete_file(node.data[1])
 
     @on(Tree.NodeSelected, "#dbt-tree")
     def _select(self, event: Tree.NodeSelected) -> None:
@@ -3193,6 +3247,8 @@ class DbtExplorer(Vertical):
             self.ide.reload_dbt_file()
         elif value == "dbt-move-model":
             self.ide._dispatch_command(value)
+        elif value == "dbt-delete-file":
+            self.ide.action_dbt_delete_file()
         elif value == "dbt-delete-model":
             self.ide.action_dbt_delete_model()
         elif value == "dbt-delete-test-file":

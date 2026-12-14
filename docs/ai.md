@@ -17,7 +17,7 @@ AI controls are grouped into five focused sections under **Settings**:
 ## Connect a provider
 
 1. Open **Settings → AI: Providers & Models → Providers**. Select a profile or choose **New provider**.
-2. Enter the base URL (including any gateway path and `/v1`), API key, and model ID (or click **Populate models** to send a single `GET /models` request with no SQL and `follow_redirects=False`).
+2. Enter the base URL (including any gateway path and `/v1`). For bearer authentication, paste just the token into **API key**. DataPug sends `authorization: Bearer <token>`. Leave **Request headers** blank unless your provider needs additional headers, one `Name: value` per line. If you supply `Authorization` yourself, leave **API key** blank. Enter the model ID or choose **Populate models** to send a single `GET /models` request with no SQL or redirects.
 3. Choose **Remember API key and headers in system keyring**, then **Save & use**. Leave **Remember** off for a session-only secret.
 
 Provider secrets stay inside DataPug's OS keyring / process memory and never enter `omp` process environments, `models.yml`, sandbox containers, Trusted host child shells, or logs. Interactive agent turns talk to your configured provider through DataPug's per-session loopback forwarder (`127.0.0.1`), which enforces `follow_redirects=False` and rejects echoed credentials (`CredentialEcho`).

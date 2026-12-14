@@ -139,6 +139,12 @@ _MESSAGES = _REASONS | {
     "No verified source freshness results for this invocation. Check sources.yml freshness config and target.",
     "dbt run-operation completed.",
     "dbt run-operation failed. Check the macro name, arguments, and target.",
+    "dbt parse did not report a verifiable invocation ID; nothing was run.",
+    "dbt parse did not produce a fresh manifest.json; nothing was run.",
+    "Cannot read the fresh manifest.json produced by dbt parse; nothing was run.",
+    "The fresh dbt manifest did not match this dbt parse invocation or schema version; nothing was run.",
+    "Fresh dbt manifest is missing its nodes map; nothing was run.",
+    "Cannot identify the exact selection in this project's fresh dbt manifest; nothing was run.",
 }
 _COUNT = r"(?:0|[1-9][0-9]{0,2}(?:,[0-9]{3}){0,3})"
 _REASON_COUNT = re.compile(rf"{_COUNT} failures? reported\. Review the test definition and affected data\.")

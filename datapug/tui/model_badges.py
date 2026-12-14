@@ -492,6 +492,30 @@ class WorkspaceModelBadges:
             upstream_failed_by=upstream_failed,
         )
 
+    def _table_resource_map(self) -> dict[str, tuple[tuple[DbtResource, tuple[str, ...]], ...]]:
+        cached = getattr(self, "_cached_table_resources", None)
+        if cached is not None:
+            return cached
+        by_table: dict[str, list[tuple[DbtResource, tuple[str, ...]]]] = {}
+        if self.index is not None:
+            for res in self.index.resources.values():
+                if res.kind not in _SCHEMA_RESOURCE_KINDS:
+                    continue
+                res_parts: tuple[str, ...] = ()
+                keys: set[str] = {res.name.casefold()}
+                if res.relation:
+                    res_parts = tuple(
+                        p.casefold() for p in (relation_parts(res.relation, dialect=self.dialect) or (res.relation,))
+                    )
+                    if res_parts:
+                        keys.add(res_parts[-1])
+                entry = (res, res_parts)
+                for k in keys:
+                    by_table.setdefault(k, []).append(entry)
+        result = {k: tuple(v) for k, v in by_table.items()}
+        object.__setattr__(self, "_cached_table_resources", result)
+        return result
+
     def _match_index_resource(self, dataset: str) -> DbtResource | None:
         if self.index is None or not dataset:
             return None
@@ -499,20 +523,16 @@ class WorkspaceModelBadges:
         folded_parts = tuple(part.casefold() for part in parts)
         table_name = folded_parts[-1]
         schema_name = folded_parts[-2] if len(folded_parts) >= 2 else ""
+        candidates = self._table_resource_map().get(table_name, ())
         best: tuple[int, str, DbtResource] | None = None
-        for res in self.index.resources.values():
-            if res.kind not in _SCHEMA_RESOURCE_KINDS:
-                continue
+        for res, res_parts in candidates:
             score: int | None = None
-            if res.relation:
-                res_parts = tuple(
-                    p.casefold() for p in (relation_parts(res.relation, dialect=self.dialect) or (res.relation,))
-                )
+            if res_parts:
                 if res_parts == folded_parts:
                     score = 0
                 elif len(res_parts) >= 2 and len(folded_parts) >= 2 and res_parts[-2:] == folded_parts[-2:]:
                     score = 1
-                elif res_parts and res_parts[-1] == table_name and (
+                elif len(res_parts) >= 1 and res_parts[-1] == table_name and (
                     not schema_name or not res.schema or res.schema.casefold() == schema_name
                 ):
                     score = 2

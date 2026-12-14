@@ -51,6 +51,7 @@ ACTIONS: tuple[tuple[str, str, str], ...] = (
     ("dbt", "switch this draft between native SQL and dbt Jinja", "dbt"),
     ("dbt new file", "create and open a project file", "dbt-new-file"),
     ("dbt new model", "create and open a SQL model", "dbt-new-model"),
+    ("dbt delete file", "permanently delete a local project file", "dbt-delete-file"),
     ("dbt move model", "move a model to another project folder", "dbt-move-model"),
     ("dbt run model", "run the open model on the workspace target", "dbt-run"),
     ("dbt run with deps", "run the open model and its upstream dependencies", "dbt-run-with-deps"),

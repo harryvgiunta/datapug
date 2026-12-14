@@ -27,9 +27,9 @@ from .client import (
     MAX_REQUEST_BYTES,
     UsageCallback,
     _CredentialStream,
+    _request_headers,
     create_client,
     credential_values,
-    parse_headers,
     reject_credentials,
 )
 
@@ -62,14 +62,6 @@ def _chat_completions_url(base_url: str) -> str:
 
 def _models_url(base_url: str) -> str:
     return base_url.strip().rstrip("/").removesuffix("/chat/completions") + "/models"
-
-
-def _upstream_headers(config: AIConfig, accept: str) -> dict[str, str]:
-    headers = parse_headers(config.headers)
-    headers["Accept"] = accept
-    if config.api_key:
-        headers["Authorization"] = f"Bearer {config.api_key}"
-    return headers
 
 
 class LoopbackProviderProxy:
@@ -252,7 +244,7 @@ class LoopbackProviderProxy:
 
     async def _forward_models(self, writer: asyncio.StreamWriter, route: _Route) -> None:
         url = _models_url(route.config.base_url)
-        headers = _upstream_headers(route.config, "application/json")
+        headers = _request_headers(route.config, "application/json")
         headers["Accept-Encoding"] = "identity"
         try:
             async with create_client(route.config) as client:
@@ -297,7 +289,7 @@ class LoopbackProviderProxy:
         if payload.get("stream") and (route.config.request_usage or urlsplit(url).hostname == "api.openai.com"):
             payload.setdefault("stream_options", {"include_usage": True})
         out_bytes = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
-        headers = _upstream_headers(
+        headers = _request_headers(
             route.config,
             "text/event-stream" if payload.get("stream") else "application/json",
         )

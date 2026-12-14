@@ -32,9 +32,19 @@ Open **dbt → Project Home**. Workspaces using the same checkout share the prof
 | --- | --- |
 | **Path to dbt Profiles** | A private `profiles.yml` or its directory. If blank, DataPug looks in `DBT_ENGINE_PROFILES_DIR`, `DBT_PROFILES_DIR`, the project directory, then `~/.dbt`. |
 | **Workspace dbt target** | Choose an output or leave blank to follow `DBT_ENGINE_TARGET`, then `DBT_TARGET`, then the `target:` of the profile named by `dbt_project.yml`. If the default can't be resolved, select a literal output. **Check Setup** shows the resolved path, available outputs and whether the PostgreSQL route matches your native connection. **Run dbt debug…** tests the profile and runtime through a confirmation dialog. |
-| **dbt Runtime Override** | A dbt executable or the directory of a Python environment containing dbt. Use an absolute or project-relative path. An invalid override is an error; DataPug does not silently use another runtime. |
+| **Use `uv run dbt`** | Toggle on in **Project Home** or **Settings → Workspace Settings** to run dbt commands through `uv run dbt` in the dbt project directory. DataPug clears its own ambient virtualenv variables and pins `UV_WORKING_DIR` to the project so `uv` uses the project's own environment cleanly. |
+| **dbt Runtime Override** | Leave blank for automatic selection, or enter an absolute or project-relative path to a dbt executable or Python environment (or `uv run dbt` / `uv:dbt-sqlite`). **Check Setup** shows the resolved runtime. |
 
-With no runtime override, DataPug tries the project's `.venv` or `venv`, the active virtualenv or Conda environment, `PATH`, then bundled dbt Core. The SQLite example selects `uv:dbt-sqlite` for its isolated adapter; you can specify your own dbt-sqlite environment instead.
+**Run model**, build, test, compile, preview, and managed terminal `dbt` commands all use the same runtime. With **Use `uv run dbt`** off and no runtime override, DataPug tries the project's `.venv` or `venv`, the active virtualenv or Conda environment, `PATH`, then bundled dbt Core. SQLite still defaults to the isolated `uv:dbt-sqlite` runtime.
+
+To enable `uv run dbt` for a checkout in source control, add this to `.datapug.toml` beside `dbt_project.yml`:
+
+```toml
+[dbt]
+runtime = ["uv", "run", "dbt"]
+```
+
+A saved **Use `uv run dbt`** toggle or **dbt Runtime Override** takes priority over `.datapug.toml`, which takes priority over automatic selection. Only the command above is supported in `.datapug.toml`, not arbitrary shell commands. Explicit choices never silently switch to another runtime. On launch, uv can sync the project's dependencies and lockfile; DataPug makes bundled dbt available last on `PATH` and still supplies the workspace profile, target and selection.
 
 Set credentials and routing variables **before starting DataPug**, or use your private `profiles.yml`. Reviewed dbt commands inherit DataPug's process environment; they do not source activation scripts or load `.env` files from the project or a parent directory. For PostgreSQL targets, native failure investigation and materialization comparison verify literal or standalone non-secret `env_var()` routing fields without evaluating arbitrary Jinja or reading passwords.
 

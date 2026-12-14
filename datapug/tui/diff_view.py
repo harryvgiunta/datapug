@@ -11,7 +11,7 @@ from __future__ import annotations
 import asyncio
 from dataclasses import dataclass, replace
 from pathlib import Path
-from typing import TYPE_CHECKING, Self, cast
+from typing import TYPE_CHECKING, Any, Self, cast
 
 from rich.text import Text
 from textual import events, on
@@ -215,7 +215,7 @@ class _ReviewAction:
         shown = self.comparison
         if shown == current:
             return True
-        if self.name == "revert-git-hunk" and shown.mode == DiffMode.GIT_DIFF:
+        if self.name in {"revert-git-hunk", "stage-file"} and shown.mode == DiffMode.GIT_DIFF:
             # The renderer can swap a normalized draft for Git's CRLF patch.
             # Check the *pressed* hunk against disk in _verify_git_revert.
             return replace(current, file=shown.file) == shown
@@ -244,6 +244,9 @@ class UnifiedDiffBar(Vertical):
                 Binding("tab,right", "step(1)", "Next action", show=False),
                 Binding("shift+tab,left", "step(-1)", "Previous action", show=False)]
     comparison: _Comparison | None = None
+    _last_state: tuple[_Comparison | None, str, bool] | None = None
+    _diff_buttons: tuple[_DiffButton, ...] = ()
+    _widgets: dict[str, Any] | None = None
 
     class ActionRequested(Message):
         def __init__(self, action: _ReviewAction) -> None:
@@ -313,11 +316,15 @@ class UnifiedDiffBar(Vertical):
             yield _DiffButton("▶", id="diff-next-hunk", compact=True, tooltip="Next edit")
             yield _DiffButton("Keep edit", id="diff-accept-hunk", variant="success", compact=True,
                               tooltip="Resolve this edit without staging it")
+            yield _DiffButton("Keep & Stage", id="diff-accept-stage", variant="success", compact=True,
+                              tooltip="Resolve review for this file and stage it in Git")
             yield _DiffButton("Revert edit…", id="diff-revert-hunk", variant="error", compact=True,
                               tooltip="Restore this edit from the pre-AI baseline")
             yield _DiffButton("Follow up", id="diff-follow-up", variant="primary", compact=True,
                               tooltip="Send this edit back to AI while keeping the baseline fixed")
             yield Button("All files ▾", id="diff-bulk", compact=True)
+            yield _DiffButton("Stage file", id="diff-stage-file", variant="success", compact=True,
+                              tooltip="Stage this saved file in Git")
             yield _DiffButton("Revert Git Hunk", id="diff-revert-git-hunk", variant="warning", compact=True,
                               tooltip="Revert current hunk back to baseline")
             yield _DiffButton("Reset Baseline", id="diff-reset-baseline", compact=True,
@@ -333,6 +340,8 @@ class UnifiedDiffBar(Vertical):
         with HorizontalScroll(id="diff-bulk-row"):
             yield _DiffButton("Keep", id="diff-accept-all", compact=True,
                               tooltip="Resolve every on-disk review without staging")
+            yield _DiffButton("Keep & Stage", id="diff-accept-stage-all", variant="success", compact=True,
+                              tooltip="Resolve every on-disk review and stage all kept files in Git")
             yield _DiffButton("Revert", id="diff-revert-all", variant="error", compact=True,
                               tooltip="Restore every locked file to its pre-AI baseline, deleting additions")
             yield Button("Back", id="diff-bulk-back", compact=True)
@@ -341,6 +350,30 @@ class UnifiedDiffBar(Vertical):
     def on_mount(self) -> None:
         for btn in self.query(Button):
             btn.active_effect_duration = 0
+        self._diff_buttons = tuple(self.query(_DiffButton))
+        self._widgets = {
+            "mode_badge": self.query_one("#diff-mode-badge", Static),
+            "hunk_label": self.query_one("#diff-hunk-label", Static),
+            "prev_hunk": self.query_one("#diff-prev-hunk"),
+            "next_hunk": self.query_one("#diff-next-hunk"),
+            "accept_hunk": self.query_one("#diff-accept-hunk", Button),
+            "accept_stage": self.query_one("#diff-accept-stage", Button),
+            "revert_hunk": self.query_one("#diff-revert-hunk", Button),
+            "follow_up": self.query_one("#diff-follow-up"),
+            "keep_hint": self.query_one("#diff-keep-hint"),
+            "bulk": self.query_one("#diff-bulk", Button),
+            "accept_all": self.query_one("#diff-accept-all", Button),
+            "accept_stage_all": self.query_one("#diff-accept-stage-all", Button),
+            "revert_all": self.query_one("#diff-revert-all", Button),
+            "stage_file": self.query_one("#diff-stage-file"),
+            "revert_git_hunk": self.query_one("#diff-revert-git-hunk"),
+            "reset_baseline": self.query_one("#diff-reset-baseline"),
+            "init_git": self.query_one("#diff-init-git"),
+            "switch_refs": self.query_one("#diff-switch-refs", Button),
+            "open_selector": self.query_one("#diff-open-selector"),
+            "exit_compare": self.query_one("#diff-exit-compare"),
+            "external_warning": self.query_one("#diff-external-warning", Static),
+        }
 
     def update_state(
         self,
@@ -349,21 +382,27 @@ class UnifiedDiffBar(Vertical):
         external_warning: str = "",
         is_real_git: bool = True,
     ) -> None:
+        state_key = (comparison, external_warning, is_real_git)
+        want_display = comparison is not None
+        if self._last_state == state_key and self.display == want_display:
+            return
+        self._last_state = state_key
         if comparison != self.comparison:
             self.comparison = comparison
             self.close_group()
-            for button in self.query(_DiffButton):
+            for button in (self._diff_buttons or self.query(_DiffButton)):
                 button.patch = comparison
-        self.display = comparison is not None
+        self.display = want_display
         if comparison is None:
             return
+        w = self._widgets
         mode, file_diff, active_hunk = comparison.mode, comparison.file, comparison.hunk
         is_ai = mode == DiffMode.AI_REVIEW
         self.set_class(is_ai, "mode-ai")
         self.set_class(mode == DiffMode.GIT_DIFF, "mode-git")
         self.set_class(mode == DiffMode.BRANCH_COMPARE, "mode-branch")
         badge = "ON DISK · REVIEW LOCK · Before AI → working tree" if is_ai else comparison.badge
-        self.query_one("#diff-mode-badge", Static).update(badge)
+        (w["mode_badge"] if w else self.query_one("#diff-mode-badge", Static)).update(badge)
         hunks = file_diff.hunks if file_diff else ()
         has_hunks = bool(hunks)
         if file_diff and file_diff.binary:
@@ -374,41 +413,49 @@ class UnifiedDiffBar(Vertical):
             hunk_text = f"({file_diff.status})"
         else:
             hunk_text = ""
-        self.query_one("#diff-hunk-label", Static).update(hunk_text)
+        (w["hunk_label"] if w else self.query_one("#diff-hunk-label", Static)).update(hunk_text)
 
         is_git = mode == DiffMode.GIT_DIFF
         is_branch = mode == DiffMode.BRANCH_COMPARE
         nav_visible = len(hunks) > 1
-        self.query_one("#diff-prev-hunk").display = nav_visible
-        self.query_one("#diff-next-hunk").display = nav_visible
+        (w["prev_hunk"] if w else self.query_one("#diff-prev-hunk")).display = nav_visible
+        (w["next_hunk"] if w else self.query_one("#diff-next-hunk")).display = nav_visible
 
-        self.query_one("#diff-accept-hunk").display = is_ai and file_diff is not None
-        self.query_one("#diff-revert-hunk").display = is_ai and file_diff is not None
-        self.query_one("#diff-follow-up").display = is_ai and file_diff is not None
-        self.query_one("#diff-keep-hint").display = is_ai
-        bulk = self.query_one("#diff-bulk", Button)
+        accept_hunk = w["accept_hunk"] if w else self.query_one("#diff-accept-hunk", Button)
+        accept_stage = w["accept_stage"] if w else self.query_one("#diff-accept-stage", Button)
+        revert_hunk = w["revert_hunk"] if w else self.query_one("#diff-revert-hunk", Button)
+        accept_hunk.display = is_ai and file_diff is not None
+        accept_stage.display = is_ai and is_real_git and file_diff is not None
+        revert_hunk.display = is_ai and file_diff is not None
+        (w["follow_up"] if w else self.query_one("#diff-follow-up")).display = is_ai and file_diff is not None
+        (w["keep_hint"] if w else self.query_one("#diff-keep-hint")).display = is_ai
+        bulk = w["bulk"] if w else self.query_one("#diff-bulk", Button)
         bulk.display = is_ai
         if is_ai:
             count = len(comparison.locked)
             scope = f"{count} file{'s' if count != 1 else ''}"
             bulk.label = f"All {scope} ▾" if count > 1 else "1 file ▾"
-            self.query_one("#diff-accept-all", Button).label = f"Keep {scope}"
-            self.query_one("#diff-revert-all", Button).label = f"Revert {scope}…"
+            (w["accept_all"] if w else self.query_one("#diff-accept-all", Button)).label = f"Keep {scope}"
+            accept_stage_all = w["accept_stage_all"] if w else self.query_one("#diff-accept-stage-all", Button)
+            accept_stage_all.display = is_real_git
+            accept_stage_all.label = f"Keep & Stage {scope}"
+            (w["revert_all"] if w else self.query_one("#diff-revert-all", Button)).label = f"Revert {scope}…"
             whole_file = file_diff and (file_diff.binary or file_diff.status in {"added", "deleted"})
-            self.query_one("#diff-accept-hunk", Button).label = "Keep file" if whole_file else "Keep edit"
-            self.query_one("#diff-revert-hunk", Button).label = "Revert file…" if whole_file else "Revert edit…"
+            accept_hunk.label = "Keep file" if whole_file else "Keep edit"
+            revert_hunk.label = "Revert file…" if whole_file else "Revert edit…"
 
-        self.query_one("#diff-revert-git-hunk").display = is_git and file_diff is not None and (has_hunks or file_diff.status in {"added", "deleted"})
-        self.query_one("#diff-reset-baseline").display = is_git and not is_real_git and file_diff is not None
-        self.query_one("#diff-init-git").display = is_git and not is_real_git and file_diff is not None
+        (w["stage_file"] if w else self.query_one("#diff-stage-file")).display = is_git and is_real_git and file_diff is not None
+        (w["revert_git_hunk"] if w else self.query_one("#diff-revert-git-hunk")).display = is_git and file_diff is not None and (has_hunks or file_diff.status in {"added", "deleted"})
+        (w["reset_baseline"] if w else self.query_one("#diff-reset-baseline")).display = is_git and not is_real_git and file_diff is not None
+        (w["init_git"] if w else self.query_one("#diff-init-git")).display = is_git and not is_real_git and file_diff is not None
 
-        switch_btn = self.query_one("#diff-switch-refs", Button)
+        switch_btn = w["switch_refs"] if w else self.query_one("#diff-switch-refs", Button)
         switch_btn.display = is_branch or (is_git and is_real_git)
         switch_btn.label = "Switch Refs" if is_branch else "Baseline / Refs"
-        self.query_one("#diff-open-selector").display = is_branch or (is_git and file_diff is not None)
-        self.query_one("#diff-exit-compare").display = is_branch
+        (w["open_selector"] if w else self.query_one("#diff-open-selector")).display = is_branch or (is_git and file_diff is not None)
+        (w["exit_compare"] if w else self.query_one("#diff-exit-compare")).display = is_branch
 
-        warn = self.query_one("#diff-external-warning", Static)
+        warn = w["external_warning"] if w else self.query_one("#diff-external-warning", Static)
         warn.display = bool(external_warning)
         if external_warning:
             warn.update("⚠ " + external_warning)
@@ -1498,8 +1545,8 @@ class DiffController:
         self._cancel_draft_timer()
         self._last_synced_draft = None
         self.sync_editor()
-        self.refresh_lineage_impact()
-        self._notify_badges()
+        if self.refresh_lineage_impact(refresh_diffs=False) is None:
+            self._notify_badges()
 
     def check_orphaned_on_open(self, home: str) -> None:
         if not home or self.ide._closing:
@@ -1805,7 +1852,8 @@ class DiffController:
                 self._last_synced_draft = (home, path, rev)
                 self._apply_editor_overlay(mgr, path)
                 self._notify_badges()
-                self.request_lineage_impact()
+                if ide.lineage.visible or mgr.mode != DiffMode.GIT_DIFF:
+                    self.request_lineage_impact()
         finally:
             self._draft_busy = False
 
@@ -1980,6 +2028,32 @@ class DiffController:
             ide.dbt_authoring.invalidate()
             ide.git_badge.request_status()
 
+    def _stage_paths(self, home: str, paths: tuple[str, ...]) -> str:
+        """Stage kept AI-edited paths in Git immediately without leaving AI Review blocked."""
+        if not paths:
+            return ""
+        from datapug.dbt_git import git_stage_path, git_status
+
+        try:
+            status = git_status(home)
+            if status is None:
+                return ""
+            base_dir = status.home or status.root
+            staged = 0
+            for rel in paths:
+                repo_path = (base_dir / rel).relative_to(status.root).as_posix()
+                if not any(c.path == repo_path and c.unstaged and not c.conflict for c in status.changes):
+                    continue
+                result = git_stage_path(home, status, repo_path, project_only=True)
+                if not result.ok:
+                    return f" ({result.message})"
+                staged += 1
+                status = git_status(home) or status
+        except DbtError as exc:
+            return f" (staging failed: {exc})"
+        self.ide.git_badge.request_status()
+        return f" · staged {staged} file{'s' if staged != 1 else ''} in Git" if staged else ""
+
     def handle_bar_action(self, action: str | _ReviewAction, *, reviewed: FileDiff | None = None,
                           entry: EntryKey | None = None, confirmation: RevertConfirmation | None = None,
                           revert_confirmed: bool = False) -> None:
@@ -1998,7 +2072,7 @@ class DiffController:
                 self.ide._set_status("Review changed. Check the current comparison before continuing.")
                 return
             action = action.name
-            if action in {"accept-all", "revert-all"}:
+            if action in {"accept-all", "accept-stage-all", "revert-all"}:
                 bar.close_group()
         if reviewed is None and self.ide.editor.pending_patch is not None:
             return
@@ -2013,10 +2087,10 @@ class DiffController:
                 self.ide.editor.move_cursor((min(row, max(0, self.ide.editor.document.line_count - 1)), 0))
                 self._apply_editor_overlay(mgr, path)
                 return
-            if action in {"accept-all", "revert-all", "accept-hunk", "revert-hunk", "follow-up"}:
+            if action in {"accept-all", "accept-stage-all", "revert-all", "accept-hunk", "accept-stage", "revert-hunk", "follow-up"}:
                 if mgr.mode != DiffMode.AI_REVIEW or not fdiff:
                     return
-                bulk = action in {"accept-all", "revert-all"}
+                bulk = action in {"accept-all", "accept-stage-all", "revert-all"}
                 paths = mgr.locked_ai_paths() if bulk else frozenset((path,))
                 if bulk and paths != frozenset(mgr.shadow.tracked_ai_paths()):
                     raise ShadowGitError("The files under review changed. Review the current scope first.")
@@ -2043,6 +2117,11 @@ class DiffController:
                 tr = mgr.accept_hunk(path, idx)
                 self._git_diff_dismissed.discard(str(mgr.workspace))
                 self.ide._set_status(tr.message.replace("Accepted", "Kept").replace("AI hunk", "AI edit"))
+            elif action == "accept-stage" and path:
+                tr = mgr.accept_file(path)
+                self._git_diff_dismissed.discard(str(mgr.workspace))
+                staged_note = self._stage_paths(home, (path,))
+                self.ide._set_status(f"{tr.message.replace('Accepted', 'Kept')}{staged_note}")
             elif action == "accept-file" and reviewed is not None:
                 if (mgr.mode != DiffMode.AI_REVIEW or fdiff != reviewed
                         or (entry is None and mgr.shadow.diff_ai_review(path) != [reviewed])):
@@ -2056,6 +2135,12 @@ class DiffController:
                 tr = mgr.accept_all()
                 self._git_diff_dismissed.discard(str(mgr.workspace))
                 self.ide._set_status(tr.message.replace("Accepted", "Kept"))
+            elif action == "accept-stage-all":
+                locked_paths = tuple(sorted(mgr.locked_ai_paths()))
+                tr = mgr.accept_all()
+                self._git_diff_dismissed.discard(str(mgr.workspace))
+                staged_note = self._stage_paths(home, locked_paths)
+                self.ide._set_status(f"{tr.message.replace('Accepted', 'Kept')}{staged_note}")
             elif action == "revert-hunk" and path:
                 tr = mgr.revert_hunk(path, idx, confirmation=confirmation)
                 self._reload_paths_into_editor(home, tr.reloaded_paths)
@@ -2064,6 +2149,14 @@ class DiffController:
                 tr = mgr.revert_all(confirmation=confirmation)
                 self._reload_paths_into_editor(home, tr.reloaded_paths)
                 self.ide._set_status(tr.message)
+            elif action == "stage-file" and path:
+                if mgr.mode != DiffMode.GIT_DIFF or not mgr.is_real_git:
+                    return
+                staged_note = self._stage_paths(home, (path,))
+                self.ide._set_status(
+                    f"Staged {path} in Git." if staged_note.startswith(" · staged")
+                    else staged_note.strip(" ()") or f"{path} is already staged in Git."
+                )
             elif action == "revert-git-hunk" and path:
                 self.ide._flush_workspace()
                 self._protect_drafts(home, frozenset((path,)), ai=False)
@@ -2116,11 +2209,11 @@ class DiffController:
             return
         self._cancel_draft_timer()
         self._last_synced_draft = None
-        self.refresh_lineage_impact()
+        self.refresh_lineage_impact(refresh_diffs=(action == "reset-baseline"))
         self.sync_editor()
         self._notify_badges()
 
-    def refresh_lineage_impact(self) -> LineageImpactReport | None:
+    def refresh_lineage_impact(self, *, refresh_diffs: bool = True) -> LineageImpactReport | None:
         self._cancel_impact_timer()
         self._impact_pending = False
         self._impact_epoch += 1
@@ -2139,7 +2232,8 @@ class DiffController:
         index = graph.index if graph is not None else self.ide.dbt_authoring._index
         target_settings = self.ide.session.dbt_target_settings(home)
         try:
-            mgr.refresh(drafts=drafts)
+            if refresh_diffs or (mgr.mode == DiffMode.GIT_DIFF and drafts):
+                mgr.refresh(drafts=drafts)
             report = analyze_lineage_diff(
                 mgr,
                 index=index,
