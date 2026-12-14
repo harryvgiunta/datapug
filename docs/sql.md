@@ -8,7 +8,7 @@ Run the part of a draft you intend, page or export its results, and inspect a Po
 
 1. Click the database name and choose the source. It sets the dialect: PostgreSQL, SQLite for [Cloudflare D1](#cloudflare-d1), or DuckDB for a local Parquet file.
 2. Write SQL. To run only part of the draft, select it; otherwise the whole draft runs. Statements run in document order and stop at the first failure.
-3. Open the arrow next to **Run** and choose **Run SQL**. Choosing an action starts it immediately; clicking the main button repeats it. **Ctrl+Enter** or **Run** in the command palette (`\run`) executes the selected SQL or Jinja, or the whole SQL draft when nothing is selected, and shows **Results**, regardless of the toolbar mode.
+3. Choose **RUN SQL**, press **Ctrl+Enter** in the editor or use `\run` to execute the selected SQL or Jinja, or the whole draft when nothing is selected. Hover over or focus **RUN SQL** for the destination, transaction details and shortcut. The button does not turn a write into a read.
 
 While a query runs, look for the orbit on **Run** and the submitting page tab. The ripple beside **Output** means the displayed rows are still the previous result. The footer shows elapsed time, including time spent waiting for cancellation. With motion disabled, the running state and clock are still visible.
 
@@ -16,11 +16,11 @@ During a native query you can switch to another saved page on the same connectio
 
 In a project-only SQLite workspace, these query commands preview SQL on the dbt target without building a model or running tests. A README or other non-SQL file is not executed. Queries run in the editor without opening a dialog, and rows appear in **Results**. In chat, **Ctrl+Enter** sends the message; in the function editor it previews the function.
 
-**Ctrl+Shift+Enter** runs the selected toolbar action, exactly like clicking **Run**. Select the dbt run, build, test or compile mode you want first. The runner shortcut is listed in **Settings → Keybindings**. **F5** runs the selected toolbar action in project-only SQLite workspaces; on a native source it still runs SQL, and in the function editor it previews the function. **Ctrl+Enter** never confirms a dbt command. After a query fails, correct the draft and submit it again directly from the editor.
+**Ctrl+Shift+Enter** runs the selected toolbar action, not necessarily **RUN SQL**. Select the dbt run, build, test or compile mode you want first. The runner shortcut is listed in **Settings → Keybindings**. **F5** runs the selected toolbar action in project-only SQLite workspaces; on a native source it still runs SQL, and in the function editor it previews the function. **Ctrl+Enter** never confirms a dbt command. After a query fails, correct the draft and submit it again directly from the editor.
 
 | To run something more specific | What to do |
 | --- | --- |
-| One statement in a long draft | Place the caret in it and choose **Actions → Run statement at caret** (`\run-statement`). Switch out of authored Jinja first. |
+| One statement in a long draft | Place the caret inside it and choose **Statement** when visible, or use **Actions → Run native statement at caret** (`\run-statement`). Switch out of authored Jinja first. |
 | One read-only statement, with paging required | Press **Shift+F5**. A rejected paged read is never retried as a native run. |
 | Explicit native execution, for example a side-effecting function | Press **Ctrl+Shift+F5**. Do not rely on a preview row limit to contain side effects. |
 | A top-level CTE, without the final statement | Select its name, declaration, whole body, or several consecutive declarations. Press **Ctrl+Enter** to read the **last selected CTE** and only its dependencies. |
@@ -43,14 +43,14 @@ Place the caret on or immediately after a parenthesis, or select that single cha
 
 **Group PostgreSQL or DuckDB changes:** Run `BEGIN` before the writes, then `COMMIT` to publish them together or `ROLLBACK` to discard them. You can finish the transaction in a later Run on the same connection. Reads inside your transaction are not pageable, and rollback cannot undo an earlier commit.
 
-**Stop a batch:** Choose **Actions → Cancel query** or press **F8**. DataPug requests an interrupt and stops the remaining statements. Wait for the driver to finish. Cancellation does not undo commits or guarantee a remote rollback on D1.
+**Stop a batch:** Choose **Cancel** while the query is running or press **F8**. DataPug requests an interrupt and stops the remaining statements. Wait for the driver to finish. Cancellation does not undo commits or guarantee a remote rollback on D1.
 
 **Recover a PostgreSQL connection:** If an idle connection has expired *before* SQL is sent, Run reconnects to the saved target and submits the captured SQL once. It does not resume a lost transaction. If the connection breaks *after* submission, **check the outcome before retrying**; DataPug does not replay the SQL.
 
 ## Find a query error
 
 1. Open the failed result tab (selected automatically after **Run SQL**). It gives the statement number, reason, and a correction when known.
-2. Use **Actions → Go to query error** or **Shift+F8** to jump to the marked token or insertion point. Without a reliable position, DataPug identifies the statement's lines rather than guessing a column.
+2. Choose **Jump to error** or press **Shift+F8** to jump to the marked token or insertion point. Without a reliable position, DataPug identifies the statement's lines rather than guessing a column.
 3. Edit the draft to clear the marker. Locations in generated SQL are labeled; an error in a copied CTE definition points back to its original token.
 
 The footer's **Char**, line and column positions start at 1. Tabs and line endings are escaped; `EOF` means just past the final character. For PostgreSQL, DataPug retains a validated SQLSTATE; status messages omit raw driver text, server DETAIL/HINT and SQL literals.
@@ -68,8 +68,9 @@ When a Results tab shows an error instead of rows, **Copy** copies the full disp
 | To take data out | Choose |
 | --- | --- |
 | Copy from the displayed grid | Copy one cell for its value alone; multiple cells include column headers and use tabs. **Alt+Left/Right** resizes the focused column; copying and exporting keep the full value. |
-| Save captured rows to CSV without running SQL | **Export → All buffered rows** or **Selected rows**. |
-| Save the entire read to CSV | **Export → Full query result (rerun)**. Starts a fresh read from row one, with the original `LIMIT`/`OFFSET`. Requires a pageable result on its original connection, outside a user transaction. |
+| Save only the highlighted rectangle | **CSV… → Selected cells** includes only marked rows and fields, with headers. This is the default for a rectangle or column selection. |
+| Save captured rows without rerunning SQL | **Selected rows** includes **all columns** of the marked rows. **Buffered page** includes all fetched rows and fields, or just headers if no rows were returned. |
+| Save the entire read to CSV | **Full result** reruns the original query from the beginning with its `LIMIT`/`OFFSET`. Requires an unpinned pageable result on its original available connection outside a transaction. |
 
 PostgreSQL and DuckDB fetch full exports in batches. D1 uses separate bounded pages, so changes during export can move rows.
 
@@ -77,7 +78,7 @@ The default deadline is 30 seconds. **Settings → General → Max query timeout
 
 ## Explain a PostgreSQL query
 
-1. On a live PostgreSQL connection outside a user transaction, select one read-only query or leave it as the whole draft. Choose **Explain**, then **Run**, or use `\explain`.
+1. On a live PostgreSQL connection outside a user transaction, select one read-only query or leave it as the whole draft. Choose **Explain** in the Run menu or use `\explain`. Choosing the command starts it; clicking **Explain** again repeats it.
 2. In the **Plan** tab, inspect estimated rows, startup/total costs (planner units, not time), filters and join/index conditions. Expand nodes for sort or group keys. **Space** folds a branch; use the arrow keys to navigate or scroll long conditions.
 3. To compare estimates, press **P** in the tree to pin the first, explain again on the same source, then press **C**. **Ctrl+C** copies the complete raw JSON, **including literals**.
 

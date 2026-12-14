@@ -122,6 +122,11 @@ async def test_mixed_workspace_walk(d1_source, d1_harness, seed):
             await replace_doc('SEL')
             await key('ctrl+space')
             if viewport == (40, 10):
+                # The compact header leaves room for a suggestion. Shrink to three editor
+                # rows so the caret and a bordered suggestion genuinely cannot fit.
+                assert app.palette.suggestions_visible and editor.content_region.contains_region(app.palette.region)
+                assert app.palette.region.y > editor.cursor_screen_offset.y
+                await resize((viewport[0], viewport[1] - editor.content_region.height + 3))
                 assert not app.palette.suggestions_visible and editor.text == 'SEL'
                 await resize((120, 36))
             assert app.palette.suggestions_visible and app.palette.view.labels[0] == 'SELECT'

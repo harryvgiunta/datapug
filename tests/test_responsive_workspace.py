@@ -61,20 +61,29 @@ async def test_resize_keeps_result_cursor_and_restores_explicit_geometry(parquet
     sizes = {"explorer": 28, "editor": 16, "ai": 45}
     session.update_settings(pane_sizes=sizes)
     app = DataPugApp(session)
-    async with app.run_test(size=(120, 36)) as pilot:
+    async with app.run_test(size=(132, 36)) as pilot:
         editor, table = app.editor, app.query_one("#results-table", ResultsTable)
-        editor.load_text("select i from range(3) t(i) order by i")
+        editor.load_text("select i, i+1 as j from range(3) t(i) order by i")
         await pilot.press("f5")
         await app.workers.wait_for_complete()
         await pilot.pause()
         table.focus()
-        await pilot.press("down")
-        assert table.cursor_row == 1
+        await pilot.press("shift+down", "shift+right")
+        assert table.selection_size == (2, 2)
+        assert await pilot.click("#results-export")
+        assert isinstance(app.screen, ExportModal)
+        await pilot.press("escape")
+        table.focus()
         await pilot.resize_terminal(80, 24)
         await pilot.pause()
         assert not app.query_one("#editor-slot").display and table.has_focus
-        await pilot.press("alt+2", "alt+2")
-        assert table.cursor_row == 1 and table.has_focus
+        await pilot.press("alt+2")
+        focus = app.query_one("#compact-focus")
+        assert app.screen.region.contains_region(focus.region) and await pilot.click(focus)
+        assert not app.query_one("#output-slot").display
+        assert "3 rows" in app.query_one("#compact-surface").render_line(0).text
+        await pilot.press("alt+2")
+        assert table.selection_size == (2, 2) and table.has_focus
         await pilot.resize_terminal(120, 36)
         await pilot.pause()
         assert app.query_one("#explorer-slot").region.width == sizes["explorer"]
@@ -134,7 +143,7 @@ async def test_query_results_stay_below_editor_across_wide_resizes(parquet_sourc
         assert table.cursor_row == 1
         assert await pilot.click("#results-export")
         assert isinstance(app.screen, ExportModal) and app.screen.snapshot.rows == ((0,), (1,), (2,))
-        assert app.screen.snapshot.selected == (0, 1)
+        assert tuple(app.screen.snapshot.selected) == (0, 1)
         await pilot.press("escape")
         app.action_query_to_fn()
         await pilot.pause()
@@ -193,15 +202,26 @@ async def test_transaction_indicator_survives_maximized_results(parquet_source, 
     app = DataPugApp(Session({parquet_source.id: parquet_source}, data_dir=tmp_path))
     async with app.run_test(size=(80, 24)) as pilot:
         native = app.query_one("#native-destination")
-        for statement, expected in (("begin", "TX open"), ("rollback", "TX idle")):
+        for statement, expected in (("begin", "TX open"), ("rollback", None)):
             app.editor.load_text(statement)
             await pilot.press("ctrl+shift+f5")
             await app.workers.wait_for_complete()
             await pilot.pause()
             assert app._main_outcome.ok and native.is_on_screen
-            assert expected in str(native.content)
+            if expected:
+                assert expected in str(native.content)
+            else:
+                assert "TX idle" not in str(native.content) and "TX idle" in str(native.tooltip)
             await pilot.press("alt+2")
             assert app.editor.has_focus
+        assert await pilot.click("#compact-focus")
+        assert app.editor.is_on_screen and not app.query_one("#output-slot").is_on_screen
+        assert await pilot.click("#compact-surface")
+        assert app.query_one("#results-table").is_on_screen and not app.editor.is_on_screen
+        await pilot.press("alt+2")
+        assert app.editor.has_focus and not app.query_one("#output-slot").is_on_screen
+        assert await pilot.click("#compact-focus")
+        assert app.editor.is_on_screen and app.query_one("#output-slot").is_on_screen
 
 
 @async_test

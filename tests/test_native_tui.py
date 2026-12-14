@@ -428,7 +428,7 @@ async def test_paged_d1_read_navigates_grid_not_editor(d1_source, d1_harness, tm
         await pilot.pause()
         destination = tmp_path / "full.csv"
         app.screen.query_one("#export-path", Input).value = str(destination)
-        app.screen.query_one("#export-scope", Select).value = "full"
+        assert await pilot.click("#export-full")
         await pilot.pause()
         await pilot.click("#export-save")
         await app.workers.wait_for_complete()
@@ -444,13 +444,12 @@ async def test_paged_d1_read_navigates_grid_not_editor(d1_source, d1_harness, tm
         assert app.editor.text == "DELETE FROM records"
         assert d1_harness.connection.execute("SELECT count(*) FROM records").fetchone() == (3,)
 
-        # The same pager remains visible, with both boundaries disabled, for a
-        # result that fits. A stale Next must not fetch another page or script.
+        # A one-page read hides navigation. A stale Next must not fetch another page or script.
         app.editor.load_text("SELECT id FROM records WHERE id=1")
         await pilot.click("#run-query")
         await app.workers.wait_for_complete()
         await pilot.pause()
-        assert grid.raw_rows == ((1,),) and app.query_one("#result-pager").display
+        assert grid.raw_rows == ((1,),) and not app.query_one("#result-pager").display
         assert app.query_one("#result-prev", Button).disabled and app.query_one("#result-next", Button).disabled
         requests = len(d1_harness.requests)
         grid.focus()
@@ -471,7 +470,8 @@ async def test_zero_row_summary_appears_only_in_results(parquet_source):
     app = DataPugApp(Session({parquet_source.id: parquet_source}))
     async with app.run_test(size=(140, 45)) as pilot:
         status = app.query_one("#results-status", Static)
-        assert str(status.content) == "No query results" and not app.session.history
+        assert "Run SQL" in status.render_line(0).text and not app.session.history
+        assert not app.query_one("#results-export").is_on_screen
         app.editor.load_text("SELECT id FROM data WHERE false")
         await pilot.press("f5")
         await app.workers.wait_for_complete()
@@ -479,6 +479,7 @@ async def test_zero_row_summary_appears_only_in_results(parquet_source):
         summary = str(status.content)
         assert "0 rows" in summary and " ms" in summary
         assert app.query_one("#results-table", ResultsTable).raw_columns == ("id",)
+        assert app.query_one("#results-export").is_on_screen and not app.query_one("#results-copy").is_on_screen
         footer = str(app.query_one("#status", Static).content)
         assert "0 rows" not in footer and " ms" not in footer
         assert "running" not in footer.lower()
@@ -781,7 +782,11 @@ async def test_new_query_shortcut_preserves_query_function_and_chat_drafts():
         composer = app.ai_panel.query_one("#ai-input", TextArea)
         composer.load_text("Keep this unsent question")
         composer.focus()
+        chat = app.ai_panel.chat
         await pilot.press("ctrl+n")
+        assert app.ai_panel.chat is not chat and app.editor.text == "SELECT current_time"
+        assert app._document_identity == second_id
+        await pilot.press("escape", "ctrl+n")
         await pilot.pause()
         assert app.editor.text == ""
         assert any(chat.input == "Keep this unsent question" for chat in app.ai_chats.chats.values())

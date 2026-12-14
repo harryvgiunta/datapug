@@ -298,7 +298,7 @@ async def test_single_file_tab_and_overflow_remain_clickable_in_narrow_header(tm
         await pilot.pause()
         assert app._document_identity == file_id and app._dbt_file["path"] == path
         assert strip.content_region.contains_region(current.region)
-        app.query_one("#toolbar-new-query").focus()
+        app.query_one("#tab-new").focus()
         assert await pilot.click(current, offset=(1, 1)) and app.editor.has_focus
         assert app._dbt_file["path"] == path and app.editor.text == "select 1 as revenue\n"
 

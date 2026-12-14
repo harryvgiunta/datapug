@@ -30,6 +30,11 @@ async def choose_run_mode(app, pilot, mode):
     await pilot.pause()
     assert await pilot.click("#run-arrow")
     options = app.screen.query_one("#run-action-list", OptionList)
+    ids = {option.id for option in options.options}
+    if mode not in ids and "back" in ids:
+        await pilot.press("escape")
+    if mode not in {option.id for option in options.options}:
+        await pilot.press(*mode)
     assert not options.get_option(mode).disabled
     options.highlighted = options.get_option_index(mode)
     await pilot.press("enter")

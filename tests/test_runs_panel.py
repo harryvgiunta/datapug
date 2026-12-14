@@ -97,6 +97,10 @@ def test_click_selects_ctrl_click_opens_hit_row_and_enter_opens_selection():
             hit = _cell(app, listing, test)
             assert await pilot.click(listing, offset=hit)
             assert listing.highlighted_option.id == test.unique_id and not app.opened
+            painted = '\n'.join(strip.text for strip in app.screen._compositor.render_strips())
+            assert painted.count('orders_key') == painted.count('models/schema.yml:13') == 1
+            assert painted.count('[bold]the key[/]') == 1
+            assert 'Investigate failing keys' in painted and 'No database read yet' in painted
             assert await pilot.click('#runs-investigate')
             assert app.commands == [('investigate', record.id, test.unique_id)]
             assert await pilot.click(listing, offset=_cell(app, listing, model), control=True)
@@ -348,18 +352,6 @@ def test_superseded_history_loads_and_shutdown_do_not_leak_coroutines(tmp_path, 
                 and 'WorkspaceRuns.sync' in str(w.message) and 'was never awaited' in str(w.message)]
 
 
-def _fix_cell(app, listing, node):
-    """Locate the rendered [FIX] region on the first painted line of a failed row."""
-    index = listing.get_option_index(node.unique_id)
-    area = listing.scrollable_content_region
-    for y in range(area.y, area.bottom):
-        for x in range(area.x, area.right):
-            meta = app.screen.get_style_at(x, y).meta
-            if meta.get('option') == index and meta.get('run_fix'):
-                return x - listing.region.x, y - listing.region.y
-    raise AssertionError(f'Expected [FIX] on screen for {node.unique_id}')
-
-
 def test_runs_panel_per_failure_fix_and_fix_all_failures_controls():
     class _FixCapabilities(_Capabilities):
         def __init__(self, records):
@@ -399,32 +391,33 @@ def test_runs_panel_per_failure_fix_and_fix_all_failures_controls():
             panel = app.query_one(RunsPanel)
             listing = app.query_one('#runs-nodes', OptionList)
             fix_all = app.query_one('#runs-fix-all', Button)
-            assert str(fix_all.label) == 'FIX ALL FAILURES'
+            ask = app.query_one('#runs-ask', Button)
 
-            # While running, neither [FIX] nor FIX ALL FAILURES is enabled.
+            # AI controls are unavailable until the invocation has finished.
             panel.show_runs([live, clean, run_err])
             await pilot.pause()
-            assert not fix_all.display
+            assert not fix_all.display and not ask.display and not app.query_one('#runs-more').display
             assert '[FIX]' not in str(listing.get_option(failed_model.unique_id).prompt)
 
-            # Transition to finished failed run: [FIX] appears on failed nodes only, and FIX ALL FAILURES appears.
+            # Lead with the failed test, without automatically requesting a fix.
             app.runs.busy = False
             live.status, live.finished, live.exit_code = 'failed', 1700000008, 1
             panel.show_runs([live, clean, run_err])
             await pilot.pause()
-            assert fix_all.display and fix_all.is_on_screen
+            assert listing.highlighted_option.id == failed_test.unique_id and not app.commands
+            assert not fix_all.display and ask.is_on_screen and app.query_one('#runs-investigate').is_on_screen
             assert '[FIX]' not in str(listing.get_option(passed.unique_id).prompt)
             assert '[FIX]' not in str(listing.get_option(skipped.unique_id).prompt)
-            assert '[FIX]' in str(listing.get_option(failed_model.unique_id).prompt)
-            assert '[FIX]' in str(listing.get_option(failed_test.unique_id).prompt)
+            assert '[FIX]' not in str(listing.get_option(failed_model.unique_id).prompt)
+            assert '[FIX]' not in str(listing.get_option(failed_test.unique_id).prompt)
 
-            # Clicking non-[FIX] body selects the failed row without opening or fixing.
+            # Selecting another failure retargets the action, not the editor.
             assert await pilot.click(listing, offset=_cell(app, listing, failed_model))
             assert listing.highlighted_option.id == failed_model.unique_id
             assert not app.commands and not app.opened
 
-            # Clicking [FIX] triggers AI fix for that exact node without opening it.
-            assert await pilot.click(listing, offset=_fix_cell(app, listing, failed_model))
+            assert not app.query_one('#runs-investigate').display
+            assert await pilot.click(ask)
             assert app.commands == [('fix', 'live', failed_model.unique_id)] and not app.opened
 
             # Shift+F on a failed row triggers fix; Shift+F on a passing row does nothing.
@@ -432,29 +425,38 @@ def test_runs_panel_per_failure_fix_and_fix_all_failures_controls():
             listing.highlighted = listing.get_option_index(passed.unique_id)
             await pilot.press('shift+f')
             assert len(app.commands) == 1
+            assert not ask.display and not app.query_one('#runs-error-detail').display
             listing.highlighted = listing.get_option_index(failed_test.unique_id)
             await pilot.press('shift+f')
             assert app.commands == [('fix', 'live', failed_model.unique_id), ('fix', 'live', failed_test.unique_id)]
 
-            # Clicking FIX ALL FAILURES triggers fix-all for this run.
+            # Narrow panels still expose readable actions; bulk sends require an explicit expansion.
+            await pilot.resize_terminal(25, 26)
+            await pilot.pause()
+            assert ask.region.width >= len(str(ask.label))
+            assert not fix_all.display
+            assert await pilot.click('#runs-more')
+            assert fix_all.is_on_screen and fix_all.region.width >= len(str(fix_all.label))
             assert await pilot.click('#runs-fix-all')
             assert app.commands[-1] == ('fix-all', 'live')
 
-            # Hovering a fixable row advertises [FIX] / Shift+F.
-            await pilot.hover(listing, offset=_fix_cell(app, listing, failed_model))
+            await pilot.resize_terminal(42, 26)
+            await pilot.pause()
+            await pilot.hover(listing, offset=_cell(app, listing, failed_model))
             await pilot.pause()
             assert 'Shift+F' in str(listing.tooltip)
 
-            # Switching to a passing run hides FIX ALL FAILURES.
+            # A different invocation never inherits the open bulk action.
             picker = app.query_one('#runs-history', Select)
             picker.value = 'clean'
             await pilot.pause()
             assert not fix_all.display
 
-            # Switching to a run-level failure with 0 nodes still displays FIX ALL FAILURES.
+            # A run-level failure without any nodes is also available from More.
             picker.value = 'parse'
             await pilot.pause()
-            assert fix_all.display
+            assert not fix_all.display and not ask.display
+            assert await pilot.click('#runs-more')
             assert await pilot.click('#runs-fix-all')
             assert app.commands[-1] == ('fix-all', 'parse')
 

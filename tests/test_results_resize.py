@@ -203,7 +203,7 @@ async def test_compact_maximized_results_drag_and_keyboard_reveal_editor(parquet
         assert session.pane_sizes["editor"] == editor.region.height
 
 
-@pytest.mark.parametrize("size", [(120, 34), (120, 24)])
+@pytest.mark.parametrize("size", [(120, 33), (120, 24)])
 @async_test
 async def test_tight_results_window_keeps_header_and_small_data_visible(parquet_source, tmp_path, size):
     session = Session({parquet_source.id: parquet_source}, data_dir=tmp_path)

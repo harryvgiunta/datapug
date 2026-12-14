@@ -16,7 +16,7 @@ New to DataPug? [Install it](docs/install.md) and [open setup](#first-run-setup)
 - <a name="explorer-actions"></a><a name="rename-a-model-or-output-column"></a>[Edit files, search & replace, manage exposures, and sync with Git](docs/dbt-files.md), or [check files with your team's SQL tools](docs/dbt-projects.md#run-project-sql-tools).
 - <a name="sql--dbt-switch"></a><a name="compile-and-preview-with-dbt"></a>[Switch between SQL and dbt](docs/dbt-runs.md#switch-between-sql-and-dbt) or [compile and preview one model](docs/dbt-runs.md#compile-and-preview-a-model).
 - <a name="run-a-model-with-dbt"></a><a name="project-variables-and-per-run-overrides"></a>[Run a model, build, or test](docs/dbt-runs.md#run-a-model-with-dbt) or [set variables for one run](docs/dbt-runs.md#set-project-variables-or-override-one-run).
-- [Build or update several models with one AI request](docs/ai.md#build-or-update-several-dbt-models), review their SQL/YAML together, then authorize scoped dbt verification.
+- [Build or update several models with one AI request](docs/ai.md#ask-about-a-page-dbt-project-or-local-function), review their SQL/YAML together, then authorize scoped dbt verification.
 
 ## Write and run SQL
 
@@ -28,7 +28,7 @@ New to DataPug? [Install it](docs/install.md) and [open setup](#first-run-setup)
 ## Manage your workspace
 
 - <a name="workspace-and-keys"></a>[Pages, results, and keyboard shortcuts](docs/workspace.md)
-- <a name="ai-assistance-and-privacy"></a><a name="assistant-skills"></a>[AI permissions](docs/ai.md#choose-what-chat-may-share) and [dbt editing with AI](docs/ai.md#assistant-skills)
+- <a name="ai-assistance-and-privacy"></a><a name="assistant-skills"></a>[AI permissions](docs/ai.md#choose-what-chat-may-share-and-check) and [dbt editing with AI](docs/ai.md#bundled-assistant-skills)
 - <a name="workspace-insights-local-run-receipts"></a><a name="local-state"></a>[Local run receipts](docs/workspace.md#local-run-receipts) and [what DataPug saves](docs/workspace.md#local-state)
 - <a name="import-connections-from-pgtui"></a>[Import connections and settings from PGTUI](docs/migration.md)
 
@@ -40,7 +40,13 @@ New to DataPug? [Install it](docs/install.md) and [open setup](#first-run-setup)
 
 ## First-run setup
 
-Run `datapug` without a directory in an interactive terminal. After the opening screen, the setup guide starts at **Data source**. Use **Tab** or the arrows to move, **Enter** to choose, and **Space** for a checkbox.
+Run `datapug` without a directory in an interactive terminal. On first launch, use **Tab** or the arrows to move and **Enter** to choose:
+
+- **Try DataPug** opens the [local SQLite example](docs/examples.md#sqlite-dbt-example). Choose an empty or new folder, then **Create** to download Pagila. No Docker, login, AI provider or build is required. In the blank query, type `select count(*) as films from main.film` and press **Ctrl+Enter** to see 1,000 films. The first query needs `uv` on `PATH` and may download the SQLite adapter and Python.
+- **Open a dbt project…** opens a local checkout or subdirectory just like `datapug .`, without connecting to a database.
+- [Connect PostgreSQL, Cloudflare D1 or open local Parquet](docs/install.md#connect-a-source) to start working directly with your own data. **Esc** starts offline.
+
+Choose **Setup guide** for the full six steps below. Use **Space** for a checkbox. To try the sample later, run `datapug --setup` and press **Enter** on **Try DataPug**. The next screen asks before downloading. **Open a dbt project…** is also available directly on step one. Both shortcuts exit the guide on success.
 
 1. **Source:** Choose **Use existing data source** to continue setup in a workspace you already added. An open connection is reused; for a disconnected source, confirm **Connect** in the prefilled form. You can also stay offline, add a [new source](docs/install.md#connect-a-source), or [choose an example project](docs/examples.md).
 2. **Workspace:** Name the active query page without changing its SQL or any dbt

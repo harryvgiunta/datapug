@@ -21,10 +21,12 @@ from textual import events, on
 from textual.app import ComposeResult
 from textual.binding import Binding
 from textual.containers import Horizontal, Vertical, VerticalScroll
+from textual.content import Content
 from textual.coordinate import Coordinate
 from textual.geometry import Size
+from textual.message import Message
 from textual.screen import ModalScreen
-from textual.widgets import Button, DataTable, Input, Select, Static, TabPane, Tree
+from textual.widgets import Button, DataTable, Input, RadioButton, RadioSet, Static, TabPane, Tree
 
 from .plans import ESTIMATES, KEYS, QUALS, PlanComparison, PlanSnapshot
 from .session import ResultPage, RunOutcome, Session
@@ -202,8 +204,15 @@ class ResultSnapshot:
     columns: tuple[str, ...]
     rows: tuple[tuple[object, ...], ...]
     total: int
-    selected: tuple[int, ...]
+    selected: tuple[int, ...] | range
     page: ResultPage | None = None
+    selected_columns: slice | None = None  # Only explicit cell/column ranges, never the cursor.
+
+
+@dataclass(frozen=True)
+class _CSVRange:
+    rows: tuple[int, ...] | range
+    columns: slice
 
 
 class _FindBuffer(ModalScreen[str | None]):
@@ -235,6 +244,16 @@ class _FindBuffer(ModalScreen[str | None]):
 
 class ResultsTable(DataTable):
     """Buffered cell ranges, whole-row selection, and column resizing."""
+
+    @dataclass
+    class SelectionChanged(Message):
+        """Read control.selection_size for the grid's current explicit selection."""
+
+        table: ResultsTable
+
+        @property
+        def control(self) -> ResultsTable:
+            return self.table
 
     COMPONENT_CLASSES = DataTable.COMPONENT_CLASSES | {"results--selected-row"}
     DEFAULT_CSS = """
@@ -274,6 +293,7 @@ class ResultsTable(DataTable):
         self.raw_rows: tuple[tuple[object, ...], ...] = ()
         self.result_total = 0
         self._page: ResultPage | None = None
+        self.pinned = False
         self._find_text = ""
         self._buffer_revision = 0
         self.selected_rows: set[int] = set()
@@ -289,6 +309,16 @@ class ResultsTable(DataTable):
     @property
     def page_offset(self) -> int:
         return self._page.offset if self._page else 0
+
+    @property
+    def selection_size(self) -> tuple[int, int]:
+        """Marked rows × fields, excluding the implicit single-cell copy target."""
+        if self._cell_bounds is not None:
+            top, left, bottom, right = self._cell_bounds
+            return bottom - top + 1, right - left + 1
+        if self.selected_rows:
+            return len(self.selected_rows), len(self.raw_columns)
+        return 0, 0
 
     def show_result(self, outcome: RunOutcome) -> None:
         """Replace the grid and its raw buffer, resetting selection and cursor."""
@@ -369,6 +399,7 @@ class ResultsTable(DataTable):
         self._clear_caches()
         self._selection_caption()
         self.refresh()
+        self.post_message(self.SelectionChanged(self))
 
     def _get_row_style(self, row_index: int, base_style: Style) -> Style:
         # DataTable uses this hook for every cell and the trailing row fill.
@@ -563,13 +594,19 @@ class ResultsTable(DataTable):
         if not self.raw_columns:
             self.app.notify("No result columns to export. Run a query first.", severity="warning")
             return
+        selected: tuple[int, ...] | range = ()
+        fields = None
+        if self._cell_bounds is not None or self.selected_rows:
+            rows, columns = self._selected_indices()
+            selected = rows if isinstance(rows, range) else tuple(rows)
+            if self._cell_bounds is not None:
+                fields = slice(columns.start, columns.stop)
         # Isolate even nested engine values from future result mutations.
         snapshot = ResultSnapshot(
-            self.raw_columns, deepcopy(self.raw_rows), self.result_total,
-            tuple(self._selected_indices()[0]) if self.selected_rows or self._cell_bounds else (),
-            self._page,
+            self.raw_columns, deepcopy(self.raw_rows), self.result_total, selected,
+            page=self._page, selected_columns=fields,
         )
-        self.app.push_screen(ExportModal(snapshot, session=self._session))
+        self.app.push_screen(ExportModal(snapshot, session=None if self.pinned else self._session))
 
     def action_narrow_column(self) -> None:
         self._resize_column(-2)
@@ -595,6 +632,36 @@ class ResultsTable(DataTable):
         self.refresh_column(index)
 
 
+def _quantity(n: int, unit: str) -> str:
+    return f"{n:,} {unit}" if n == 1 else f"{n:,} {unit}s"
+
+
+def _field_label(snapshot: ResultSnapshot) -> str:
+    """Describe the exact slice without letting aliases crowd out other scopes."""
+    columns = snapshot.selected_columns
+    assert columns is not None
+    start, stop = columns.start, columns.stop
+    if stop - start <= 4:
+        names = snapshot.columns[columns]
+        if sum(map(len, names)) <= 40:
+            label = ", ".join(name if name.isidentifier() else json.dumps(name, ensure_ascii=False)
+                              for name in names)
+            if Text(label).cell_len <= 40:
+                return label
+    return f"columns {start + 1:,}–{stop:,}" if stop - start > 1 else f"column {stop:,}"
+
+
+class _ExportChoice(RadioButton):
+    """The radio value, not the movable keyboard cursor, determines the mark."""
+
+    def __init__(self, scope: str, detail: str, *, id: str, value: bool = False) -> None:
+        super().__init__(Content(f"{scope:<14} · {detail}"), value=value, id=id, compact=True)
+
+    def render(self) -> Content:
+        label = self.label.stylize_before(self.get_visual_style("toggle--label"))
+        return Content.assemble("● " if self.value else "○ ", label)
+
+
 class ExportModal(ModalScreen):
     """Export a captured buffer or explicitly re-read its full query result."""
 
@@ -604,20 +671,29 @@ class ExportModal(ModalScreen):
         align: center middle;
         background: $background 65%;
         #export-dialog {
-            width: 78;
-            max-width: 95%;
-            height: 26;
-            max-height: 95%;
-            border: thick $primary;
+            width: 66;
+            max-width: 96%;
+            height: auto;
+            max-height: 100%;
+            border: round $primary;
             background: $surface;
-            padding: 1 2;
+            padding: 0 1;
         }
-        #export-title { text-style: bold; margin-bottom: 1; }
-        #export-form { height: 1fr; }
-        #export-summary, #export-message { height: auto; margin: 1 0; }
-        #export-buttons { height: auto; }
-        Button { margin-right: 1; }
-        #export-overwrite { display: none; }
+        #export-form { height: auto; max-height: 70vh; scrollbar-size-vertical: 1; }
+        Horizontal { height: 1; }
+        #export-title { width: auto; text-style: bold; margin-right: 1; }
+        #export-path { width: 1fr; background: $panel; padding: 0 1; }
+        #export-format { color: $text-muted; margin-bottom: 1; }
+        #export-scope { height: auto; }
+        #export-scope RadioButton { height: 1; }
+        #export-scope RadioButton.-on { text-style: bold; color: $text-success; }
+        #export-scope:focus RadioButton.-selected > .toggle--label { text-style: underline; }
+        #export-scope:blur RadioButton.-selected > .toggle--label { background: transparent; }
+        #export-scope #export-full, #export-message, #export-summary.rerun { color: $text-warning; }
+        #export-summary, #export-buttons { margin-top: 1; }
+        Button { min-width: 0; margin-right: 1; padding: 0 1; line-pad: initial; }
+        #export-save, #export-overwrite { text-style: bold; }
+        #export-message, #export-overwrite { display: none; }
     }
     """
 
@@ -625,69 +701,100 @@ class ExportModal(ModalScreen):
         super().__init__(**kwargs)
         self.snapshot = snapshot
         self._session = session
-        self._can_export_full = (session is not None and session.has_result_source(snapshot.page)
-                                 and not session.tx_state().open)
-        self._overwrite_path: Path | None = None
+        self._confirmation: tuple[Path, _CSVRange | None] | None = None
         self._busy = False
+
+    def _can_export_full(self) -> bool:
+        session = self._session
+        return (session is not None and not session.busy and session.has_result_source(self.snapshot.page)
+                and not session.tx_state().open)
 
     def compose(self) -> ComposeResult:
         from .settings import binding_tooltip
 
         with Vertical(id="export-dialog"):
-            yield Static("Export results to CSV", id="export-title")
-            with VerticalScroll(id="export-form"):
-                yield Static("Destination path (UTF-8 CSV; NULL becomes an empty cell)", markup=False)
-                yield Input(placeholder="Enter a destination .csv path", id="export-path")
-                options = [("All buffered rows", "all")]
-                if self.snapshot.selected:
-                    options.append(("Selected rows", "selected"))
-                if self._can_export_full:
-                    options.append(("Full query result (rerun)", "full"))
-                yield Select(options, value="selected" if self.snapshot.selected else "all",
-                             allow_blank=False, id="export-scope")
+            with VerticalScroll(id="export-form", can_focus=False):
+                with Horizontal():
+                    yield Static("Export to", id="export-title")
+                    yield Input(placeholder="Destination .csv path", id="export-path", compact=True)
+                yield Static("UTF-8 CSV · Headers included · NULL → empty cell", id="export-format")
+                snapshot = self.snapshot
+                fields = _quantity(len(snapshot.columns), "field")
+                with RadioSet(id="export-scope", compact=True):
+                    if snapshot.selected_columns is not None:
+                        yield _ExportChoice("Selected cells", _field_label(snapshot), value=True, id="export-cells")
+                    if snapshot.selected:
+                        yield _ExportChoice("Selected rows", f"all {fields} · {_quantity(len(snapshot.selected), 'row')}",
+                                            value=snapshot.selected_columns is None, id="export-selected")
+                    yield _ExportChoice("Buffered page", f"{_quantity(len(snapshot.rows), 'row')} · all {fields}",
+                                        value=not snapshot.selected, id="export-all")
+                    if self._can_export_full():
+                        yield _ExportChoice("Full result", "reruns query · all fields", id="export-full")
                 yield Static("", id="export-summary", markup=False)
                 yield Static("", id="export-message", markup=False)
             with Horizontal(id="export-buttons"):
-                yield Button("Export CSV", variant="primary", id="export-save")
-                yield Button("Overwrite file", variant="error", id="export-overwrite")
-                yield Button("Cancel", id="export-cancel", tooltip=binding_tooltip(self.BINDINGS, "cancel"))
+                yield Button("Export CSV", variant="primary", id="export-save", compact=True)
+                yield Button("Overwrite file", variant="error", id="export-overwrite", compact=True)
+                yield Button("Cancel", id="export-cancel", compact=True, tooltip=binding_tooltip(self.BINDINGS, "cancel"))
 
     def on_mount(self) -> None:
         self._update_summary()
         self.query_one("#export-path", Input).focus()
 
-    def _indices(self) -> tuple[int, ...] | range | None:
-        scope = self.query_one("#export-scope", Select).value
-        if scope == "full":
+    @on(events.DescendantFocus, "#export-scope")
+    @on(events.DescendantBlur, "#export-scope")
+    def _scope_hint(self, event: events.DescendantFocus | events.DescendantBlur) -> None:
+        self.query_one("#export-dialog").border_subtitle = (
+            "↑↓ move · Space choose" if isinstance(event, events.DescendantFocus) else ""
+        )
+
+    def _indices(self) -> _CSVRange | None:
+        scope = self.query_one("#export-scope", RadioSet).pressed_button
+        assert scope is not None
+        if scope.id == "export-full":
             return None
-        if scope == "selected":
-            return self.snapshot.selected
-        return range(len(self.snapshot.rows))
+        if scope.id == "export-cells":
+            assert self.snapshot.selected_columns is not None
+            return _CSVRange(self.snapshot.selected, self.snapshot.selected_columns)
+        if scope.id == "export-selected":
+            return _CSVRange(self.snapshot.selected, slice(None))
+        return _CSVRange(range(len(self.snapshot.rows)), slice(None))
 
     def _update_summary(self) -> None:
         snapshot = self.snapshot
-        scope = self.query_one("#export-scope", Select).value
+        save = self.query_one("#export-save", Button)
         indices = self._indices()
         summary = self.query_one("#export-summary", Static)
+        summary.set_class(indices is None, "rerun")
         if indices is None:
-            text = ("Export every row returned by this tab’s read-only query, plus headers.\n"
-                    "The query runs again from the beginning. Its LIMIT and OFFSET still apply; data may have changed.")
+            save.label = "Rerun and export"
+            text = ("Reruns this tab’s read-only query from the start, not the editor.\n"
+                    "All returned rows and fields, plus headers. LIMIT and OFFSET still apply; data may have changed.")
             if snapshot.page is not None and snapshot.page.source.kind == "d1-live":
                 text += "\nD1 reads separate pages. Use a unique ORDER BY; changes between pages can shift rows."
             summary.update(text)
+            self.call_after_refresh(summary.scroll_visible, animate=False)
             return
-        extent = "More rows are available; their total was not counted." if snapshot.total > len(snapshot.rows) else "All returned rows are buffered."
+        count = len(indices.rows)
+        selected = indices.columns == snapshot.selected_columns
+        width = indices.columns.stop - indices.columns.start if selected else len(snapshot.columns)
+        save.label = f"Export {count:,} × {width:,}" if count else "Export headers"
+        if count:
+            fields = _quantity(width, "field")
+            if selected:
+                fields += f" · {_field_label(snapshot)}"
+            else:
+                fields = f"all {fields}"
+            text = f"{_quantity(count, 'row')} × {fields}\nQuery not rerun."
+        else:
+            text = "Headers only. Query not rerun."
         if snapshot.page and snapshot.page.offset:
-            extent = f"Current page only, at offset {snapshot.page.offset:,}."
-        elif snapshot.total > len(snapshot.rows) and not self._can_export_full:
-            extent = "Full export requires a pageable read on its original connection."
-        summary.update(
-            f"Exporting {len(indices):,} {scope} row(s), plus headers.\n"
-            f"{len(snapshot.rows):,} buffered rows. {extent}\n"
-            "Only this captured buffer is exported; the query is not rerun."
-        )
+            text += f" Current page only, at offset {snapshot.page.offset:,}."
+        elif snapshot.total > len(snapshot.rows):
+            text += " More rows exist beyond this buffer."
+        summary.update(text)
 
-    @on(Select.Changed, "#export-scope")
+    @on(RadioSet.Changed, "#export-scope")
     def _scope_changed(self) -> None:
         self._reset_confirmation()
         self._update_summary()
@@ -697,9 +804,17 @@ class ExportModal(ModalScreen):
         self._reset_confirmation()
 
     def _reset_confirmation(self) -> None:
-        self._overwrite_path = None
+        self._confirmation = None
+        self.query_one("#export-save", Button).display = True
         self.query_one("#export-overwrite", Button).display = False
-        self.query_one("#export-message", Static).update("")
+        self._message("")
+
+    def _message(self, text: str) -> None:
+        message = self.query_one("#export-message", Static)
+        message.update(text)
+        message.display = bool(text)
+        if text:
+            self.call_after_refresh(message.scroll_visible, animate=False)
 
     def _set_busy(self, busy: bool) -> None:
         self._busy = busy
@@ -720,27 +835,30 @@ class ExportModal(ModalScreen):
             return
         destination = self.query_one("#export-path", Input).value.strip()
         if not destination:
-            self.query_one("#export-message", Static).update("Enter an explicit destination path.")
+            self._message("Enter an explicit destination path.")
+            self.query_one("#export-path", Input).focus()
             return
         try:
             path = Path(destination).expanduser().absolute()
         except (OSError, ValueError, RuntimeError) as exc:
             self._show_error(exc)
             return
-        if overwrite and path != self._overwrite_path:
-            return
         indices = self._indices()
+        if overwrite and (path, indices) != self._confirmation:
+            return
         self._set_busy(True)
-        self.query_one("#export-message", Static).update("Writing CSV…")
+        self._message("Writing CSV…")
         self.run_worker(self._export(path, indices, overwrite), name="Export CSV", exit_on_error=False)
 
-    async def _export(self, path: Path, indices: tuple[int, ...] | range | None, overwrite: bool) -> None:
+    async def _export(self, path: Path, indices: _CSVRange | None, overwrite: bool) -> None:
         try:
             if indices is None:
                 session = self._session
                 assert session is not None
                 if session.busy:
                     raise ValueError(f"{session.busy}; wait for it to finish before exporting the full result.")
+                if not self._can_export_full():
+                    raise ValueError("Full export requires the original connection outside a transaction.")
                 session.busy = "Full CSV export running"
             task = asyncio.create_task(asyncio.to_thread(self._write_csv, path, indices, overwrite))
             if indices is None:
@@ -750,11 +868,12 @@ class ExportModal(ModalScreen):
             else:
                 count = await task
         except FileExistsError:
-            self._overwrite_path = path
-            self.query_one("#export-overwrite", Button).display = True
-            self.query_one("#export-message", Static).update(
-                f"File already exists: {path}\nNothing was written. Choose Overwrite file to replace it."
-            )
+            self._confirmation = (path, indices)
+            self.query_one("#export-save", Button).display = False
+            replace = self.query_one("#export-overwrite", Button)
+            replace.label = "Rerun and overwrite" if indices is None else "Overwrite file"
+            replace.display = True
+            self._message(f"File already exists: {path}\nNothing was written. Overwriting will replace this file.")
         except (OSError, ValueError, csv.Error) as exc:
             self._show_error(exc)
         else:
@@ -770,7 +889,7 @@ class ExportModal(ModalScreen):
         if not task.cancelled():
             task.exception()  # Consume failures even if the dialog was unmounted.
 
-    def _write_csv(self, path: Path, indices: tuple[int, ...] | range | None, overwrite: bool) -> int:
+    def _write_csv(self, path: Path, indices: _CSVRange | None, overwrite: bool) -> int:
         # Never truncate an existing file before the last row has been fetched.
         # For a new file, exclusive creation must succeed before any query runs.
         output = (NamedTemporaryFile(mode="w", dir=path.parent, encoding="utf-8", newline="", delete=False)
@@ -784,9 +903,9 @@ class ExportModal(ModalScreen):
                     count = self._session.export_result_csv(self.snapshot.page, cast(TextIO, output))
                 else:
                     writer = csv.writer(output)
-                    writer.writerow(self.snapshot.columns)
-                    writer.writerows(self.snapshot.rows[index] for index in indices)
-                    count = len(indices)
+                    writer.writerow(self.snapshot.columns[indices.columns])
+                    writer.writerows(self.snapshot.rows[index][indices.columns] for index in indices.rows)
+                    count = len(indices.rows)
             if overwrite:
                 written.replace(path)
             return count
@@ -796,7 +915,7 @@ class ExportModal(ModalScreen):
 
     def _show_error(self, exc: Exception) -> None:
         message = f"CSV export failed: {exc}"
-        self.query_one("#export-message", Static).update(message)
+        self._message(message)
         self.app.notify(message, severity="error")
 
     @on(Button.Pressed, "#export-cancel")

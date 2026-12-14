@@ -54,15 +54,33 @@ def test_git_overview_and_branch_preserve_every_layer(tmp_path, parquet_source, 
             files = app.screen.query_one("#git-changes", OptionList)
             labels = [str(files.get_option_at_index(i).prompt) for i in range(files.option_count)]
             assert any("Untracked" in label and "outside project.txt" in label for label in labels)
-            files.highlighted = next(i for i, label in enumerate(labels) if "models/current.sql" in label)
+            staged = app.screen.query_one("#git-staged", OptionList)
+            assert "Earlier version" in str(staged.options[0].prompt)
+            files.highlighted = next(i for i, label in enumerate(labels) if "current.sql" in label)
+            assert "Newer edits not staged" in labels[files.highlighted]
             files.focus()
             await pilot.press("enter")
             await app.workers.wait_for_complete()
             await pilot.pause()
             patch = app.screen.query_one("#dbt-diff-text", TextArea).text
-            assert "-select 1" in patch and "+select 2" in patch
+            assert "GIT · UNSTAGED · index → working tree" in patch
+            assert "-select 1" not in patch and "+select 2" not in patch
             assert "-select 2" in patch and "+select 3" in patch
             await pilot.press("escape")
+            staged.focus()
+            await pilot.press("enter")
+            await app.workers.wait_for_complete()
+            await pilot.pause()
+            patch = app.screen.query_one("#dbt-diff-text", TextArea).text
+            assert "-select 1" in patch and "+select 2" in patch and "select 3" not in patch
+            assert "HEAD → index" in str(app.screen.query_one("#staged-scope", Static).content)
+            assert await pilot.click("#staged-back")
+            assert staged.has_focus and "current.sql" in str(staged.highlighted_option.prompt)
+            assert await pilot.click("#git-staged-diff")
+            await app.workers.wait_for_complete()
+            await pilot.pause()
+            assert await pilot.click("#staged-continue")
+            assert app.screen.query_one("#git-commit-message").has_focus
 
             name = app.screen.query_one("#git-branch-name", Input)
             name.value = "trunk"
@@ -136,9 +154,19 @@ def test_inline_toggle_displays_head_changes_only_on_linked_page(tmp_path, git_p
             await app.workers.wait_for_complete()
             assert app.editor.render_line(0).text.strip().endswith('select 2')
             assert 'select 1' not in app.editor.render_line(0).text
+            # A clean file still offers the toggle before the next edit, even in a narrow editor.
+            await pilot.resize_terminal(48, 24)
+            await pilot.pause()
+            view = app.query_one("#dbt-view-controls")
+            toggle = app.query_one("#git-diff-controls")
+            assert toggle.is_on_screen and toggle.region.y == view.region.y and view.region.right <= toggle.region.x
+            assert toggle.query_one(Static).render_line(0).text.strip() == "Git diffs"
             await pilot.press("alt+shift+g")
+            assert app.query_one("#git-diff-off", Button).has_class("selected")
             assert "select 2" in app.editor.render_line(0).text and app.editor.text == "select 2\n"
             assert await inline_label() == off_label
+            assert await pilot.click("#git-diff-on")
+            assert app.query_one("#git-diff-on", Button).has_class("selected") and app.editor.has_focus
 
     asyncio.run(scenario())
 
@@ -163,7 +191,32 @@ def test_git_status_retargets_and_revokes_old_branch_form(tmp_path, git_project)
             await app.workers.wait_for_complete()
             changes = form.query_one("#git-changes", OptionList)
             assert "dirty" in str(badge.label)
-            assert [str(option.prompt) for option in changes.options] == ["Untracked  project/models/new.sql"]
+            assert "New" in str(changes.options[0].prompt) and "new.sql" in str(changes.options[0].prompt)
+            assert not form.query_one("#git-commit-message").is_on_screen
+            changes.focus()
+            await pilot.pause()
+            assert "project/models/new.sql" in str(form.query_one("#git-path", Static).content)
+            await pilot.press("space")
+            await app.workers.wait_for_complete()
+            await pilot.pause()
+            message = form.query_one("#git-commit-message", Input)
+            assert message.is_on_screen and "locally" in str(form.query_one("#git-commit", Button).label)
+            message.value = "partial text"
+            staged = form.query_one("#git-staged", OptionList)
+            staged.focus()
+            await pilot.press("enter")
+            await app.workers.wait_for_complete()
+            await pilot.pause()
+            assert await pilot.click("#staged-unstage")
+            await app.workers.wait_for_complete()
+            await pilot.pause()
+            assert not message.is_on_screen and message.value == "partial text"
+            assert not git("diff", "--cached", "--name-only")
+            changes.focus()
+            await pilot.press("s")
+            await app.workers.wait_for_complete()
+            await pilot.pause()
+            assert message.is_on_screen and message.value == "partial text"
             assert app.set_dbt_project_dir(str(plain_project))
             await app.workers.wait_for_complete()
             assert not badge.display

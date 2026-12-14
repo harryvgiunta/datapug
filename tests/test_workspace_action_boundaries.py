@@ -66,7 +66,8 @@ async def test_duplicate_then_delete_filtered_background_page_preserves_original
         await pilot.press("ctrl+end", "end", "enter")
         await command(app, pilot, "Pages")
         assert app.query_one("#pages-list").has_focus
-        assert await pilot.click("#page-duplicate")
+        assert await pilot.click("#page-more")
+        await pilot.press(*"duplicate", "enter")
         assert app.editor.text == original + "\n" and app.editor.has_focus
         app.editor.load_text(copy)
         await pilot.press("ctrl+n")
@@ -79,7 +80,11 @@ async def test_duplicate_then_delete_filtered_background_page_preserves_original
         await pilot.press(*"copy", "down")
         assert pages.has_focus and pages.option_count == 1
         await pilot.press("delete")
-        assert pages.option_count == 0 and app.query_one("#page-delete", Button).disabled
+        assert pages.option_count == 0
+        assert await pilot.click("#page-more")
+        assert app.screen.query_one(OptionList).get_option("remove").disabled
+        await pilot.press("escape")
+        pages.focus()
         await pilot.press("delete", "ctrl+pagedown")
         # Deleted page is skipped; remaining open horizontal tabs cycle between original and survivor.
         assert app.editor.text == original + "\n"

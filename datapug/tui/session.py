@@ -366,6 +366,7 @@ class RunOutcome:
     doc: str = ""
     page: ResultPage | None = None
     diagnostic: RunDiagnostic | None = None
+    source_label: str = ""
 
     @property
     def capped(self) -> bool:
@@ -760,20 +761,22 @@ class Session:
         source = self.source if source is None else source
         return self.workspace["source_workspaces"].get(self._source_identity(source), {}).get("native_protected", False)
 
-    def native_destination(self) -> str:
+    def native_destination(self, *, compact: bool = False) -> str:
         source = self.source
         if self.source_key().startswith("dbt:"):
             return "none (project-only workspace)"
         if source.dialect != "postgres":
             return source.display
         profile = source.postgres or self.saved_source_profile(source.id) or {}
-        return self.postgres_destination(profile)
+        return self.postgres_destination(profile, compact=compact)
 
     @staticmethod
-    def postgres_destination(profile: dict) -> str:
+    def postgres_destination(profile: dict, *, compact: bool = False) -> str:
         def field(name: str) -> str:
             value = profile.get(name)
             return value if isinstance(value, str) and value.isprintable() else "unknown"
+        if compact:
+            return f"{field('database')} / {field('schema')}"
         return f"database {field('database')} · schema {field('schema')} · login role {field('user')}"
 
     def check_dbt_dispatch(self, target: DbtTarget | None) -> None:
@@ -3149,7 +3152,7 @@ class Session:
                     exc, operation="Schema refresh",
                 )
         outcome = RunOutcome(
-            ok=True, source=source.id, dialect=source.dialect,
+            ok=True, source=source.id, source_label=source.display, dialect=source.dialect,
             columns=result["columns"], dtypes=result["dtypes"], rows=result["rows"],
             total=result["total"], ms=result["ms"], sql=result["sql"],
             schema_changed=schema_changed, doc=doc,
@@ -3175,7 +3178,7 @@ class Session:
 
     @staticmethod
     def _status_for(outcome: RunOutcome) -> str:
-        metrics = f"{outcome.ms:.1f} ms · {outcome.source} · {outcome.dialect}"
+        metrics = f"{outcome.ms:.1f} ms · {outcome.dialect}"
         if not outcome.columns:
             # The command tag (e.g. UPDATE 4) describes the write. There is
             # no result set to count, even when rows were changed.

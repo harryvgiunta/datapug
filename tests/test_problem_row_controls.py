@@ -1,6 +1,6 @@
 """Real Problems list input; stop at the AI boundary without running a model."""
 import pytest
-from textual.widgets import OptionList
+from textual.widgets import OptionList, Static
 
 from datapug.dbt_files import DbtFiles
 from datapug.project_tools import CheckedFile, ToolFinding, ToolReport
@@ -27,6 +27,22 @@ def visible_lines(listing, option):
 async def click_cell(pilot, listing, line, column):
     area = listing.scrollable_content_region
     assert await pilot.click(listing, offset=(area.x - listing.region.x + column, area.y - listing.region.y + line))
+    await pilot.pause()
+
+
+def actions(listing):
+    return listing.parent.query_one('.problem-actions', Static)
+
+
+async def click_action(pilot, listing, label):
+    bar = actions(listing)
+    for y in range(bar.size.height):
+        text = bar.render_line(y).text
+        if label in text:
+            assert await pilot.click(bar, offset=(text.index(label), y))
+            await pilot.pause()  # A function repair runs after the modal dismisses.
+            return
+    raise AssertionError(f'{label} is not visible in {bar.content}')
 
 
 @pytest.mark.parametrize('function', [False, True], ids=['output', 'function'])
@@ -38,7 +54,7 @@ async def test_wrapped_row_label_and_fix_use_clicked_problem(tmp_path, monkeypat
     sql = 'select 1);\nselect 2)'
 
     # Move the highlight after Textual has queued the click's selection message.
-    # Neither the label nor FIX is allowed to follow that newer highlight.
+    # Neither the label nor the selected action may follow that newer highlight.
     def move_highlight(event):
         if isinstance(event, OptionList.OptionSelected) and event.option_id == '1':
             event.option_list.highlighted = 0
@@ -63,6 +79,14 @@ async def test_wrapped_row_label_and_fix_use_clicked_problem(tmp_path, monkeypat
             return listing
 
         listing = await open_first()
+        # Navigating the toolbar must not grant its focused button an edit or provider shortcut.
+        await pilot.press('shift+tab')
+        assert not listing.has_focus and 'Shift+F' not in str(actions(listing).content)
+        await pilot.press('f', 'shift+f')
+        assert editor.text == sql and not calls
+        listing.focus()
+        listing.styles.width = 24  # Force wrapping even with the new short label.
+        await pilot.pause()
         lines = visible_lines(listing, 1)
         assert len(lines) > 1  # Actually hit a continuation of the second row.
         line, text = lines[-1]
@@ -71,9 +95,16 @@ async def test_wrapped_row_label_and_fix_use_clicked_problem(tmp_path, monkeypat
 
         editor.move_cursor((0, 0))
         listing = await open_first()
-        line, text = visible_lines(listing, 1)[0]
-        await click_cell(pilot, listing, line, text.index('[FIX]') + 2)
+        await pilot.press('down')
+        assert '− select 2)' in str(actions(listing).content)
+        await click_action(pilot, listing, 'Ask AI')
         assert calls == [(1, 8)] and editor.text == sql
+
+        listing = await open_first()
+        await pilot.press('down')
+        await click_action(pilot, listing, 'Remove extra )')
+        assert editor.has_focus and editor.text == sql[:-1] and editor.cursor_location == (1, 8)
+        assert calls == [(1, 8)] and not app.session.history
         if function:
             assert app.function_mode and app.editor.text == 'select 42'
 
@@ -95,7 +126,15 @@ async def test_project_page_fix_shortcut_clean_rows_and_republication(tmp_path, 
     ), {})
     app = DataPugApp(Session(data_dir=tmp_path / 'workspace'))
     calls = []
-    monkeypatch.setattr(app, 'fix_problem', lambda message: calls.append((app._dbt_file['path'], app.editor.cursor_location)))
+    advice = []
+
+    def request(message, *, advice_only=False):
+        if advice_only:
+            advice.append(message)
+        else:
+            calls.append((app._dbt_file['path'], app.editor.cursor_location))
+
+    monkeypatch.setattr(app, 'fix_problem', request)
     invalidate = False
 
     def change_scope_before_delivery(event):
@@ -116,10 +155,11 @@ async def test_project_page_fix_shortcut_clean_rows_and_republication(tmp_path, 
         listing = app.screen.query_one('#dbt-problems-list', OptionList)
         assert listing.has_focus and listing.highlighted == 1
         assert listing.get_option_at_index(1).id == '100'
-        assert '[FIX]' not in visible_lines(listing, 3)[0][1]  # Clean summary.
-        assert '[FIX]' in visible_lines(listing, 4)[0][1]      # Skipped file.
-        line, text = visible_lines(listing, 2)[0]
-        await click_cell(pilot, listing, line, text.index('[FIX]') + 2)
+        await pilot.press('home', 'shift+f')  # Page controls have no provider action.
+        assert not actions(listing).display and not calls and not advice
+        await pilot.press('down', 'down')
+        assert 'Remove' not in str(actions(listing).content)
+        await click_action(pilot, listing, 'Ask AI')
         assert calls == [(path, (101, 0))]
 
         app.action_dbt_problems()
@@ -130,8 +170,14 @@ async def test_project_page_fix_shortcut_clean_rows_and_republication(tmp_path, 
         app.action_dbt_problems()
         await pilot.pause()
         await pilot.press('down', 'down', 'shift+f')
-        assert listing.has_focus and len(calls) == 2  # No request from the clean row.
-        line, text = visible_lines(listing, 2)[0]
+        assert listing.has_focus and not actions(listing).display and len(calls) == 2 and not advice
+        await pilot.press('down')
+        assert 'Not analyzed: excluded by tool' in str(listing.highlighted_option.prompt)
+        assert 'Advice only' in str(actions(listing).content)
+        await click_action(pilot, listing, 'Ask AI')
+        assert len(advice) == 1 and 'excluded by tool' in advice[0] and app._dbt_file['path'] == path
+        listing.focus()
+        await pilot.press('up', 'up')
         invalidate = True
-        await click_cell(pilot, listing, line, text.index('[FIX]') + 2)
+        await click_action(pilot, listing, 'Ask AI')
         assert not invalidate and not panel.project and len(calls) == 2

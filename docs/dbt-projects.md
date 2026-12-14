@@ -48,7 +48,7 @@ DataPug creates a standard `profiles.yml` under its private data directory, outs
 
 ### Switch environments
 
-Press **Alt+E**, click **dbt target** above Output, or enter `\dbt-target`. Highlight an output, then choose:
+Press **Alt+E**, click the dbt destination on the editor toolbar, or enter `\dbt-target`. Highlight an output, then choose:
 
 - **Enter** to switch dbt only. **Ctrl+Enter** still queries the same native PostgreSQL connection. **Follow dbt default** clears the workspace selection.
 - **Switch dbt and SQL workspace…** to pair this target with a saved PostgreSQL workspace or connect from the output. DataPug remembers each pairing and preselects it next time. Opening a different workspace restores that workspace's drafts, not the current editor text.

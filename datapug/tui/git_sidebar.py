@@ -4,23 +4,17 @@ from __future__ import annotations
 import asyncio
 from collections.abc import Callable
 from functools import partial
-from typing import TYPE_CHECKING, ClassVar
+from typing import TYPE_CHECKING
 
-from rich.segment import Segment
-from rich.style import Style
-from rich.text import Text
 from textual import events, on
 from textual.app import ComposeResult
-from textual.binding import Binding
 from textual.containers import Horizontal, Vertical
 from textual.content import Content
-from textual.message import Message
-from textual.strip import Strip
 from textual.widgets import Button, Input, OptionList, Static
-from textual.widgets.option_list import Option
 
 from datapug.dbt import DbtError
 from datapug.dbt_git import (
+    GitChange,
     GitOpResult,
     GitStatus,
     git_commit,
@@ -28,128 +22,36 @@ from datapug.dbt_git import (
     git_push,
     git_stage_all,
     git_stage_path,
-    git_staged_diff,
     git_unstage_all,
     git_unstage_path,
 )
 
-from .dbt import DbtDiffScreen
-from .git_status import _display
+from .git_status import _PATH_HINT, GitOption, GitPathList, StagedReview, _commit_label, _display, _short_paths, staged_patch
 
 if TYPE_CHECKING:
     from .app import DataPugApp
     from .change_review import _Item
 
 
-class GitFiles(OptionList):
-    """Reserve a click target beside the filename, even when the path wraps."""
+class GitFiles(GitPathList):
+    """Keep ChangeReview's project items aligned with their displayed versions."""
 
-    BINDINGS: ClassVar = [Binding("space", "change_stage", "Add / unstage", show=False)]
-
-    class StageRequested(Message):
-        def __init__(self, listing: GitFiles, option: Option) -> None:
-            super().__init__()
-            self.listing, self.option = listing, option
-
-    def __init__(self, *, staged: bool) -> None:
-        super().__init__(id="git-ready" if staged else "review-files", compact=True)
-        self.staged = staged
-        self.caption = "− Unstage" if staged else "+ Add"
+    def __init__(self, detail: Static, *, staged: bool) -> None:
+        super().__init__("git-ready" if staged else "review-files", detail, staged=staged)
         self.items: tuple[_Item, ...] = ()
-        self._pressed: Option | None = None
-        self._actionable: set[Option] = set()
-        self.tooltip = "Enter: review staged diff · Space: unstage" if staged else "Enter: open · Space: add"
 
-    def set_files(self, items: tuple[_Item, ...], status: GitStatus) -> None:
-        self.display = bool(items)
-        if self.items == items:
-            return
-        selected = self.selected
-        index = self.highlighted or 0
-        self._pressed = None
+    def set_files(self, items: tuple[_Item, ...], status: GitStatus, names: dict[str, str], both: set[str]) -> None:
         self.items = items
-        self._actionable.clear()
-        self.clear_options()
-        options = []
-        for i, item in enumerate(items):
-            change = item.change
-            if change:
-                code = change.xy[0 if self.staged else 1]
-                kind = {"?": "New", "A": "New", "M": "Modified", "D": "Deleted", "R": "Renamed",
-                        "C": "Copied", "T": "Type"}.get(code, "Changed")
-                if change.conflict:
-                    kind = "Conflict"
-                text = Text(kind + "  ", style="bold")
-                path = item.path or f"[repo] {change.path}"
-                if change.original:
-                    text.append(_display(status.project_path(change.original) or change.original) + " → ")
-                text.append(_display(path))
-            else:
-                text = Text(_display(item.path))
-            eligible = bool(change and status.project_file(change))
-            if not self.staged and item.draft:
-                text.append(" · unsaved", style="italic")
-            elif not eligible and change and not change.conflict:
-                text.append(" · More…", style="dim")
-            option = Option(text)
-            if eligible and (self.staged or not item.draft):
-                self._actionable.add(option)
-            if selected and change and selected.change and selected.change.path == change.path:
-                index = i
-            options.append(option)
-        self.add_options(options)
-        if items:
-            self.highlighted = min(index, len(items) - 1)
+        self.populate([
+            GitOption(status, item.change, names, staged=self.staged, draft=item.draft, draft_path=item.path,
+                      split=bool(item.change and item.change.path in both))
+            for item in items
+        ])
 
     @property
     def selected(self) -> _Item | None:
         index = self.highlighted
         return self.items[index] if index is not None and index < len(self.items) else None
-
-    @property
-    def actionable(self) -> bool:
-        return bool(self._actionable)
-
-    def _get_left_gutter_width(self) -> int:
-        # OptionList subtracts this width before wrapping. Append the gutter at right.
-        return len(self.caption) + 1
-
-    def render_line(self, y: int) -> Strip:
-        row = super().render_line(y)
-        line = self.scroll_offset.y + y
-        if line >= len(self._lines):
-            return row
-        index, offset = self._lines[line]
-        option = self.get_option_at_index(index)
-        if offset or option not in self._actionable or self.disabled:
-            return row.extend_cell_length(self.scrollable_content_region.width, self.visual_style.rich_style)
-        style = Style(bold=True, underline=True, color="yellow" if self.staged else "green",
-                      meta={"option": index, "stage_file": id(option)})
-        return row + Strip([Segment(" " + self.caption, style)])
-
-    def _action_at(self, event: events.MouseEvent) -> Option | None:
-        index = event.style.meta.get("option")
-        if event.button == 1 and index is not None and 0 <= index < self.option_count:
-            option = self.get_option_at_index(index)
-            if event.style.meta.get("stage_file") == id(option):
-                return option
-        return None
-
-    def on_mouse_down(self, event: events.MouseDown) -> None:
-        self._pressed = self._action_at(event)
-
-    def on_click(self, event: events.Click) -> None:
-        pressed, self._pressed = self._pressed, None
-        if pressed is not None or "stage_file" in event.style.meta:
-            event.prevent_default()
-            event.stop()
-            if pressed is not None and pressed is self._action_at(event):
-                self.post_message(self.StageRequested(self, pressed))
-
-    def action_change_stage(self) -> None:
-        option = self.highlighted_option
-        if option is not None and option in self._actionable:
-            self.post_message(self.StageRequested(self, option))
 
 
 class GitSidebar(Vertical):
@@ -159,6 +61,9 @@ class GitSidebar(Vertical):
     GitSidebar Button { min-width: 0; width: auto; padding: 0; }
     GitSidebar .git-wide { width: 1fr; }
     GitSidebar .git-section { height: 1; margin-top: 1; background: $panel; }
+    GitSidebar .git-section Button { margin-left: 1; }
+    GitSidebar.compact .git-section, GitSidebar.compact #git-sidebar-message { margin-top: 0; }
+    GitSidebar #git-sidebar-path { height: auto; max-height: 3; overflow-y: auto; color: $text-muted; }
     GitSidebar .git-section Static { width: 1fr; text-style: bold; text-wrap: nowrap; text-overflow: ellipsis; }
     GitSidebar #git-sidebar-message { width: 1fr; height: 1; border: none; padding: 0 1; margin: 1 0 0 0; }
     GitSidebar #git-sidebar-hint, GitSidebar #git-sidebar-result { height: auto; max-height: 3; color: $text-muted; }
@@ -166,16 +71,19 @@ class GitSidebar(Vertical):
     GitSidebar GitFiles { height: 1fr; min-height: 1; border: none; padding: 0; }
     GitSidebar #git-sidebar-refresh { margin: 0 1; }
     GitSidebar #git-sidebar-sync { dock: bottom; background: $surface; }
+    GitSidebar #git-sidebar-upstream { width: 1fr; color: $text-muted; text-wrap: nowrap; text-overflow: ellipsis; }
+    GitSidebar #git-sidebar-sync Button { margin-left: 1; }
     GitSidebar #git-sidebar-init { width: 100%; margin-top: 1; }
     """
 
     def __init__(self, ide: DataPugApp) -> None:
         super().__init__(id="git-sidebar")
         self.ide = ide
-        self.ready = GitFiles(staged=True)
-        self.working = GitFiles(staged=False)
+        self.path_bar = Static(_PATH_HINT, id="git-sidebar-path", markup=False)
+        self.ready = GitFiles(self.path_bar, staged=True)
+        self.working = GitFiles(self.path_bar, staged=False)
         self.branch = Button("Git", id="git-sidebar-branch", classes="git-wide", compact=True)
-        self.message = Input(placeholder="Describe your changes…", id="git-sidebar-message", compact=True)
+        self.message = Input(placeholder="Commit message", id="git-sidebar-message", compact=True, select_on_focus=False)
         self.commit = Button("Commit", id="git-sidebar-commit", variant="success", classes="git-wide", compact=True)
         self.status: GitStatus | None = None
         self._target: tuple[str, str] | None = None
@@ -189,25 +97,35 @@ class GitSidebar(Vertical):
             yield Button("More…", id="git-sidebar-more", compact=True,
                          tooltip="Branches, remotes, discard, pull requests and terminal · Alt+G")
         yield Button("Initialize Git…", id="git-sidebar-init", compact=True, variant="primary")
+        yield Static("", id="git-sidebar-result", markup=False)
+        with Horizontal(id="git-working-header", classes="git-section"):
+            yield Static("", id="git-working-count", markup=False)
+            yield Button("Saved diff", id="review-diff", compact=True,
+                         tooltip="Changes only · index → saved working tree, excluding staged changes and unsaved drafts")
+            yield Button("Stage all", id="git-sidebar-add-all", compact=True,
+                         tooltip="Stage saved project files only; skip unsaved drafts and private paths")
+        yield self.working
+        with Horizontal(id="git-ready-header", classes="git-section"):
+            yield Static("", id="git-ready-count", markup=False)
+            yield Button("Review staged", id="git-sidebar-staged-diff", compact=True)
+            yield Button("Unstage all", id="git-sidebar-unstage-all", compact=True,
+                         tooltip="Unstage all project files without undoing edits")
+        yield self.ready
+        yield self.path_bar
+        yield Static("", id="git-sidebar-hint", markup=False)
         yield self.message
         with Horizontal(id="git-sidebar-submit"):
             yield self.commit
-            yield Button("Staged diff", id="git-sidebar-staged-diff", compact=True)
-        yield Static("", id="git-sidebar-hint", markup=False)
-        yield Static("", id="git-sidebar-result", markup=False)
-        with Horizontal(id="git-ready-header", classes="git-section"):
-            yield Static("", id="git-ready-count", markup=False)
-            yield Button("− Unstage all", id="git-sidebar-unstage-all", compact=True,
-                         tooltip="Remove project files from the commit without undoing edits")
-        yield self.ready
-        with Horizontal(id="git-working-header", classes="git-section"):
-            yield Static("", id="git-working-count", markup=False)
-            yield Button("+ Add all", id="git-sidebar-add-all", compact=True,
-                         tooltip="Stage saved project files only; skip unsaved drafts and private paths")
-        yield self.working
         with Horizontal(id="git-sidebar-sync"):
-            yield Button("Pull", id="git-sidebar-pull", classes="git-wide", compact=True)
-            yield Button("Push", id="git-sidebar-push", classes="git-wide", compact=True, variant="primary")
+            yield Static("", id="git-sidebar-upstream", markup=False)
+            yield Button("Pull", id="git-sidebar-pull", compact=True)
+            yield Button("Push", id="git-sidebar-push", compact=True, variant="primary")
+
+    def on_resize(self, event: events.Resize) -> None:
+        self.set_class(event.size.height < 20, "compact")
+        self.query_one("#review-diff", Button).label = "Diff" if event.size.width < 34 else "Saved diff"
+        self.query_one("#git-sidebar-unstage-all", Button).label = "− All" if event.size.width < 38 else "Unstage all"
+        self.query_one("#git-sidebar-unstage-all").display = event.size.width >= 29
 
     def reset(self) -> None:
         self._target = self.status = None
@@ -228,22 +146,33 @@ class GitSidebar(Vertical):
             self.reset()
         self._target = target
         badge = self.ide.git_badge
-        if status and (items != self._items or self.status is None):
-            self.ready.set_files(tuple(item for item in items if item.change and item.change.staged), status)
-            self.working.set_files(tuple(item for item in items if item.draft or item.change and item.change.unstaged), status)
+        if status and (items != self._items or self.status is None or status.head != self.status.head):
+            staged = tuple(item for item in items if item.change and item.change.staged)
+            working = tuple(item for item in items if item.draft or item.change and item.change.unstaged)
+            work_paths = {item.change.path for item in working if item.change}
+            both = {item.change.path for item in staged if item.change and item.change.path in work_paths}
+            names = _short_paths(name for item in items for name in (
+                (item.change.path, item.change.original) if item.change else (item.path,)
+            ) if name)
+            self.working.set_files(working, status, names, both)
+            self.ready.set_files(staged, status, names, both)
         self.status, self._items = status, items
         self.disabled = badge.operation_busy
         self.branch.disabled = self.query_one("#git-sidebar-more").disabled = status is None
-        self.message.display = self.query_one("#git-sidebar-submit").display = status is not None
+        composing = bool(status and self.ready.items)
+        self.message.display = self.commit.display = self.query_one("#git-sidebar-submit").display = composing
+        self.path_bar.display = bool(status and items)
         self.query_one("#git-sidebar-sync").display = status is not None
-        self.query_one("#git-ready-header").display = self.ready.display = bool(status and self.ready.items)
+        self.query_one("#git-ready-header").display = self.ready.display = composing
         self.query_one("#git-working-header").display = self.working.display = bool(status and self.working.items)
         init = self.query_one("#git-sidebar-init", Button)
         init.display = False
         hint = self.query_one("#git-sidebar-hint", Static)
-        self.branch.label = Content(f"{_display(status.branch)} ▾" if status else "Git")
+        hint.display = True
+        self.branch.label = Content(f"Git · {_display(status.branch)} ▾" if status else "Git")
         if status is None:
             self._can_commit = False
+            self.commit.disabled = True
             problem = self.ide.diff_controller.missing_git_problem()
             no_cli = problem and problem[0] == "no_git_cli"
             init.display = bool(badge.status_ready and not error and problem and problem[0] == "no_repo")
@@ -256,19 +185,30 @@ class GitSidebar(Vertical):
         conflicts = any(change.conflict for change in status.changes)
         restricted = any(c.staged and not status.project_file(c) for c in status.changes)
         self._can_commit = bool(n and not conflicts and not restricted and status.ref)
-        self.commit.label = f"Commit {n} file{'s' if n != 1 else ''}" if n else "Commit"
+        self.commit.label = _commit_label(n)
         self._message_changed()
         self.query_one("#git-sidebar-staged-diff").disabled = not n
-        self.query_one("#git-ready-count", Static).update(f"Ready to commit ({n})")
-        self.query_one("#git-working-count", Static).update(f"Changes ({len(self.working.items)})")
+        self.query_one("#git-ready-count", Static).update(f"Staged {n}")
+        self.query_one("#git-working-count", Static).update(f"Changes {len(self.working.items)}")
         self.query_one("#git-sidebar-add-all").disabled = conflicts or not self.working.actionable
         self.query_one("#git-sidebar-unstage-all").disabled = conflicts or not self.ready.actionable
         push = self.query_one("#git-sidebar-push", Button)
         pull = self.query_one("#git-sidebar-pull", Button)
         push.label = (f"↑ Push ({status.ahead})" if status.ahead else "↑ Push") if status.upstream else "↑ Publish"
         pull.label = f"↓ Pull ({status.behind})" if status.behind else "↓ Pull"
+        push.display = bool(status.ref and status.remotes and status.head != "(initial)"
+                            and (not status.upstream or status.ahead != 0))
+        pull.display = bool(status.upstream)
+        upstream = self.query_one("#git-sidebar-upstream", Static)
+        summary = _display(status.upstream or status.remote) or "No remote"
+        if status.upstream and status.ahead == status.behind == 0:
+            summary += " · up to date"
+        elif status.remote and not status.upstream:
+            summary += " · unpublished"
+        upstream.update(summary)
+        upstream.tooltip = Content(summary)
         pull.disabled = not status.ref or not status.upstream or conflicts or dirty
-        push.disabled = not status.ref or not status.remotes or conflicts or status.head == "(initial)"
+        push.disabled = not push.display or conflicts
         pull.tooltip = Content(f"Fast-forward only · {_display(status.upstream)}" if status.upstream else "No upstream branch")
         push.tooltip = Content(_display(status.upstream or status.remote) or "No remote configured")
         hint.set_class(conflicts or restricted or dirty or not status.ref, "warning")
@@ -279,13 +219,14 @@ class GitSidebar(Vertical):
         elif restricted:
             text = "Staged files outside this project or protected. Review in More… before committing."
         elif dirty:
-            text = "Unsaved drafts aren't included. Save before adding them."
+            text = "Unsaved drafts excluded. Save to stage."
         elif not items:
             text = "Working tree clean."
         elif not n:
-            text = "Choose + Add to include files in a commit." if self.working.actionable else "No eligible project files. Inspect in More…"
+            text = "Stage saved changes to commit." if self.working.actionable else "No eligible project files. Inspect in More…"
         else:
-            text = "Only files in Ready will be committed."
+            text = ""
+        hint.display = bool(text)
         hint.update(text)
 
     @on(Input.Changed, "#git-sidebar-message")
@@ -319,7 +260,8 @@ class GitSidebar(Vertical):
                 if self._current() and target == self._target:
                     if result.ok and message and self.message.value.strip() == message:
                         self.message.value = ""
-                    notice = result.message
+                    notice = (f"Committed locally · not pushed. {result.message}"
+                              if result.ok and message else result.message)
                     if result.needs_interactive:
                         notice += " Use More… → Terminal."
                     self._notice(notice, error=not result.ok)
@@ -333,12 +275,12 @@ class GitSidebar(Vertical):
 
         self.run_worker(perform())
 
-    @on(GitFiles.StageRequested)
-    def _stage(self, event: GitFiles.StageRequested) -> None:
+    @on(GitPathList.StageRequested)
+    def _stage(self, event: GitPathList.StageRequested) -> None:
         event.stop()
         listing = event.listing
         status = self.status
-        if not self._active() or status is None or event.option not in listing.options:
+        if not self._active() or status is None or not isinstance(listing, GitFiles) or event.option not in listing.options:
             return
         item = listing.items[listing.options.index(event.option)]
         change = item.change
@@ -348,13 +290,13 @@ class GitSidebar(Vertical):
         if listing.staged:
             self._run("Unstaging…", partial(git_unstage_path, home, status, change.path))
         elif not item.draft and item.path not in self.ide._unsaved_dbt_draft_paths():
-            self._run("Adding…", partial(git_stage_path, home, status, change.path, project_only=True))
+            self._run("Staging…", partial(git_stage_path, home, status, change.path, project_only=True))
 
     @on(Button.Pressed, "#git-sidebar-add-all")
     def _add_all(self) -> None:
         if self.status:
-            self._run("Adding project files…", partial(git_stage_all, self.ide._dbt_home, self.status,
-                                                       drafts=self.ide._unsaved_dbt_draft_paths()))
+            self._run("Staging project files…", partial(git_stage_all, self.ide._dbt_home, self.status,
+                                                        drafts=self.ide._unsaved_dbt_draft_paths()))
 
     @on(Button.Pressed, "#git-sidebar-unstage-all")
     def _unstage_all(self) -> None:
@@ -367,7 +309,7 @@ class GitSidebar(Vertical):
         event.stop()
         message = self.message.value.strip()
         if self.status and self._can_commit and message:
-            self._run("Committing staged files…", partial(git_commit, self.ide._dbt_home, self.status, message),
+            self._run("Committing locally…", partial(git_commit, self.ide._dbt_home, self.status, message),
                       message=message, reconcile=True)
 
     @on(OptionList.OptionSelected, "#git-ready")
@@ -383,18 +325,33 @@ class GitSidebar(Vertical):
 
     def _staged_preview(self, path: str | None) -> None:
         status, home = self.status, self.ide._dbt_home
-        if not status or not self._active():
+        selected = self.ready.selected
+        if not status or not self._active() or not selected or not selected.change:
             return
+        origin = selected.change.path
+
+        def reviewed(result: GitChange | str | None) -> None:
+            if not self._active():
+                return
+            if result is None:
+                self.ready.return_to(origin)
+            elif self.status != status:
+                self._notice("Git changed. Review the refreshed list.", error=True)
+            elif result == "message":
+                self.message.focus()
+            elif isinstance(result, GitChange) and status.project_file(result):
+                self.ready.return_to(result.path)
+                self._run("Unstaging…", partial(git_unstage_path, home, status, result.path))
 
         async def preview() -> None:
             try:
-                patch = await asyncio.to_thread(git_staged_diff, home, status, path)
+                patch = await asyncio.to_thread(staged_patch, home, status, path)
             except (DbtError, OSError) as exc:
                 if self._active() and status == self.status:
                     self._notice(str(exc), error=True)
                 return
-            if self._active() and status == self.status:
-                self.ide.push_screen(DbtDiffScreen(_display(path) if path else "Staged diff", patch))
+            if self._active() and status == self.status and selected == self.ready.selected:
+                self.ide.push_screen(StagedReview(status, path, patch, repository=False), reviewed)
 
         self.run_worker(preview(), group="staged-preview", exclusive=True)
 
@@ -423,7 +380,9 @@ class GitSidebar(Vertical):
     @on(Button.Pressed, "#git-sidebar-push")
     def _push(self) -> None:
         status = self.status
+        if self.query_one("#git-sidebar-push").is_disabled:
+            return
         if status and not status.upstream and len(status.remotes) > 1:
             self._more()  # Explicit remote choice for the first publish.
         elif status:
-            self._run("Pushing…", partial(git_push, self.ide._dbt_home, status))
+            self._run("Pushing…" if status.upstream else "Publishing…", partial(git_push, self.ide._dbt_home, status))

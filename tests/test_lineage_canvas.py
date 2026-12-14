@@ -88,6 +88,15 @@ class CanvasApp(App):
         self.action_events.append((event.key, event.action))
 
 
+async def choose_view(app, pilot, command):
+    assert await pilot.click('#lineage-view')
+    menu = app.screen.query_one('#lineage-view-options', OptionList)
+    assert not menu.get_option(command).disabled
+    menu.highlighted = menu.get_option_index(command)
+    await pilot.press('enter')
+    await pilot.pause()
+
+
 @async_test
 async def test_keyboard_connected_navigation_siblings_and_open(tmp_path):
     graph = cached_graph(tmp_path)
@@ -237,22 +246,22 @@ async def test_resource_toggles_and_expand_all(tmp_path):
         assert graph.test_nodes and not canvas.visible_keys.intersection(graph.test_nodes)
         assert any(graph.node(key).kind == 'source' for key in canvas.visible_keys)
         assert any(graph.node(key).kind == 'exposure' for key in canvas.visible_keys)
-        await pilot.click('#lineage-tests')
+        await choose_view(app, pilot, 'tests')
         assert canvas.visible_keys.issuperset(graph.test_nodes)
         for source, target in canvas.graph_layout.edges:
             if target in graph.test_nodes:
                 assert (source, target) in graph.test_edges
-        await pilot.click('#lineage-sources')
+        await choose_view(app, pilot, 'sources')
         assert all(graph.node(key).kind != 'source' for key in canvas.visible_keys)
-        await pilot.click('#lineage-exposures')
+        await choose_view(app, pilot, 'exposures')
         assert all(graph.node(key).kind != 'exposure' for key in canvas.visible_keys)
-        await pilot.click('#lineage-columns')
+        await choose_view(app, pilot, 'columns')
         assert canvas.effective_expanded == canvas.visible_keys
         assert all(canvas.graph_layout.boxes[key].height == max(3, len(graph.node(key).columns) + 2) for key in canvas.visible_keys)
-        await pilot.click('#lineage-columns')
+        await choose_view(app, pilot, 'columns')
         assert not canvas.effective_expanded
         assert all(box.height == 3 for box in canvas.graph_layout.boxes.values())
-        await pilot.click('#lineage-tests')
+        await choose_view(app, pilot, 'tests')
         assert not canvas.visible_keys.intersection(graph.test_nodes)
 
 
@@ -282,7 +291,7 @@ async def test_cached_refresh_preserves_camera_scope_and_never_notifies(tmp_path
         assert canvas.selector == '+int_orders+'
         assert canvas.trace == fresh.trace(key(graph.index, 'int_orders'), 'id')
         assert app.focus_events == focused and app.trace_events == traced
-        assert 'Partial column evidence' in str(canvas.query_one('#lineage-status', Static).content)
+        assert 'partial evidence' in str(canvas.query_one('#lineage-trace-label', Static).content)
 
 
 @async_test
@@ -462,7 +471,7 @@ async def test_linear_hop_bar_shows_ordered_chain_and_clicks_middle_column(tmp_p
         await pilot.click('#lineage-hops', offset=(line.index('stg_orders.id') + 2, 0))
         assert (canvas.focused_key, canvas.selected_column) == (key(graph.index, 'stg_orders'), 'id')
         assert canvas.trace is trace
-        assert app.trace_events[-1] == (key(graph.index, 'stg_orders'), 'id')
+        assert app.trace_events == [(key(graph.index, 'fct_orders'), 'order_id')]
 
 
 @async_test
@@ -502,11 +511,11 @@ async def test_columns_on_draws_table_labeled_border_around_columns_and_off_show
         assert not any('╭─ stg_orders' in line for line in off_lines)
 
         # Columns ON: top border is labeled with the table name and encloses the columns.
-        await pilot.click('#lineage-columns')
+        await choose_view(app, pilot, 'columns')
         await pilot.pause()
         assert canvas.columns is True and canvas.view.zoom >= 1.0
         on_lines = [canvas.view.render_line(y).text for y in range(canvas.view.size.height)]
-        assert any('╭─ stg_orders' in line for line in on_lines)
+        assert any('╭› stg_orders' in line for line in on_lines)
         assert any('│ id' in line for line in on_lines)
         assert any('│ name' in line for line in on_lines)
 
@@ -543,10 +552,9 @@ async def test_lineage_search_and_selector_suggest_sources_models_tests_and_colu
         await pilot.press('enter')
         await pilot.pause()
         assert canvas.focused_key in graph.test_nodes
-        assert canvas.trace is None
+        assert canvas.trace == graph.trace(key(graph.index, 'fct_orders'), 'order_id')
 
         # First Escape clears an active trace; second Escape with no trace active requests close.
-        canvas.show_trace(key(graph.index, 'fct_orders'), 'order_id')
         await pilot.pause()
         assert canvas.trace is not None
         await pilot.press('escape')
@@ -643,7 +651,7 @@ async def test_clicking_node_card_highlights_predecessor_and_successor_edges(tmp
         assert edge_midpoint_cell(stg_orders, int_orders)[1] == muted_style
         assert edge_midpoint_cell(int_orders, fct_orders)[1] == muted_style
 
-        # With Columns ON and an active column trace, clicking a card border clears the trace and highlights pred/succ lines.
+        # Card borders move the cursor without replacing the value path with model ancestry.
         canvas.show_trace(stg_orders, 'id')
         await pilot.pause()
         assert canvas.trace is not None
@@ -653,14 +661,16 @@ async def test_clicking_node_card_highlights_predecessor_and_successor_edges(tmp
         await pilot.click('#lineage-dag', offset=click_card_coords(int_orders, row_offset=0.5))
         await pilot.pause()
         assert canvas.focused_key == int_orders
-        assert canvas.trace is None
+        assert canvas.trace == graph.trace(stg_orders, 'id') and canvas.selected_column == 'id'
         assert (view.camera_x, view.camera_y) == camera_before
+        await pilot.press('t')
+        assert canvas.trace is None
         assert edge_midpoint_cell(raw_orders, stg_orders)[1] == pred_style
         assert edge_midpoint_cell(stg_orders, int_orders)[1] == pred_style
         assert edge_midpoint_cell(int_orders, fct_orders)[1] == succ_style
         assert edge_midpoint_cell(stg_orders, peer_orders)[1] == muted_style
 
-        # Keyboard navigation while a column trace is active clears the trace and highlights the new node's lineage.
+        # Keyboard navigation also keeps the value path until the user ends it.
         canvas.show_trace(stg_orders, 'id')
         await pilot.pause()
         assert canvas.trace is not None
@@ -669,6 +679,8 @@ async def test_clicking_node_card_highlights_predecessor_and_successor_edges(tmp
         await pilot.press('left')
         await pilot.pause()
         assert canvas.focused_key == raw_orders
+        assert canvas.trace == graph.trace(stg_orders, 'id')
+        assert await pilot.click('#lineage-end-trace')
         assert canvas.trace is None
         assert edge_midpoint_cell(raw_orders, stg_orders)[1] == succ_style
         assert edge_midpoint_cell(stg_orders, int_orders)[1] == succ_style
@@ -689,7 +701,7 @@ async def test_zero_hop_column_click_keeps_node_predecessor_and_successor_highli
     async with app.run_test(size=(160, 36)) as pilot:
         canvas, view = app.canvas, app.canvas.view
         await pilot.pause()
-        await pilot.click('#lineage-columns')
+        await choose_view(app, pilot, 'columns')
         await pilot.pause()
         view.action_fit()
         await pilot.pause()
@@ -773,7 +785,7 @@ async def test_ctrl_click_opens_node_and_menu_trigger_opens_node_menu(tmp_path):
         assert len(app.action_events) == before + 1 and app.action_events[-1] == (int_orders, 'menu')
 
         # With Columns ON, ⋮ moves to the top border and remains clickable.
-        await pilot.click('#lineage-columns')
+        await choose_view(app, pilot, 'columns')
         await pilot.pause()
         view.action_fit()
         await pilot.pause()
@@ -829,12 +841,12 @@ async def test_dragging_node_box_survives_refresh_and_filtering_until_reset(tmp_
         assert canvas.apply_selector('int_orders')
         filtered = canvas.graph_layout.boxes[int_orders]
         assert (filtered.x, filtered.y) == (moved_box.x, moved_box.y)
-        await pilot.click('#lineage-tests')
-        await pilot.click('#lineage-tests')
+        await choose_view(app, pilot, 'tests')
+        await choose_view(app, pilot, 'tests')
         assert canvas.apply_selector('All')
         await pilot.pause()
         assert canvas.graph_layout.boxes[int_orders] == moved_box
-        assert await pilot.click('#lineage-reset-layout')
+        await choose_view(app, pilot, 'reset-layout')
         assert canvas.graph_layout.boxes[int_orders] == original_box
         assert not canvas._box_offsets
 

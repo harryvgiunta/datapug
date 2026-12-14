@@ -6,9 +6,12 @@ from collections.abc import Callable
 from typing import TYPE_CHECKING, Literal
 
 from textual import events
+from textual.content import Content
 from textual.message import Message
 from textual.widget import Widget
-from textual.widgets import TabbedContent
+from textual.widgets import Button, TabbedContent
+
+from .query_toolbar import shortcut
 
 if TYPE_CHECKING:
     from .app import DataPugApp
@@ -21,6 +24,7 @@ class WorkspaceLayout:
         self.app = app
         self._drawer = False
         self._output = False
+        self._editor_only = False
         self._source = ""
         self._drawer_focus: Widget | None = None
 
@@ -35,7 +39,7 @@ class WorkspaceLayout:
         compact = self.compact
         if self._source != app._workspace_key:
             self._source = app._workspace_key
-            self._drawer = self._output = False
+            self._drawer = self._output = self._editor_only = False
             self._drawer_focus = None
         explorer = app.query_one("#explorer-slot")
         editor = app.query_one("#editor-slot")
@@ -47,6 +51,7 @@ class WorkspaceLayout:
             self._output = False
         if not compact:
             self._drawer = False
+            self._editor_only = False
             self._drawer_focus = None
         elif not body.has_class("compact-workspace"):
             # On shrink keep the focused surface, not an old compact layout.
@@ -71,22 +76,63 @@ class WorkspaceLayout:
         app.query_one("#show-explorer").display = not explorer.display
         app.query_one("#explorer-splitter").display = explorer.display and not compact
         app.query_one("#work-bench").display = not compact or not (self._drawer or sidebar)
-        app.query_one("#compact-dbt-target").display = bool(compact and (self._drawer or sidebar)
-                                                         and app.session.dbt_enabled and app.session.dbt_project_dir)
+        app.query_one("#compact-dbt-target").display = bool(
+            (compact and (self._drawer or sidebar or self._output) or not app.query_one("#run-tools").display)
+            and not app.function_mode and app.session.dbt_enabled and app.session.dbt_project_dir)
         editor.display = not compact or not self._output
-        split = not compact or self._fits_split_output()
-        output.display = available and (split or self._output)
+        fits = self._fits_split_output()
+        split = not compact or (fits and not self._editor_only)
+        graph = app.lineage.visible and not app.lineage.editor_visible
+        output.display = available and not graph and (split or self._output)
         handle.display = output.display
         editor_hidden = compact and not (editor.display and app.query_one("#work-bench").display)
+        context = app.query_one("#editor-context")
+        context.display = not graph
+        context.set_class(self._output and compact, "output-active")
+        native = app.query_one("#native-destination")
+        native.set_class((editor_hidden or not app.query_one("#run-tools").display) and app.size.height > 12,
+                         "context-only")
+        focus = app.query_one("#compact-focus", Button)
+        focus.display = compact and available and fits and not editor_hidden and app.size.width >= 52
+        focus.label = "Split" if self._editor_only else "Focus"
+        surface = app.query_one("#compact-surface", Button)
+        surface.display = compact and available and not self._drawer and not sidebar
+        if surface.display:
+            destination = "Editor" if self._output else "Results"
+            if not self._output and not output.display and app.size.width >= 55:
+                active = tabs.active
+                selected = app._data_tabs.get(active)
+                outcome = selected["outcome"] if selected else app._main_outcome if active == "tab-results" else None
+                if outcome and outcome.columns:
+                    destination += f" · {len(outcome.rows):,} rows"
+                elif outcome and outcome.error:
+                    destination += " · Error"
+                elif active and active != "tab-results":
+                    destination = str(tabs.get_tab(active).label_text)
+            surface.label = f"{shortcut(app, 'workspace_surface')} {destination}"
+            surface.styles.width = Content.from_text(surface.label).cell_length + 2
+        show_links = surface.display and app.size.width >= 70 and not app._workspace_query
+        show_links = show_links and not app.editor.has_run_highlight and not app.query_one("#run-statement").display
+        for key, action, label in (("explorer", "workspace_drawer", "Explorer"), ("runs", "runs", "Runs")):
+            control = app.query_one(f"#compact-{key}", Button)
+            control.display = show_links and (key != "runs" or app.session.dbt_enabled)
+            control.label = f"{shortcut(app, action)} {label}"
+            control.styles.width = Content.from_text(control.label).cell_length + 2
         # Keep both the column header and a data row above the horizontal scrollbar.
         short_output = compact and self._output and not self._drawer and not sidebar and app.size.height <= 12
         body.set_class(short_output and not app.session.dbt_enabled, "short-native-output")
         header = app.query_one("#document-header")
-        header.set_class(short_output, "single-line")
+        header.set_class(compact and app.size.height <= 12, "single-line")
         header.set_class(editor_hidden, "context-only")
         header.set_class(app.size.width < 62, "narrow")
         if not output.display:
             editor.styles.height = "1fr"
+        elif editor.display:
+            # The hidden editor retained its desktop height while output was maximized.
+            # Reclaim the context, splitter and grid rows before focusing the editor.
+            splitter = app.query_one("#editor-splitter", PaneSplitter)
+            splitter.refresh_size()
+            app.call_after_refresh(splitter.refresh_size)
         self.sync_tab_alignment()
         app.call_after_refresh(self.sync_tab_alignment)
 
@@ -131,6 +177,16 @@ class WorkspaceLayout:
             pin_bar.styles.margin = margin
         if fn_heading.styles.margin != margin:
             fn_heading.styles.margin = margin
+        available = app.size.width - offset - (0 if header.has_class("narrow") else 11)
+        new = app.query_one("#tab-new", Button)
+        new.label = "+ Query" if available >= 66 else "+"
+        links = app.query_one("#workspace-links")
+        # Leave the first three fixed-width tab slots fully clickable before adding shortcuts.
+        slots = min(3, len(app._open_pages))
+        links.display = not self.compact and available >= max(98, 30 * slots + 55)
+        app.query_one("#nav-lineage").display = app.session.dbt_enabled and not app.lineage.is_open
+        app.query_one("#nav-runs").display = app.session.dbt_enabled
+        app.query_one("#nav-git").display = app._sidebar.git.display
 
     def set_drawer(self, visible: bool) -> None:
         if self.compact:
@@ -168,7 +224,8 @@ class WorkspaceLayout:
         tabs = app.query_one("#result-tabs", TabbedContent)
         if tabs.active:
             pane = tabs.get_pane(tabs.active)
-            target = next((widget for widget in pane.query(Widget) if widget.can_focus and widget.display), None)
+            target = (pane.query_one("#problems-output-list") if tabs.active == "tab-problems" else
+                      next((widget for widget in pane.query(Widget) if widget.can_focus and widget.display), None))
             if target is not None:
                 target.focus(scroll_visible=False)
 
@@ -182,6 +239,7 @@ class WorkspaceLayout:
     def reveal_editor_for_resize(self) -> bool:
         if not self.can_split_output():
             return False
+        self._editor_only = False
         self._output = False
         self.apply()
         return True
@@ -210,6 +268,11 @@ class WorkspaceLayout:
             self._drawer_focus = None
             self._drawer = self._output = False
             self.apply()
+
+    def toggle_editor_focus(self) -> None:
+        if self.compact and self._fits_split_output():
+            self._editor_only = not self._editor_only
+            self.app._focus_editor()
 
     def toggle_surface(self) -> None:
         app = self.app

@@ -12,7 +12,7 @@ from datapug.storage import SettingsStore
 from datapug.tui.add_source import AddSourceModal
 from datapug.tui.app import DataPugApp
 from datapug.tui.dbt import DBTScreen
-from datapug.tui.dbt_setup import DbtSetupScreen
+from datapug.tui.dbt_setup import DbtSetupScreen, OpenDbtProject
 from datapug.tui.session import Session
 from datapug.tui.settings import AIProviderScreen, DefaultRowsScreen, SettingsScreen
 from datapug.tui.setup_guide import ExampleProject, SetupGuide
@@ -41,12 +41,18 @@ def test_small_terminal_skip_restart_and_settings_replay(tmp_path, monkeypatch):
             assert isinstance(app.get_widget_at(0, 0)[0], PugSplash)
             await pilot.press("escape")  # Dismiss the portrait, not the guide underneath it.
             guide = app.screen
-            assert isinstance(guide, SetupGuide) and guide.step == 0
+            assert isinstance(guide, SetupGuide) and guide.welcome
+            trial = guide.query_one("#guide-try", Button)
+            assert trial.has_focus and str(trial.label) == "Try DataPug"
+            assert not guide.query_one("#guide-progress").display
+            assert app.get_widget_at(*trial.content_region.center)[0] is trial
             assert not list(app.query(PugSplash))
             await pilot.press("f5", "ctrl+o")
             assert app.screen is guide and not app.session.history
+            assert await pilot.click("#guide-next") and not guide.welcome and guide.step == 0
             assert await pilot.click("#guide-next") and guide.step == 1
             assert await pilot.click("#guide-back") and guide.step == 0
+            assert await pilot.click("#guide-back") and guide.welcome and trial.has_focus
             assert await pilot.click("#guide-skip")
             assert app.editor.has_focus and not app.editor.text
             assert not app.session.source_connected() and not app.session.dbt_enabled and not app.session.ai_providers
@@ -54,7 +60,7 @@ def test_small_terminal_skip_restart_and_settings_replay(tmp_path, monkeypatch):
             await pilot.pause()
             status = app.query_one("#results-status", Static)
             assert app.editor.is_on_screen and app.screen.get_widget_at(*status.region.center)[0] is status
-            assert str(status.content) == "No query results" and not app.session.history
+            assert 'Run SQL' in status.render_line(0).text and not app.session.history
         assert SettingsStore(tmp_path).document["setup_guide"] == "skipped"
 
         app = DataPugApp(Session(data_dir=tmp_path), show_opening=True)
@@ -69,9 +75,77 @@ def test_small_terminal_skip_restart_and_settings_replay(tmp_path, monkeypatch):
             menu.highlighted = next(i for i, row in enumerate(settings.rows) if row.label == "Setup guide")
             menu.focus()
             await pilot.press("enter")
-            assert isinstance(app.screen, SetupGuide)
+            assert isinstance(app.screen, SetupGuide) and not app.screen.welcome
             await pilot.press("escape")
             assert app.editor.has_focus and app.editor.text == "my existing draft" and not app.session.history
+
+    asyncio.run(scenario())
+
+
+def test_welcome_connect_cancel_and_use_parquet(tmp_path, parquet_source):
+    session = Session(data_dir=tmp_path)
+    app = DataPugApp(session, show_opening=True)
+
+    async def scenario():
+        async with app.run_test(size=(100, 36)) as pilot:
+            await pilot.press("escape")
+            welcome = app.screen
+            assert isinstance(welcome, SetupGuide) and welcome.welcome
+            await pilot.press("down")  # Project
+            for backend in ("postgres", "d1"):
+                await pilot.press("down", "enter")
+                assert isinstance(app.screen, AddSourceModal)
+                assert app.screen.query_one("#source-backend", Select).value == backend
+                await pilot.press("escape")
+                assert app.screen is welcome and not session.source_connected() and not session.setup_guide
+            await pilot.press("down", "enter")
+            app.screen.query_one("#parquet-path", Input).value = parquet_source.connection_key
+            await activate(app, pilot, "#add")
+            await app.workers.wait_for_complete()
+            await pilot.pause()
+            assert app.screen is app.screen_stack[0] and app.editor.has_focus
+            assert session.source_connected() and session.source_key() == parquet_source.connection_key
+            assert session.setup_guide == "completed" and not session.history
+        close_source(session.source)
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("replay", [False, True])
+def test_welcome_project_invalid_cancel_then_open_subdirectory(tmp_path, replay):
+    root = project(tmp_path)
+    config = (root / "dbt_project.yml").read_bytes()
+    state = tmp_path / "state"
+    session = Session(data_dir=state)
+    app = DataPugApp(session, show_opening=not replay, start_setup=replay)
+
+    async def scenario():
+        async with app.run_test(size=(40, 16)) as pilot:
+            if not replay:
+                await pilot.press("escape")
+            welcome = app.screen
+            assert await pilot.click("#guide-project")
+            form = app.screen
+            assert isinstance(form, OpenDbtProject)
+            field = form.query_one("#dbt-project-dir", Input)
+            assert field.has_focus
+            field.value = str(tmp_path / "missing")
+            await pilot.press("enter")
+            assert app.screen is form and str(form.query_one("#dbt-message", Static).content)
+            await pilot.press("escape")
+            assert app.screen is welcome and not session.dbt_enabled and not session.setup_guide
+            await pilot.press("enter")
+            app.screen.query_one("#dbt-project-dir", Input).value = str(root / "models")
+            await pilot.press("enter")
+            await app.workers.wait_for_complete()
+            await pilot.pause()
+            assert app.screen is app.screen_stack[0] and app.editor.has_focus
+            assert session.source_key().startswith("dbt:") and session.dbt_project_dir == str(root)
+            assert not session.source_connected() and not session.history and not app.runs.records
+            assert (root / "dbt_project.yml").read_bytes() == config and not (root / "target").exists()
+        restored = Session(data_dir=state)
+        assert restored.dbt_project_dir == str(root) and restored.setup_guide == "completed"
+        assert not restored.offer_setup_guide
 
     asyncio.run(scenario())
 
@@ -258,7 +332,7 @@ def test_palette_replay_rehearses_live_bindings_without_dispatching(tmp_path):
             guide = app.screen
             assert isinstance(guide, SetupGuide)
             # From the first choice of each step, move through the footer to Next.
-            for choices in (4, 5, 3):
+            for choices in (6, 5, 3):
                 await pilot.press(*(["down"] * choices), "enter")
             rehearsal = guide.query_one(KeyRehearsal)
             assert rehearsal.has_focus
@@ -277,20 +351,23 @@ def test_palette_replay_rehearses_live_bindings_without_dispatching(tmp_path):
     asyncio.run(scenario())
 
 
-@pytest.mark.parametrize("gesture", ["click", "ctrl+q"])
-def test_timed_first_launch_exits_without_skipping_setup(tmp_path, monkeypatch, gesture):
+@pytest.mark.parametrize(("gesture", "size"), [("click", (40, 16)), ("ctrl+q", (90, 26))])
+def test_timed_first_launch_exits_without_skipping_setup(tmp_path, monkeypatch, gesture, size):
     monkeypatch.setattr(PugSplash, "DURATION", 0.1)
     session = Session(data_dir=tmp_path)
     app = DataPugApp(session, show_opening=True)
 
     async def scenario():
-        async with app.run_test(size=(40, 16)) as pilot:
+        async with app.run_test(size=size) as pilot:
             async with asyncio.timeout(3):
                 while not isinstance(app.screen, SetupGuide):
                     await pilot.pause(0.02)
             await pilot.pause()
             guide = app.screen
-            assert guide.step == 0 and guide.query_one("#guide-postgres").has_focus
+            assert guide.welcome and guide.query_one("#guide-try").has_focus
+            last = guide.query_one("#guide-parquet")
+            assert app.get_widget_at(*last.region.center)[0] is last
+            assert 0 <= guide.query_one("#guide-nav").region.y - last.region.bottom <= 2
             button = guide.query_one("#guide-exit", Button)
             point = button.content_region.offset
             assert app.get_widget_at(*point)[0] is button
@@ -339,6 +416,13 @@ def test_compact_guide_keyboard_choices_and_back(tmp_path):
     async def scenario():
         async with app.run_test(size=(40, 16)) as pilot:
             guide = app.screen
+            trial = guide.query_one("#guide-try", Button)
+            assert trial.has_focus and str(trial.label) == "Try DataPug" and not guide.welcome
+            await pilot.press("enter")
+            assert isinstance(app.screen, DbtSetupScreen) and app.screen.example == "sqlite"
+            await pilot.press("escape", "down", "enter")
+            assert isinstance(app.screen, OpenDbtProject)
+            await pilot.press("escape", "down")
             assert guide.query_one("#guide-postgres").has_focus
             await pilot.press("down", "enter")
             assert app.screen.query_one("#source-backend", Select).value == "d1"
@@ -354,7 +438,7 @@ def test_compact_guide_keyboard_choices_and_back(tmp_path):
             await pilot.press("down", "enter")
             assert guide.step == 1 and guide.query_one("#guide-page-name").has_focus
             await pilot.press("down", "down", "down", "down", "enter")
-            assert guide.step == 0 and guide.query_one("#guide-postgres").has_focus
+            assert guide.step == 0 and trial.has_focus
 
     asyncio.run(scenario())
 
@@ -410,7 +494,7 @@ def test_compact_guide_keyboard_toggle_review_and_finish(tmp_path):
     async def scenario():
         async with app.run_test(size=(40, 16)) as pilot:
             guide = app.screen
-            for choices in (4, 5):
+            for choices in (6, 5):
                 await pilot.press(*(["down"] * choices), "enter")
             assert guide.query_one("#guide-dbt-enable").has_focus
             await pilot.press("down")

@@ -13,7 +13,7 @@ from datapug.tui.model_badges import WorkspaceModelBadges
 from datapug.tui.session import Session
 from tests.test_dbt_analysis import feedback_ready
 from tests.test_dbt_lineage import indexed, key
-from tests.test_lineage_canvas import CanvasApp, cached_graph
+from tests.test_lineage_canvas import CanvasApp, cached_graph, choose_view
 from tests.test_lineage_workspace import lineage_project
 from tests.test_native_tui import async_test
 
@@ -86,11 +86,11 @@ async def test_visual_filters_follow_live_badges_without_changing_execution_sele
         await pilot.pause()
         for name, expected in [('failed', failed), ('stale', stale), ('modified', changed),
                                ('impacted', impacted), ('ai', proposed)]:
-            assert await pilot.click('#lineage-filter-' + name)
+            await choose_view(app, pilot, 'filter-' + name)
             assert canvas.visible_keys == {expected} and canvas.focused_key == expected
             if name != 'ai':
-                assert await pilot.click('#lineage-filter-clear')
-        assert await pilot.click('#lineage-filter-failed')
+                await choose_view(app, pilot, 'filter-clear')
+        await choose_view(app, pilot, 'filter-failed')
         assert canvas.visible_keys == {proposed, failed}
         canvas.set_pending_files({})
         assert canvas.visible_keys == {failed}
@@ -132,10 +132,7 @@ async def test_drag_survives_restart_and_explicit_layout_reset(tmp_path):
                 assert moved != original
             elif step == 'reset':
                 assert box == moved
-                reset = canvas.query_one('#lineage-reset-layout')
-                reset.scroll_visible(animate=False)
-                await pilot.pause()
-                assert await pilot.click(reset)
+                await choose_view(app, pilot, 'reset-layout')
                 assert canvas.graph_layout.boxes[item] == original
             else:
                 assert box == original

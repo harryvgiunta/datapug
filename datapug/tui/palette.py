@@ -1107,6 +1107,9 @@ class EditorPane(Vertical):
         # The raw YAML editor accepts only local description completion actions.
         if self.is_mounted and self.app.focused is not self.editor:
             return False
+        if (action == "completion_toggle" and self.palette.session.completion_keys[action] == "escape"
+                and isinstance(self.editor, QueryTextArea) and self.editor.leave_proposal and not self.palette.is_open):
+            return False  # The visible proposal owns Esc, not the IntelliSense preference.
         if getattr(self.editor, "file_format", "sql") != "sql":
             if action not in DEFAULT_COMPLETION_KEYS or not self.palette.raw_dbt_yaml():
                 return False

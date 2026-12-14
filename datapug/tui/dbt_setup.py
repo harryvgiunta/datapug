@@ -1,4 +1,4 @@
-"""Create an empty dbt project or a preconfigured Pagila example."""
+"""Open a local checkout or create an empty dbt project or Pagila example."""
 from __future__ import annotations
 
 import asyncio
@@ -16,12 +16,14 @@ from textual.screen import ModalScreen
 from textual.widgets import Button, Checkbox, Input, Label, Select, Static
 
 from datapug.dbt import DbtError
+from datapug.dbt_run import discover_dbt_project
 from datapug.dbt_setup import TARGETS, plan_scaffold, setup_directory, write_scaffold
 from datapug.engine import DataSource
 from datapug.pagila_project import PAGILA_PROJECT, PAGILA_REPOSITORY, PagilaProject, load_pagila
 from datapug.sql import relation_name
 from .add_source import AddSourceModal
 from .connection import release_source
+from .query_toolbar import shortcut
 
 if TYPE_CHECKING:
     from .app import DataPugApp
@@ -34,6 +36,7 @@ class CreatedProject:
     example: bool
     offer_git: bool = False
     draft_exercise: str = ""
+    trial: bool = False
 
 
 @dataclass(frozen=True)
@@ -53,6 +56,80 @@ def _example_directory(folder: str) -> str:
     return f"~/{name}"
 
 
+class OpenDbtProject(ModalScreen[Path | None]):
+    """Use the same directory discovery and link restrictions as datapug <directory>."""
+
+    BINDINGS = [Binding("escape", "cancel", "Back")]
+    AUTO_FOCUS = "#dbt-project-dir"
+    DEFAULT_CSS = """
+    OpenDbtProject { align: center middle; background: $background; }
+    OpenDbtProject > Vertical { width: 68; max-width: 100%; height: auto; max-height: 100%;
+                                padding: 0 1; border: round $accent; background: $surface; }
+    OpenDbtProject VerticalScroll { height: auto; max-height: 1fr; scrollbar-size-vertical: 1; }
+    OpenDbtProject #dbt-message { height: auto; color: $text-warning; }
+    OpenDbtProject Horizontal { height: auto; margin-top: 1; }
+    """
+
+    def compose(self) -> ComposeResult:
+        with Vertical() as panel:
+            panel.border_title = "Open a dbt project"
+            with VerticalScroll(can_focus=False):
+                yield Static("Choose the directory containing dbt_project.yml or a subdirectory. "
+                             "Open files without connecting or running dbt.")
+                yield Input(placeholder="Local project directory", id="dbt-project-dir")
+                yield Static("", id="dbt-message", markup=False)
+            with Horizontal():
+                yield Button("Open", id="dbt-open", variant="primary", compact=True)
+                yield Button("Back", id="dbt-close", compact=True)
+
+    @on(Button.Pressed, "#dbt-open")
+    @on(Input.Submitted, "#dbt-project-dir")
+    def _open(self) -> None:
+        field = self.query_one("#dbt-project-dir", Input)
+        try:
+            root = discover_dbt_project(field.value.strip())
+        except (DbtError, OSError, ValueError) as exc:
+            message = self.query_one("#dbt-message", Static)
+            message.update(str(exc) if isinstance(exc, DbtError) else
+                           "Cannot access this directory. Check the path and permissions.")
+            field.focus()
+            self.call_after_refresh(message.scroll_visible)
+        else:
+            self.dismiss(root)
+
+    @on(Button.Pressed, "#dbt-close")
+    def action_cancel(self) -> None:
+        self.dismiss(None)
+
+
+class FirstQueryHint(Static):
+    """Keep the first query visible while typing, outside the editable, saved SQL."""
+
+    DEFAULT_CSS = """
+    FirstQueryHint { display: none; height: auto; background: $surface; color: $text-accent; }
+    """
+
+    def __init__(self) -> None:
+        super().__init__(id="first-query-hint", markup=False)
+        self._scratch_id = ""
+
+    def start(self, ide: DataPugApp) -> None:
+        self._scratch_id = ide._document_identity
+        self.update(f"Type this · {shortcut(ide, 'run_or_chat')} to run:\nselect count(*) as films from main.film")
+        self.display = True
+
+    def sync_page(self, page: str) -> None:
+        if self._scratch_id:
+            self.display = page == self._scratch_id
+
+    def previewed(self, page: str) -> None:
+        if self._scratch_id and page == self._scratch_id:
+            self._scratch_id = ""
+            self.display = False
+            self.notify("Browse Schema, open models/stg_film.sql in dbt → Files, or return to README.md "
+                        "to preview the package build.", title="Explore Pagila", timeout=12)
+
+
 class DbtSetupScreen(ModalScreen[CreatedProject | None]):
     BINDINGS = [Binding("escape", "cancel", "Close setup")]
     DEFAULT_CSS = """
@@ -68,13 +145,18 @@ class DbtSetupScreen(ModalScreen[CreatedProject | None]):
     #dbt-setup-message { color: $text-warning; }
     #dbt-setup-actions Button { width: auto; min-width: 0; padding: 0 1; }
     #dbt-setup-actions { height: auto; }
+    #dbt-setup.trial { width: 66; height: auto; max-height: 100%; }
+    #dbt-setup.trial #dbt-setup-questions { height: auto; max-height: 1fr; scrollbar-size-vertical: 1; }
+    #dbt-setup.trial #dbt-setup-actions { margin-top: 1; }
     """
 
-    def __init__(self, ide: DataPugApp, *, example: Literal["postgres", "sqlite"] | None = None) -> None:
+    def __init__(self, ide: DataPugApp, *, example: Literal["postgres", "sqlite"] | None = None,
+                 trial: bool = False) -> None:
         super().__init__()
         self.ide = ide
         self.session = ide.session
         self.example: Literal["postgres", "sqlite"] | None = example
+        self.trial = trial
         self._link = self._project_link(self.session.source) if example or self.session.source_connected() else None
         self._exercise = ""
         self._creating = False
@@ -82,15 +164,19 @@ class DbtSetupScreen(ModalScreen[CreatedProject | None]):
         self._written_home: str | None = None
 
     def compose(self) -> ComposeResult:
-        with Vertical(id="dbt-setup"):
+        with Vertical(id="dbt-setup") as panel:
             title = (f"Pagila · {'SQLite' if self.example == 'sqlite' else 'PostgreSQL'} dbt project" if self.example
                      else "New dbt project")
-            yield Static(title, id="dbt-setup-title")
+            if self.trial:
+                panel.add_class("trial")
+                panel.border_title = title
+            else:
+                yield Static(title, id="dbt-setup-title")
             yield from self._questions()
             yield Static("", id="dbt-setup-message", markup=False)
             with Horizontal(id="dbt-setup-actions"):
-                yield Button("Cancel", id="dbt-setup-cancel")
-                yield Button("Create", id="dbt-setup-create", variant="success")
+                yield Button("Esc Back" if self.trial else "Cancel", id="dbt-setup-cancel", compact=self.trial)
+                yield Button("Create", id="dbt-setup-create", variant="success", compact=self.trial)
 
     def _questions(self) -> ComposeResult:
         with VerticalScroll(id="dbt-setup-questions"):
@@ -98,14 +184,20 @@ class DbtSetupScreen(ModalScreen[CreatedProject | None]):
                 sqlite = self.example == "sqlite"
                 assert self._link is not None
                 source = "SQLite · private copy of Pagila" if sqlite else self._link.source.display
-                yield Static(f"Project: {PAGILA_PROJECT}\nSource: {source}", markup=False)
-                yield Static(f"Download {PAGILA_REPOSITORY} from GitHub, including its README and exercise.")
-                yield Static(self._create_info(), id="dbt-setup-create-info", markup=False)
-                yield Label("Project directory (empty or new, with an existing parent)")
+                if self.trial:
+                    yield Static("Create downloads Pagila from GitHub. Nothing runs automatically. "
+                                 "First query: uv may download Python and dbt-sqlite.",
+                                 id="dbt-setup-create-info", markup=False)
+                else:
+                    yield Static(f"Project: {PAGILA_PROJECT}\nSource: {source}", markup=False)
+                    yield Static(f"Download {PAGILA_REPOSITORY} from GitHub, including its README and exercise.")
+                    yield Static(self._create_info(), id="dbt-setup-create-info", markup=False)
+                yield Label("Project directory (empty or new)" if self.trial else
+                            "Project directory (empty or new, with an existing parent)")
                 folder = f"{PAGILA_PROJECT}_sqlite" if sqlite else PAGILA_PROJECT
-                yield Input(_example_directory(folder), id="dbt-setup-directory")
-                yield Checkbox("Set up local Git (confirm after creation)", compact=True, id="dbt-setup-git")
-                yield Checkbox("Open the AI exercise draft (nothing sent)", compact=True, id="dbt-setup-exercise")
+                yield Input(_example_directory(folder), id="dbt-setup-directory", compact=self.trial)
+                yield Checkbox("Set up local Git (ask later)", compact=True, id="dbt-setup-git")
+                yield Checkbox("Open AI exercise (draft only)", compact=True, id="dbt-setup-exercise")
             else:
                 yield Label("Which target should dbt use?")
                 yield Select(self._targets(), value=self._selection(), allow_blank=False, id="dbt-setup-target")
@@ -269,6 +361,7 @@ class DbtSetupScreen(ModalScreen[CreatedProject | None]):
                 source_id, home, example,
                 offer_git=example and self.query_one("#dbt-setup-git", Checkbox).value,
                 draft_exercise=self._exercise,
+                trial=self.trial,
             ))
         except (DbtError, OSError) as exc:
             if self.is_mounted and not self.ide._closing:
@@ -289,7 +382,10 @@ class DbtSetupScreen(ModalScreen[CreatedProject | None]):
     @on(Input.Submitted, "#dbt-setup-name")
     def _submit(self, event: Input.Submitted) -> None:
         event.stop()
-        if not self.example and event.input.id == "dbt-setup-directory":
+        if self.trial:
+            # Editing the path is not consent to download. Require activation of Create.
+            self.query_one("#dbt-setup-create", Button).focus()
+        elif not self.example and event.input.id == "dbt-setup-directory":
             self.query_one("#dbt-setup-name", Input).focus()
         else:
             self._create()

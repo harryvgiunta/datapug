@@ -8,7 +8,6 @@ from pathlib import PureWindowsPath
 from time import time
 from typing import TYPE_CHECKING, cast
 
-from rich.style import Style
 from rich.text import Text
 from textual import events, on
 from textual.app import ComposeResult
@@ -26,6 +25,14 @@ from datapug.run_history import RunNode, RunRecord
 
 if TYPE_CHECKING:
     from .app import DataPugApp
+
+
+def provider_label(ide: object) -> str:
+    session = getattr(ide, 'session', None)
+    if not session or not session.active_ai_provider:
+        return 'not configured'
+    name = session._ai_provider(session.active_ai_provider)['name']
+    return f'{name} · {session.ai_config.model}'
 
 
 def _location(node: RunNode) -> str:
@@ -93,7 +100,6 @@ class _Row(Option):
 class _Nodes(OptionList):
     """Identify the painted row, including trailing cells and wrapped diagnostics."""
 
-    FIX_STYLE = Style(bold=True, underline=True, meta={'run_fix': True})
     BINDINGS = [Binding('shift+f', 'request_fix', 'AI fix')]
 
     def __init__(
@@ -110,7 +116,6 @@ class _Nodes(OptionList):
         self._ctrl_activate = ctrl_activate
         self._inspect_problem = inspect_problem
         self._pressed_stamp: int | None = None
-        self._pressed_fix = False
 
     def action_select(self) -> None:
         row = self.highlighted_option
@@ -144,7 +149,6 @@ class _Nodes(OptionList):
     def on_mouse_down(self, event: events.MouseDown) -> None:
         row = self._hit(event)
         self._pressed_stamp = row.stamp if row else None
-        self._pressed_fix = bool(row and row.fixable and event.style.meta.get('run_fix'))
 
     def on_click(self, event: events.Click) -> None:
         # OptionList normally treats even an ordinary click as activation.
@@ -153,9 +157,7 @@ class _Nodes(OptionList):
         row = self._hit(event)
         if row is not None and row.stamp == self._pressed_stamp and event.button == 1:
             self.highlighted = self.get_option_index(row.node.unique_id)
-            if self._pressed_fix and row.fixable and event.style.meta.get('run_fix'):
-                self._fix(row.node)
-            elif event.ctrl:
+            if event.ctrl:
                 if self._ctrl_activate is not None:
                     self._ctrl_activate(row.node)
                 else:
@@ -187,7 +189,7 @@ class _Nodes(OptionList):
             if location and node.revision:
                 details.append('Ctrl+click or Enter to open')
         if row.fixable:
-            details.append('Click [FIX] or press Shift+F for AI fix')
+            details.append('Shift+F sends this failure to the active AI provider')
         tip = Content('\n'.join(details))
         if self.tooltip != tip:
             self.tooltip = tip
@@ -233,9 +235,22 @@ class RunsPanel(Vertical):
     RunsPanel #runs-error-scroll { height: auto; max-height: 5; scrollbar-size-vertical: 1; }
     RunsPanel #runs-error-text { height: auto; color: $text; }
     RunsPanel #runs-footer { dock: bottom; height: auto; background: $panel; }
-    RunsPanel #runs-fix-all { height: 1; width: 1fr; min-width: 1; padding: 0 1; border: none; display: none; }
-    RunsPanel #runs-actions { height: 1; background: $panel; }
-    RunsPanel #runs-actions Button { height: 1; width: 1fr; min-width: 1; padding: 0; border: none; }
+    RunsPanel #runs-footer Horizontal { height: auto; }
+    RunsPanel #runs-footer Button { height: 1; width: 1fr; min-width: 1; padding: 0; border: none; }
+    RunsPanel #runs-footer > Button { width: 100%; }
+    RunsPanel #runs-footer Static { height: 1; padding: 0 1; text-wrap: nowrap; text-overflow: ellipsis; color: $text-muted; }
+    RunsPanel #runs-footer #runs-evidence, RunsPanel #runs-footer #runs-provider {
+        height: auto; max-height: 3; text-wrap: wrap;
+    }
+    RunsPanel #runs-footer #runs-evidence { color: $text; }
+    RunsPanel #runs-footer #runs-read-note { text-align: center; }
+    RunsPanel.narrow #runs-footer Horizontal { layout: vertical; }
+    RunsPanel.narrow #runs-footer Horizontal Button { width: 100%; }
+    RunsPanel.short.problem #runs-startup, RunsPanel.short.problem #runs-metrics { display: none !important; }
+    RunsPanel.short #runs-error-detail { max-height: 5; }
+    RunsPanel.short #runs-messages { max-height: 1; }
+    RunsPanel.short #runs-messages.solo { max-height: 100%; }
+    RunsPanel.short #runs-error-scroll { max-height: 3; }
     RunsPanel > .runs--good { color: $success; }
     RunsPanel > .runs--bad { color: $error; }
     RunsPanel > .runs--warn { color: $warning; }
@@ -256,6 +271,9 @@ class RunsPanel(Vertical):
         self._config_pending = False
         self._error_node: RunNode | None = None
         self._error_raw = ''
+        self._more = False
+        self._running = False
+        self._provider_revision = None
 
     def compose(self) -> ComposeResult:
         with Vertical(id='runs-view'):
@@ -274,22 +292,46 @@ class RunsPanel(Vertical):
             with Vertical(id='runs-error-detail'):
                 with Horizontal(id='runs-error-header'):
                     yield Static('', id='runs-error-title', markup=False)
-                    yield Button('Query', id='runs-error-query', compact=True, tooltip='Open the SQL query this test ran')
                     yield Button('Copy', id='runs-error-copy', compact=True, tooltip='Copy error details')
                     yield Button('×', id='runs-error-close', compact=True, tooltip='Hide error details')
                 with VerticalScroll(id='runs-error-scroll'):
                     yield Static('', id='runs-error-text', markup=False)
             with Vertical(id='runs-footer'):
-                yield Button('FIX ALL FAILURES', id='runs-fix-all', variant='error', compact=True,
-                             tooltip='Ask AI to fix all failures in this run')
+                yield Static('', id='runs-evidence', markup=False)
+                yield Button('Return to evidence', id='runs-return', compact=True, variant='primary',
+                             tooltip='Review the captured rows and counts without reading again')
+                yield Button('Review fresh build…', id='runs-verify', compact=True,
+                             tooltip='Verify the saved model and this test on the same target. Review first; no automatic run.')
+                yield Button('Investigate failing keys', id='runs-investigate', compact=True, variant='primary',
+                             tooltip='Choose evidence first. Opening this report does not query the database.')
+                yield Static('No database read yet', id='runs-read-note')
+                with Horizontal(id='runs-links'):
+                    yield Button('Definition', id='runs-definition', compact=True, tooltip='Enter · open verified source')
+                    yield Button('Executed SQL', id='runs-error-query', compact=True,
+                                 tooltip='Ctrl+click · open this test’s SQL in a tab without executing it')
                 with Horizontal(id='runs-actions'):
-                    yield Button('Custom…', id='runs-selection', compact=True, tooltip='Configure a dbt selection')
                     yield Button('Cancel', id='runs-cancel', compact=True, tooltip='Cancel the active dbt run')
                     yield Button('Rerun', id='runs-rerun', compact=True, tooltip='Repeat this invocation')
-                    yield Button('Investigate', id='runs-investigate', compact=True, tooltip='Inspect this failed test')
+                    yield Button('Ask AI', id='runs-ask', compact=True)
+                    yield Button('More…', id='runs-more', compact=True)
+                yield Static('', id='runs-provider', markup=False)
+                with Horizontal(id='runs-tools'):
+                    yield Button('Custom…', id='runs-selection', compact=True, tooltip='Configure a dbt selection')
                     yield Button('Context / Log…', id='runs-revalidate', compact=True,
-                                 tooltip='Inspect changes since this run, view local dbt.log, or revalidate investigation')
+                                 tooltip='Inspect changes, view local dbt.log, or revalidate historical evidence')
+                yield Button('Ask AI: all failures', id='runs-fix-all', compact=True)
         yield Vertical(id='runs-config')
+
+    def on_resize(self, event: events.Resize) -> None:
+        self.set_class(event.size.width < 24, 'narrow')
+        self.set_class(event.size.height < 24, 'short')
+        self.query_one('#runs-investigate', Button).label = 'Investigate' if event.size.width < 24 else 'Investigate failing keys'
+        self.query_one('#runs-fix-all', Button).label = 'Ask AI: all' if event.size.width < 21 else 'Ask AI: all failures'
+        self.query_one('#runs-revalidate', Button).label = 'Context…' if event.size.width < 30 else 'Context / Log…'
+
+    def on_show(self) -> None:
+        if self.is_mounted:
+            self._controls()
 
     def on_mount(self) -> None:
         self.query_one('#runs-history SelectCurrent').mount(Static('Run:', id='runs-history-caption'), before=0)
@@ -308,7 +350,7 @@ class RunsPanel(Vertical):
 
     def select_run_node(self, run_id: str, node_id: str) -> bool:
         """Select a specific run and highlight one node inside it."""
-        if run_id not in self._records:
+        if run_id not in self._records or node_id not in self._records[run_id].nodes:
             return False
         self._selected = run_id
         if self.is_mounted:
@@ -326,7 +368,7 @@ class RunsPanel(Vertical):
 
     def _draw_history(self) -> None:
         picker = self.query_one('#runs-history', Select)
-        entries = tuple((' · '.join(filter(None, (_when(r), r.label, PureWindowsPath(r.file).name))), r.id)
+        entries = tuple((' · '.join(filter(None, (r.label, PureWindowsPath(r.file).name, _when(r)))), r.id)
                         for r in self._records.values())
         with picker.prevent(Select.Changed):
             if entries != self._history_entries:
@@ -371,12 +413,13 @@ class RunsPanel(Vertical):
         can_fix_all = getattr(self.ide.runs, 'can_fix_all', None)
         return bool(key and callable(can_fix_all) and can_fix_all(key))
 
-    def _prompt(self, node: RunNode, *, fixable: bool = False) -> Text:
-        text = Text.assemble(self._status(node.status), ' ', ('[FIX]', _Nodes.FIX_STYLE)) if fixable else self._status(node.status)
+    def _prompt(self, node: RunNode) -> Text:
+        text = self._status(node.status)
         text.append('  ' + _name(node.unique_id))
-        if node.status != 'running':
+        if not _is_problem_node(node) and (node.rows_affected is not None or node.execution_time is not None):
             text.append('\n  ' + _node_stats(node), style='dim')
-        if node.reason:
+        # The selected problem has one description, not another copy in every list row.
+        if node.reason and not _is_problem_node(node):
             detail = ' '.join(node.reason.split())
             text.append('\n  ' + (detail if len(detail) <= 160 else detail[:159] + '…'), style='dim')
         return text
@@ -385,7 +428,7 @@ class RunsPanel(Vertical):
         try:
             row = listing.get_option(node.unique_id)
         except OptionDoesNotExist:
-            listing.add_option(_Row(node, self._prompt(node, fixable=fixable), fixable=fixable))
+            listing.add_option(_Row(node, self._prompt(node), fixable=fixable))
             if listing.highlighted is None:
                 listing.highlighted = 0
         else:
@@ -393,7 +436,7 @@ class RunsPanel(Vertical):
                 row.node = node
                 row.fixable = fixable
                 row.stamp = next(_Row.stamps)
-                listing.replace_option_prompt(node.unique_id, self._prompt(node, fixable=fixable))
+                listing.replace_option_prompt(node.unique_id, self._prompt(node))
                 listing.tooltip = None
 
     def _run_metrics(self, record: RunRecord) -> None:
@@ -416,6 +459,7 @@ class RunsPanel(Vertical):
         changed = self._shown != self._selected
         self._shown = self._selected
         if changed:
+            self._more = False
             listing.clear_options()
             listing.tooltip = None
             self._hide_error_detail()
@@ -437,9 +481,7 @@ class RunsPanel(Vertical):
             summary.update(text)
             if changed:
                 listing.add_options(
-                    _Row(n, self._prompt(n, fixable=fixable), fixable=fixable)
-                    for n in record.nodes.values()
-                    for fixable in (self._can_fix_node(record, n),)
+                    _Row(n, self._prompt(n), fixable=self._can_fix_node(record, n)) for n in record.nodes.values()
                 )
                 if listing.option_count:
                     listing.highlighted = 0
@@ -449,6 +491,14 @@ class RunsPanel(Vertical):
                         listing.remove_option(row.id)
                 for node in record.nodes.values():
                     self._upsert(listing, node, fixable=self._can_fix_node(record, node))
+            if record.status != 'running' and (changed or (self._running and not listing.has_focus and not listing.highlighted)):
+                # Prefer a failed test, but don't steal a user's live selection on progress updates.
+                first = next((n for n in record.nodes.values() if _is_failed_test(n)), None)
+                if first is None:
+                    first = next((n for n in record.nodes.values() if is_failed_node_status(n.status)), None)
+                if first is not None:
+                    listing.highlighted = listing.get_option_index(first.unique_id)
+        self._running = bool(record and record.status == 'running')
         self._messages(record)
         if changed:
             self.query_one('#runs-messages', VerticalScroll).scroll_home(animate=False)
@@ -488,26 +538,96 @@ class RunsPanel(Vertical):
             self._messages(record)
         self._output_layout()
 
+    def _selection(self) -> tuple[str, RunNode] | None:
+        if self._config is not None or self._selected is None or not self.is_mounted:
+            return None
+        row = self.query_one('#runs-nodes', _Nodes).highlighted_option
+        record = self._records.get(self._selected)
+        if isinstance(row, _Row) and record and record.nodes.get(row.node.unique_id) == row.node:
+            return record.id, row.node
+        return None
+
+    def investigation_unavailable(self) -> str:
+        """Palette availability is local only. Never select another node as a fallback."""
+        selected = self._selection()
+        if not selected or not _is_failed_test(selected[1]) or not selected[1].unique_id.startswith('test.'):
+            return 'Requires an eligible failed test in Runs and a verified matching PostgreSQL connection.'
+        return self.ide.runs.investigation_unavailable(selected[0], selected[1].unique_id)
+
+    def investigate_selected(self) -> bool:
+        if reason := self.investigation_unavailable():
+            self.ide._set_status(reason)
+            return False
+        selected = self._selection()
+        if not selected:
+            return False
+        self.ide._investigate_run_node(selected[0], selected[1].unique_id)
+        return True
+
     def action_rerun(self) -> None:
-        if self._config is None and self._selected and self.ide.runs.can_repeat(self._selected):
+        if self._config is not None or not self._selected:
+            return
+        selected = self._selection()
+        if selected and self.query_one('#runs-verify').display:
+            self.ide.runs.review_verification(selected[0], selected[1].unique_id)
+        elif self.ide.runs.can_repeat(self._selected):
             self.ide._rerun_dbt(self._selected)
 
     def _controls(self) -> None:
         runs = self.ide.runs
         key = self._selected
         row = self.query_one('#runs-nodes', _Nodes).highlighted_option
-        self.query_one('#runs-fix-all', Button).display = self._can_fix_all(key)
+        node = row.node if isinstance(row, _Row) else None
+        if self._error_node is not None and self._error_node != node:
+            self._hide_error_detail()
+        record = self._records.get(key or '')
+        self.set_class(bool(record and record.status != 'running' and node and _is_problem_node(node)), 'problem')
+        ask = bool(node and self._can_fix_node(record, node))
+        bulk = self._can_fix_all(key)
+        investigate = bool(key and node and runs.can_investigate(key, node.unique_id))
+        has_capture = getattr(runs, 'has_capture', None)
+        saved = bool(key and node and has_capture and has_capture(key, node.unique_id))
+        more = self._more and bulk
+        self.query_one('#runs-return').display = saved
+        self.query_one('#runs-verify').display = saved
+        self.query_one('#runs-verify').disabled = runs.busy
+        self.query_one('#runs-investigate').display = investigate and (not saved or more or not bulk)
+        self.query_one('#runs-read-note').display = investigate and not saved
+        self.query_one('#runs-definition').display = bool(node and _location(node) and node.revision)
+        self.query_one('#runs-error-query').display = bool(node and _is_failed_test(node)
+                                                          and callable(getattr(self.ide, '_open_failed_test_query', None)))
+        evidence = self.query_one('#runs-evidence', Static)
+        description = ''
+        if key and node and _is_problem_node(node) and self._error_node is None:
+            description = self._failure_text(key, node)
+        evidence.display = bool(description)
+        evidence.update(description)
+        evidence.tooltip = Content(description) if description else None
+        self.query_one('#runs-ask').display = ask
+        self.query_one('#runs-more').display = bulk
+        self.query_one('#runs-more', Button).label = 'Less' if more else 'More…'
+        self.query_one('#runs-fix-all').display = more
+        provider = self.query_one('#runs-provider', Static)
+        provider.display = ask or more
+        if provider.display:
+            label = provider_label(self.ide)
+            self._provider_revision = getattr(getattr(self.ide, 'session', None), 'ai_provider_revision', None)
+            provider.update('AI: ' + label)
+            provider.tooltip = Content(label)
+            self.query_one('#runs-ask').tooltip = Content('Send the selected failure to ' + label + ' · Shift+F')
+            self.query_one('#runs-fix-all').tooltip = Content('Send all failures in this run to ' + label)
         self.query_one('#runs-selection', Button).disabled = not runs.available or runs.busy
+        self.query_one('#runs-selection').display = more or not bulk or not (ask or investigate)
         self.query_one('#runs-cancel', Button).display = bool(key and runs.can_cancel(key))
-        self.query_one('#runs-rerun', Button).display = bool(key and runs.can_repeat(key))
-        self.query_one('#runs-investigate', Button).display = bool(
-            key and row and row.id and runs.can_investigate(key, row.id))
+        self.query_one('#runs-rerun', Button).display = bool(key and not saved and runs.can_repeat(key))
         can_reval = getattr(runs, 'can_revalidate', None)
-        self.query_one('#runs-revalidate', Button).display = bool(key and callable(can_reval) and can_reval(key))
+        self.query_one('#runs-revalidate').display = bool(key and callable(can_reval) and can_reval(key)
+                                                        and (more or not investigate or not bulk))
 
     @on(OptionList.OptionHighlighted, '#runs-nodes')
     def _highlight(self, event: OptionList.OptionHighlighted) -> None:
         event.stop()
+        self._more = False
         self._controls()
 
     def _activate(self, node: RunNode) -> None:
@@ -539,17 +659,24 @@ class RunsPanel(Vertical):
         *,
         warn: bool = False,
         node: RunNode | None = None,
-        show_query: bool = False,
     ) -> None:
         box = self.query_one('#runs-error-detail', Vertical)
         box.set_class(warn, 'warn-detail')
         self.query_one('#runs-error-title', Static).update(title)
         self.query_one('#runs-error-text', Static).update(body)
-        self.query_one('#runs-error-query', Button).display = show_query
         self._error_node = node
         self._error_raw = body
         box.display = True
         self.query_one('#runs-error-scroll', VerticalScroll).scroll_home(animate=False)
+
+    def _failure_text(self, key: str, node: RunNode, raw: str = '') -> str:
+        describe = getattr(self.ide.runs, 'failure_description', None)
+        rule = describe(key, node.unique_id) if describe else ''
+        reason = node.reason.removesuffix(' Review the test definition and affected data.')
+        detail = raw if raw.strip() not in (node.reason.strip(), rule.strip()) else ''
+        location = _location(node)
+        lines = [detail, rule or ('' if detail else reason), location if location not in detail else '']
+        return '\n'.join(filter(None, lines)) or 'No further detail reported.'
 
     def _inspect_problem(self, node: RunNode) -> None:
         record = self._records.get(self._selected or '')
@@ -558,26 +685,14 @@ class RunsPanel(Vertical):
             return
         getter = getattr(self.ide.runs, 'node_error_detail', None)
         raw = str(getter(record.id, node.unique_id) or '') if callable(getter) else node.reason
-        lines: list[str] = []
-        if location := _location(node):
-            lines.append(f'Location: {location}')
-        if raw:
-            lines.append(raw)
-        if node.reason and node.reason.strip() != (raw or '').strip():
-            lines.append(f'Summary: {node.reason}')
-        if not lines:
-            lines.append(f'{node.status.capitalize()}: {node.unique_id}')
-        failed_test = _is_failed_test(node)
-        if failed_test:
-            lines.append('Ctrl+click to open executed test query · Enter to open definition')
         warn = node.status.casefold() in {'warn', 'warning'}
         self._show_error_detail(
-            f'{node.status.capitalize()} · {_name(node.unique_id)}',
-            '\n'.join(lines),
+            'Warning' if warn else 'Details',
+            self._failure_text(record.id, node, raw),
             warn=warn,
             node=node,
-            show_query=failed_test and callable(getattr(self.ide, '_open_failed_test_query', None)),
         )
+        self.query_one('#runs-evidence').display = False
 
     @on(events.Click, '#runs-message-text')
     @on(events.Click, '#runs-messages')
@@ -593,12 +708,13 @@ class RunsPanel(Vertical):
         )
         if detail and (record.status == 'failed' or record.exit_code not in (None, 0)):
             event.stop()
-            self._show_error_detail(f'Run error · {record.label}', detail, warn=False, node=None, show_query=False)
+            self._show_error_detail(f'Run error · {record.label}', detail)
 
     @on(Button.Pressed, '#runs-error-close')
     def _close_error_detail(self, event: Button.Pressed) -> None:
         event.stop()
         self._hide_error_detail()
+        self._controls()
 
     @on(Button.Pressed, '#runs-error-copy')
     def _copy_error_detail(self, event: Button.Pressed) -> None:
@@ -609,18 +725,16 @@ class RunsPanel(Vertical):
             if callable(set_status):
                 set_status('Copied dbt run error to clipboard.')
 
-    @on(Button.Pressed, '#runs-error-query')
-    def _open_error_query(self, event: Button.Pressed) -> None:
-        event.stop()
-        record = self._records.get(self._selected or '')
-        if record is not None and self._error_node is not None:
-            open_query = getattr(self.ide, '_open_failed_test_query', None)
-            if callable(open_query):
-                open_query(record, self._error_node)
+    def _provider_current(self) -> bool:
+        if self._provider_revision == getattr(getattr(self.ide, 'session', None), 'ai_provider_revision', None):
+            return True
+        self._controls()
+        self.app.notify('AI provider changed. Review the destination and choose Ask AI again. Nothing sent.')
+        return False
 
     def _fix_node(self, node: RunNode) -> None:
         record = self._records.get(self._selected or '')
-        if record and record.nodes.get(node.unique_id) == node and self._can_fix_node(record, node):
+        if record and record.nodes.get(node.unique_id) == node and self._can_fix_node(record, node) and self._provider_current():
             self.ide._fix_run_node(record.id, node.unique_id)
 
     @on(Button.Pressed, '#runs-footer Button')
@@ -628,21 +742,34 @@ class RunsPanel(Vertical):
         event.stop()
         key = self._selected
         runs = self.ide.runs
+        row = self.query_one('#runs-nodes', _Nodes).highlighted_option
+        node = row.node if isinstance(row, _Row) else None
         match event.button.id:
-            case 'runs-fix-all' if key and self._can_fix_all(key):
+            case 'runs-more':
+                self._more = not self._more
+                self._controls()
+            case 'runs-return' if key and node:
+                runs.return_to_evidence(key, node.unique_id)
+            case 'runs-verify' if key and node and not runs.busy:
+                runs.review_verification(key, node.unique_id)
+            case 'runs-definition' if node:
+                self._activate(node)
+            case 'runs-error-query' if node and _is_failed_test(node):
+                self._ctrl_activate(node)
+            case 'runs-ask' if node:
+                self._fix_node(node)
+            case 'runs-fix-all' if key and self._more and self._can_fix_all(key) and self._provider_current():
                 self.ide._fix_run_failures(key)
             case 'runs-selection' if runs.available and not runs.busy:
                 self.ide.action_dbt_selection()
             case 'runs-cancel' if key and runs.can_cancel(key):
                 self.ide.action_cancel_dbt_run()
-            case 'runs-rerun' if key and runs.can_repeat(key):
-                self.ide._rerun_dbt(key)
+            case 'runs-rerun':
+                self.action_rerun()
             case 'runs-investigate' if key:
-                row = self.query_one('#runs-nodes', _Nodes).highlighted_option
                 if row and row.id and runs.can_investigate(key, row.id):
                     self.ide._investigate_run_node(key, row.id)
             case 'runs-revalidate' if key and runs.can_revalidate(key):
-                row = self.query_one('#runs-nodes', _Nodes).highlighted_option
                 runs.open_revalidation(key, node_id=str(row.id) if (row and row.id) else "")
 
     def configuring(self, widget: Widget) -> bool:

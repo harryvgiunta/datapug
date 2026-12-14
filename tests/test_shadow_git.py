@@ -9,7 +9,7 @@ import subprocess
 import pytest
 
 from datapug.diff_state import DiffMode, DiffStateManager, file_diff_to_inline_changes
-from datapug.shadow_git import AI_BASE_REF, ShadowGit, ShadowGitError, initialize_git_repository
+from datapug.shadow_git import AI_BASE_REF, ExternalEditConflict, ShadowGit, ShadowGitError, initialize_git_repository
 
 
 def _run_git(cwd: Path, *args: str) -> str:
@@ -123,6 +123,10 @@ def test_accept_yaml_entry_inside_one_hunk_and_revert_the_rest(tmp_path, new_fil
     with pytest.raises(ShadowGitError):
         state.accept_file(path, reviewed=remaining, entry=('source', 'raw', 't1'))
     assert state.shadow.show_ref_file(AI_BASE_REF, path) == header + t2
+    with pytest.raises(ExternalEditConflict):
+        state.revert_all()
+    assert (repo / path).read_bytes() == target + b'# external edit\r\n'
+    assert state.is_locked(path) and state.shadow.show_ref_file(AI_BASE_REF, path) == header + t2
     (repo / path).write_bytes(target)
     state.revert_all()
     assert (repo / path).read_bytes() == (header + t2).encode()
@@ -267,9 +271,116 @@ def test_external_disk_edit_during_ai_review_warns_and_rediffs(tmp_path):
     assert "model.sql" in changed
     assert changed["model.sql"].externally_modified
     assert "model.sql" in state.external_warnings
-    # Re-diffed cleanly against refs/ide/ai-base so revert still restores original!
-    state.revert_file("model.sql")
+    with pytest.raises(ExternalEditConflict) as conflict:
+        state.revert_file('model.sql')
+    assert state.is_locked('model.sql') and 'formatted externally' in f.read_text(encoding='utf-8')
+    state.revert_file('model.sql', confirmation=conflict.value.confirmation)
     assert f.read_text(encoding="utf-8") == "select 1\n"
+
+
+def test_revert_all_preflights_added_and_recreated_files_and_rechecks_confirmation(tmp_path):
+    home = tmp_path / 'plain'
+    home.mkdir()
+    paths = ['a.sql', 'new.sql', 'old.sql']
+    first, new, old = (home / name for name in paths)
+    first.write_bytes(b'select 1\n')
+    old.write_bytes(b'select 0\n')
+    state = DiffStateManager(home, cache_dir=tmp_path / 'cache')
+    base = state.begin_ai_turn(paths)
+    first.write_bytes(b'select 2\n')
+    new.write_bytes(b'select 3\n')
+    old.unlink()
+    state.finish_ai_turn(paths)
+    new.write_bytes(b'select 4\n')
+    old.write_bytes(b'select 5\n')
+    with pytest.raises(ExternalEditConflict) as blocked:
+        state.revert_all()  # No refresh before the destructive operation.
+    plan = blocked.value.confirmation
+    assert plan.conflicts == ('new.sql', 'old.sql')
+    assert first.read_bytes() == b'select 2\n' and new.read_bytes() == b'select 4\n'
+    assert old.read_bytes() == b'select 5\n' and state.locked_ai_paths() == set(paths)
+    assert state.shadow.ai_base_commit() == base
+    with pytest.raises(ShadowGitError):
+        state.revert_file('new.sql', confirmation=plan)
+    new.write_bytes(b'select 6\n')
+    with pytest.raises(ShadowGitError):
+        state.revert_all(confirmation=plan)
+    assert first.read_bytes() == b'select 2\n' and new.read_bytes() == b'select 6\n'
+    assert state.mode == DiffMode.AI_REVIEW and state.shadow.tracked_ai_paths() == tuple(paths)
+    with pytest.raises(ExternalEditConflict) as updated:
+        state.revert_all()
+    change = state.revert_all(confirmation=updated.value.confirmation)
+    assert change.reloaded_paths == tuple(paths) and not state.locked_ai_paths()
+    assert first.read_bytes() == b'select 1\n' and not new.exists() and old.read_bytes() == b'select 0\n'
+
+
+def test_confirming_one_hunk_does_not_authorize_other_external_edits(tmp_path):
+    repo = _init_repo(tmp_path / 'repo')
+    path = repo / 'orders.sql'
+    middle = b'-- spacer\n' * 12
+    path.write_bytes(b'select 1\n' + middle + b'-- original\n')
+    state = DiffStateManager(repo, cache_dir=tmp_path / 'cache')
+    state.begin_ai_turn([path.name])
+    path.write_bytes(b'select 2\n' + middle + b'-- original\n')
+    state.finish_ai_turn([path.name])
+    path.write_bytes(b'select 2\n' + middle + b'-- manual\n')
+    with pytest.raises(ExternalEditConflict) as blocked:
+        state.revert_hunk(path.name, 0)
+    with pytest.raises(ShadowGitError):
+        state.revert_hunk(path.name, 1, confirmation=blocked.value.confirmation)
+    state.revert_hunk(path.name, 0, confirmation=blocked.value.confirmation)
+    assert path.read_bytes() == b'select 1\n' + middle + b'-- manual\n'
+    assert state.is_locked(path.name) and path.name in state.external_warnings
+    with pytest.raises(ExternalEditConflict):
+        state.revert_all()
+    assert path.read_bytes().endswith(b'-- manual\n')
+
+
+def test_revert_all_preserves_intervening_save_and_rolls_back_earlier_file(tmp_path, monkeypatch):
+    repo = _init_repo(tmp_path / 'repo')
+    paths = ['a.sql', 'b.sql']
+    first, last = (repo / name for name in paths)
+    for target in (first, last):
+        target.write_bytes(b'select 1\n')
+    state = DiffStateManager(repo, cache_dir=tmp_path / 'cache')
+    base = state.begin_ai_turn(paths)
+    for target in (first, last):
+        target.write_bytes(b'select 2\n')
+    state.finish_ai_turn(paths)
+    rename = Path.rename
+
+    def race(source, destination):
+        if source == last:
+            last.write_bytes(b'select 3\n')
+        return rename(source, destination)
+
+    monkeypatch.setattr(Path, 'rename', race)
+    with pytest.raises(ShadowGitError):
+        state.revert_all()
+    assert first.read_bytes() == b'select 2\n' and last.read_bytes() == b'select 3\n'
+    assert state.shadow.ai_base_commit() == base and state.shadow.tracked_ai_paths() == tuple(paths)
+    assert state.mode == DiffMode.AI_REVIEW and state.locked_ai_paths() == set(paths)
+
+
+def test_follow_up_and_restart_do_not_hide_an_external_save(tmp_path):
+    repo = _init_repo(tmp_path / 'repo')
+    cache = tmp_path / 'cache'
+    path = repo / 'orders.sql'
+    path.write_bytes(b'select 1\n')
+    state = DiffStateManager(repo, cache_dir=cache)
+    state.begin_ai_turn([path.name])
+    path.write_bytes(b'select 2\n')
+    state.finish_ai_turn([path.name])
+    path.write_bytes(b'select 2\n-- manual\n')
+    state.begin_ai_turn([path.name])
+    path.write_bytes(b'select 3\n-- manual\n')
+    state.finish_ai_turn([path.name])
+
+    restarted = DiffStateManager(repo, cache_dir=cache)
+    restarted.resume_orphaned_review()
+    with pytest.raises(ExternalEditConflict):
+        restarted.revert_all()
+    assert restarted.is_locked(path.name) and path.read_bytes() == b'select 3\n-- manual\n'
 
 
 @pytest.mark.parametrize("real_git", [True, False], ids=["nested-git", "shadow"])

@@ -470,7 +470,9 @@ async def test_project_links_only_after_choice_and_restores_independent_drafts(t
     async with app.run_test(size=(145, 52)) as pilot:
         await settle(app, pilot)
         assert session.source_key() == project_key and not connects
-        assert "analytics / prod · database warehouse · schema reports" in str(app.query_one("#dbt-destination").content)
+        target = app.query_one("#dbt-destination")
+        assert "analytics / prod" in target.render_line(0).text
+        assert "analytics / prod · database warehouse · schema reports" in str(target.tooltip)
         app.editor.load_text("select 'project draft'")
         await choose_project_database(app, pilot)
         await pilot.press("escape")
@@ -562,7 +564,17 @@ async def test_independent_protections_block_dispatch_and_follow_target_override
         assert await pilot.click("#dest-save")
         await pilot.pause()
         native = app.query_one("#native-destination", Static)
-        assert native.display and "PROTECTED" in str(native.content) and "READ ONLY" in str(native.content)
+        assert "READ ONLY" not in str(native.content) and "TX idle" not in str(native.content)
+        resting = "\n".join(row.text for row in app.screen._compositor.render_strips())
+        assert "native_dev / workspace" in resting and "analytics / prod" in resting
+        assert "TX idle" not in resting and "READ ONLY" not in resting and "saved-postgres:" not in resting
+        con.info.transaction_status = TransactionStatus.INERROR
+        app._show_destinations()
+        await pilot.pause()
+        assert "TX FAILED · ROLLBACK" in "\n".join(row.text for row in app.screen._compositor.render_strips())
+        con.info.transaction_status = TransactionStatus.IDLE
+        app._show_destinations()
+        assert "PROTECTED READ ONLY" in str(app.query_one("#run-query").tooltip)
         assert app.query_one(RunSplitButton).selection == "sql"
         assert "PROTECTED" not in str(app.query_one("#dbt-destination").content)
         app.editor.load_text("delete from orders")
@@ -591,10 +603,13 @@ async def test_independent_protections_block_dispatch_and_follow_target_override
         app.screen.query_one("#dbt-target-override", Input).value = "dev"
         assert await pilot.click("#dbt-open")
         await settle(app, pilot)
-        desc = str(app.query_one("#dbt-destination").content)
+        dest = app.query_one("#dbt-destination")
+        assert "analytics / dev" in dest.render_line(0).text
+        desc = str(dest.tooltip)
         assert "analytics / dev · database scratch · schema unknown" in desc
         assert "PROTECTED" not in desc and "PRIVATE_SCHEMA" not in desc and "private.dev" not in desc
         assert "native_dev" in str(app.query_one("#native-destination").content)
+        assert "native_dev / workspace" in "".join(s.text for s in app.screen._compositor.render_strips())
         await select_model_command(app, pilot, "run")
         await settle(app, pilot)
         plan, = dispatches

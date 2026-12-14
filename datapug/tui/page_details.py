@@ -33,6 +33,16 @@ def page_title(page: dict) -> str:
                                  "Untitled query")
 
 
+class FileTabPath(Static):
+    """Show the basename before giving scarce tab space to a directory."""
+
+    def render(self):
+        path = str(self.content)
+        if self.size.width and Content(path).cell_length > self.size.width:
+            return Content.styled(path.rsplit("/", 1)[-1], "bold")
+        return super().render()
+
+
 class CurrentPageTab(Horizontal):
     def on_click(self, event: events.Click) -> None:
         if event.button == 1:
@@ -165,7 +175,7 @@ class DocumentView(Horizontal):
     DEFAULT_CSS = """
     DocumentView { width: auto; height: 1; margin-right: 1; }
     DocumentView > Static { width: auto; height: 1; margin-right: 1; color: $text-muted; }
-    DocumentView > Button { width: 5; min-width: 0; height: 1; padding: 0; }
+    DocumentView > Button { width: 5; min-width: 0; height: 1; padding: 0; line-pad: initial; }
     """
     BINDINGS = [
         Binding("left", "focus_segment(0)", "Focus first view", show=False),
@@ -192,6 +202,9 @@ class DocumentView(Horizontal):
             for name, button in self._views.items():
                 button.display = name in self._pair
                 button.set_class(name == view, "selected")
+                if name in {"sql", "dbt"}:
+                    label = "SQL" if name == "sql" else "dbt"
+                    button.label = f"›{label}" if name == view else label
 
     def action_focus_segment(self, index: int) -> None:
         self._views[self._pair[index]].focus()
@@ -227,7 +240,7 @@ class GitDiffToggle(Horizontal):
             Button("On", name="on", id="git-diff-on", compact=True, tooltip=on_tooltip),
             Button("Off", name="off", id="git-diff-off", compact=True, tooltip=off_tooltip),
         )
-        super().__init__(Static("Diff"), *self._buttons, id="git-diff-controls")
+        super().__init__(Static("Git diffs"), *self._buttons, id="git-diff-controls")
         self._enabled: bool | None = None
         self.sync(True)
 
@@ -352,14 +365,6 @@ class PageDetails(Vertical):
         busy = bg_busy or fg_busy
         self.query_one("#page-details-generate", Button).disabled = busy
         self.query_one("#page-details-cancel", Button).display = busy
-        try:
-            toolbar_btn = self.ide.query_one("#page-doc-ai", Button)
-        except Exception:
-            return
-        toolbar_btn.disabled = busy
-        label = "AI…" if busy else "AI Doc"
-        if str(toolbar_btn.label) != label:
-            toolbar_btn.label = label
 
     def _fill(self, title: str, description: str) -> None:
         with self.prevent(Input.Changed, TextArea.Changed):

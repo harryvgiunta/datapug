@@ -1,4 +1,4 @@
-"""A skippable walkthrough of the native workspace; navigation never applies settings."""
+"""First-run choices and a skippable walkthrough; navigation never applies settings."""
 from __future__ import annotations
 
 from pathlib import Path
@@ -31,11 +31,14 @@ _GUIDE_COMMANDS = [
 
 
 # All actions open the same controls used by the IDE. The guide owns no draft.
+_CONNECTIONS = (
+    ("postgres", "Connect PostgreSQL"), ("d1", "Connect Cloudflare D1"),
+    ("parquet", "Open local Parquet"),
+)
 _STEPS = (
     ("Data source", (
         ("existing-source", "Use existing data source"),
-        ("postgres", "Connect PostgreSQL"), ("d1", "Connect Cloudflare D1"),
-        ("parquet", "Open local Parquet"),
+        *_CONNECTIONS,
         ("example", "Choose example project"),
     )),
     ("Workspace", (("page-name", "Name current query page"), ("rows", "Result page size"),
@@ -130,7 +133,7 @@ class ExampleProject(ModalScreen[tuple[Literal["postgres", "sqlite"], bool] | No
 
 
 class SetupGuide(ModalScreen[str]):
-    """Six optional steps over the running IDE's state."""
+    """Offer direct workspace entry on first launch, or walk through six optional steps."""
 
     BINDINGS = [*_MENU_ARROWS, *_GUIDE_COMMANDS]
     DEFAULT_CSS = """
@@ -139,6 +142,9 @@ class SetupGuide(ModalScreen[str]):
         width: 88; max-width: 100%; height: 25; max-height: 100%;
         border: solid $border-blurred; background: $background; color: $foreground;
     }
+    SetupGuide.welcome #guide-panel { width: 64; height: 20; }
+    SetupGuide.welcome.compact #guide-panel { height: 14; }
+    SetupGuide.welcome #guide-parquet { margin-bottom: 0; }
     SetupGuide #guide-heading, SetupGuide #guide-nav {
         height: auto; padding: 0 1; background: $panel;
     }
@@ -158,6 +164,9 @@ class SetupGuide(ModalScreen[str]):
         width: 100%; min-width: 0; padding: 0 1; margin-bottom: 1;
         content-align: left middle; text-align: left;
     }
+    SetupGuide #guide-try, SetupGuide #guide-project { margin-bottom: 0; }
+    SetupGuide.welcome #guide-project { margin-bottom: 1; }
+    SetupGuide #guide-try-note { color: $text-muted; margin: 0 0 1 1; }
     SetupGuide #guide-description { color: $text-muted; margin-top: 1; }
     SetupGuide #guide-state { margin-top: 1; padding: 0 1; background: $surface; }
     SetupGuide #guide-rehearsal { background: $surface; padding: 0 1; margin-bottom: 1; }
@@ -168,12 +177,16 @@ class SetupGuide(ModalScreen[str]):
     SetupGuide #guide-dbt-choice { height: auto; margin-bottom: 1; align-vertical: middle; }
     SetupGuide #guide-dbt-choice Static { width: auto; margin-right: 1; }
     SetupGuide.compact #guide-body { padding: 0 1; }
-    SetupGuide.compact .guide-action { margin-bottom: 0; }
+    SetupGuide.compact .guide-action, SetupGuide.welcome.compact #guide-project { margin-bottom: 0; }
+    SetupGuide.compact #guide-try-note { margin-bottom: 0; }
+    SetupGuide.compact #guide-sample-heading { margin-top: 0; }
     """
 
-    def __init__(self, ide: DataPugApp) -> None:
+    def __init__(self, ide: DataPugApp, *, welcome: bool = False) -> None:
         super().__init__()
         self.ide = ide
+        self.welcome = welcome
+        self._from_welcome = welcome
         self._step = 0
         self._rehearsal = KeyRehearsal()
 
@@ -192,6 +205,9 @@ class SetupGuide(ModalScreen[str]):
                 yield Static(id="guide-title", markup=False)
                 yield Static(id="guide-progress")
             with VerticalScroll(id="guide-body", can_focus=False):
+                yield Button("Try DataPug", id="guide-try", classes="guide-action", compact=True, variant="success")
+                yield Static(id="guide-try-note")
+                yield Button("Open a dbt project…", id="guide-project", classes="guide-action", compact=True)
                 yield Static("Native connection", id="guide-source-heading", classes="guide-section")
                 yield self._rehearsal
                 with Horizontal(id="guide-dbt-choice"):
@@ -210,7 +226,7 @@ class SetupGuide(ModalScreen[str]):
                 yield Button("Skip guide", id="guide-skip", compact=True, tooltip=binding_tooltip(_GUIDE_COMMANDS, "skip"))
 
     def on_mount(self) -> None:
-        for button in self.query("#guide-nav Button").results(Button):
+        for button in self.query("#guide-nav Button, #guide-try, #guide-project").results(Button):
             button.active_effect_duration = 0
         self._enter_step()
 
@@ -277,15 +293,27 @@ class SetupGuide(ModalScreen[str]):
     def _draw(self) -> None:
         step = self.step
         session = self.ide.session
-        title, actions = _STEPS[step]
+        title, actions = ("What would you like to do?", _CONNECTIONS) if self.welcome else _STEPS[step]
         project_only = session.source_key().startswith("dbt:")
-        self.query_one("#guide-progress", Static).update(f"Step {step + 1} of {len(_STEPS)}")
+        self.set_class(self.welcome, "welcome")
+        self.query_one("#guide-session", Static).update("Welcome" if self.welcome else "Setup guide")
+        progress = self.query_one("#guide-progress", Static)
+        progress.display = not self.welcome
+        progress.update(f"Step {step + 1} of {len(_STEPS)}")
         self.query_one("#guide-title", Static).update(title)
-        self.query_one("#guide-source-heading").display = self.query_one("#guide-sample-heading").display = step == 0
+        trial_note = self.query_one("#guide-try-note", Static)
+        trial_note.display = step == 0
+        if step == 0:
+            trial_note.update("Download Pagila · SQLite dbt\nNo Docker or database login." if self.welcome else
+                              "Pagila · SQLite dbt · No login")
+        self.query_one("#guide-source-heading").display = step == 0 and not self.welcome
+        self.query_one("#guide-sample-heading").display = step == 0 and not self.welcome
         self.query_one("#guide-body").can_focus = step == len(_STEPS) - 1
         self._rehearsal.display = step == 3
         self.query_one("#guide-dbt-choice").display = step == 2
-        if step == 0:
+        if self.welcome:
+            description = state = ""
+        elif step == 0:
             description = "" if project_only else "Credentials: this session or the OS keyring."
             state = "Workspace: " + self._source_state()
         elif step == 1:
@@ -309,9 +337,13 @@ class SetupGuide(ModalScreen[str]):
         note = self.query_one("#guide-description", Static)
         note.update(description)
         note.display = bool(description)
-        self.query_one("#guide-state", Static).update(state)
+        summary = self.query_one("#guide-state", Static)
+        summary.display = not self.welcome
+        summary.update(state)
         visible = {f"guide-{action}" for action, _ in actions}
-        if step == 0 and not session.setup_source_options():
+        if step == 0:
+            visible.update(("guide-try", "guide-project"))
+        if "guide-existing-source" in visible and not session.setup_source_options():
             visible.remove("guide-existing-source")
         for button in self.query(".guide-action").results(Button):
             button.display = button.id in visible
@@ -320,12 +352,16 @@ class SetupGuide(ModalScreen[str]):
             with switch.prevent(Switch.Changed):
                 switch.value = session.dbt_enabled
             self.query_one("#guide-dbt-home", Button).disabled = not session.dbt_enabled
-        self.query_one("#guide-back", Button).display = step > 0
-        self.query_one("#guide-skip", Button).label = "Open workspace" if step == 0 and project_only else "Skip guide"
+        self.query_one("#guide-back", Button).display = step > 0 or (self._from_welcome and not self.welcome)
+        skip = self.query_one("#guide-skip", Button)
+        skip.label = "Esc Start offline" if self.welcome else "Open workspace" if step == 0 and project_only else "Skip guide"
+        skip.tooltip = binding_tooltip(_GUIDE_COMMANDS, "skip", description="Start offline" if self.welcome else "Skip guide")
+        self.query_one("#guide-next", Button).variant = "default" if self.welcome else "primary"
         self.query_one("#guide-next", Button).label = (
+            "Setup guide" if self.welcome else
             "Finish" if step == len(_STEPS) - 1 else
             "Continue setup" if step == 0 and project_only else
-            "Continue offline" if step == 0 and not session.source_connected() else "Next"
+            "Continue offline" if step == 0 and not self._from_welcome and not session.source_connected() else "Next"
         )
 
     def _enter_step(self, *, backward: bool = False) -> None:
@@ -357,16 +393,22 @@ class SetupGuide(ModalScreen[str]):
             self.action_skip()
         elif button_id == "guide-exit":
             self.action_exit_app()
-        elif button_id == "guide-back" and self.step:
-            self._step -= 1
+        elif button_id == "guide-back":
+            if self.step:
+                self._step -= 1
+            else:
+                self.welcome = self._from_welcome
             self._enter_step(backward=True)
         elif button_id == "guide-next":
-            if self.step == len(_STEPS) - 1:
+            if self.welcome:
+                self.welcome = False
+                self._enter_step()
+            elif self.step == len(_STEPS) - 1:
                 self.dismiss("completed")
             else:
                 self._step += 1
                 self._enter_step()
-        elif button_id in {f"guide-{action}" for action, _ in _STEPS[self.step][1]}:
+        elif event.button.has_class("guide-action") and event.button.display:
             assert button_id is not None
             self.open_step_action(button_id.removeprefix("guide-"))
 

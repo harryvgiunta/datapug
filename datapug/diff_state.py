@@ -17,6 +17,7 @@ from datapug.shadow_git import (
     FileDiff,
     OrphanedReview,
     RefComparison,
+    RevertConfirmation,
     ShadowGit,
     ShadowGitError,
     _normalize_rel_path,
@@ -623,13 +624,13 @@ class DiffStateManager:
                 overlay_error=overlay_error,
             )
 
-    def revert_hunk(self, path: str, hunk_index: int) -> DiffTransition:
+    def revert_hunk(self, path: str, hunk_index: int, *, confirmation: RevertConfirmation | None = None) -> DiffTransition:
         with self._op_lock:
             with self._lock:
                 if self.mode != DiffMode.AI_REVIEW:
                     raise ShadowGitError("Revert Hunk is only available during AI Review.")
             norm = _normalize_rel_path(path)
-            file_unlocked = self.shadow.revert_hunk(norm, hunk_index)
+            file_unlocked = self.shadow.revert_hunk(norm, hunk_index, confirmation=confirmation)
             if file_unlocked:
                 self._publish_ai_partial_unlock(norm)
             transitioned = not self.shadow.has_active_ai_review()
@@ -657,13 +658,13 @@ class DiffStateManager:
                 overlay_error=overlay_error,
             )
 
-    def revert_file(self, path: str) -> DiffTransition:
+    def revert_file(self, path: str, *, confirmation: RevertConfirmation | None = None) -> DiffTransition:
         with self._op_lock:
             with self._lock:
                 if self.mode != DiffMode.AI_REVIEW:
                     raise ShadowGitError("Revert File is only available during AI Review.")
             norm = _normalize_rel_path(path)
-            self.shadow.revert_file(norm)
+            self.shadow.revert_file(norm, confirmation=confirmation)
             self._publish_ai_partial_unlock(norm)
             transitioned = not self.shadow.has_active_ai_review()
             if transitioned:
@@ -683,9 +684,12 @@ class DiffStateManager:
                 overlay_error=overlay_error,
             )
 
-    def revert_all(self) -> DiffTransition:
+    def revert_all(self, *, confirmation: RevertConfirmation | None = None) -> DiffTransition:
         with self._op_lock:
-            reverted = self.shadow.revert_all()
+            with self._lock:
+                if self.mode != DiffMode.AI_REVIEW:
+                    raise ShadowGitError('Revert All is only available during AI Review.')
+            reverted = self.shadow.revert_all(confirmation=confirmation)
             self._publish_git_diff_ownership()
             _, _, _, overlay_error = self._load_and_publish_post_ai_overlay(transitioned=True)
             base_msg = f"Reverted all {len(reverted)} AI-modified file{'s' if len(reverted) != 1 else ''}."

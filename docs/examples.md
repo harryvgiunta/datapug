@@ -8,6 +8,22 @@ To explore dbt or [practice tracing lineage](lineage.md), start with the SQLite 
 
 ## SQLite dbt example
 
+On first launch or on the first step of `datapug --setup`, choose **Try DataPug** for a local copy of Pagila DVD rentals. No database account, Docker, Git or AI provider is required.
+
+1. Review the download and choose an empty or new directory with an existing parent. **Enter** in the directory field focuses **Create**; press **Enter** again to confirm the GitHub download. **Esc** goes back without downloading. Creation does not run a query or build models.
+2. In the focused blank query beside `README.md`, enter:
+
+   ```sql
+   select count(*) as films from main.film
+   ```
+
+3. Press **Ctrl+Enter** or click **RUN SQL**. The SQLite **dbt target** returns `1000` before the first build. This is not a native SQLite connection. The first dbt command uses `uv` on `PATH` and may download Python and the isolated `dbt-sqlite` adapter. If the runtime is unavailable, your query stays intact. Install `uv` or choose a [dbt-sqlite runtime](dbt-projects.md#choose-the-dbt-profile-target-and-runtime), then retry.
+4. Browse **Schema**, open `models/stg_film.sql` under **dbt → Files**, or return to `README.md` to preview the build selection. After building, you can also query `pagila_analytics_row_count`.
+
+AI setup stays out of this path unless you select **Open AI exercise (draft only)**. You can also set it up later from [chat](ai.md#ask-about-a-page-dbt-project-or-local-function).
+
+### Open a clone or create another copy
+
 The [Pagila Analytics repository](https://github.com/harryvgiunta/pagila-analytics) is a standalone dbt project, not part of the DataPug install. [Use the template](https://github.com/harryvgiunta/pagila-analytics/generate) for your own GitHub remote, or open a clone directly:
 
 ```sh
@@ -19,10 +35,10 @@ datapug .
 In a clone, open `README.md` under **dbt → Files** and run the first build to populate the local warehouse. The tracked `data/public.db` stays unchanged. To start without Git or browse the raw tables before building, use the example menu instead:
 
 1. Open the source menu and choose **Load example project → sqlite (no docker required)**. You can also use **Choose example project** in `datapug --setup`.
-2. Choose **Create**. Each load suggests a new directory (`pagila_analytics_sqlite`, then `_2`, `_3`, and so on), or you can pick another empty or new directory. Existing projects, data, drafts and AI settings are kept. Optional AI setup appears only when no provider is configured.
+2. Choose **Create**. Each load suggests a new directory (`pagila_analytics_sqlite`, then `_2`, `_3`, and so on), or you can pick another empty or new directory. Existing projects, data, drafts and AI settings are kept. The menu and full guide open the README and offer optional AI setup if no provider is configured. Press **Ctrl+N** to open a blank query for the SQL above.
 3. The **Schema** tab shows the SQLite project's tables, views and columns without a build. Open `models/stg_film.sql` under **dbt → Files** to inspect the project. To reopen it later, run `datapug .` in its directory.
 
-**To build the example:** With `uv` on `PATH`, click **Run** from the project README. **Build** and `package:pagila_analytics` are already selected. Choose **Preview nodes**, then **Run selection**. The first dbt command can download the isolated SQLite adapter and Python runtime. Reopening with `datapug .` also selects that runtime without a saved override.
+**To build the example:** With `uv` on `PATH`, open the project README and choose **Run selection…**. **Build** and `package:pagila_analytics` are already selected. Choose **Preview nodes**, then **Run selection**. The first dbt command can download the isolated SQLite adapter and Python runtime. Reopening with `datapug .` also selects that runtime without a saved override.
 
 **To run a model:** Open the **Run** dropdown above the editor, choose **Model + predecessors (ancestors)**, then choose `models/pagila_analytics_row_count.sql` if a model picker appears. The command starts on the displayed SQLite target and reports progress in **Runs**.
 
@@ -34,14 +50,12 @@ A successful build creates 15 models and runs 64 tests. The film count is 1,000.
 
 **To remove an example:** Select it in the source menu, choose **Remove project from list**, and confirm. Its files, database and saved drafts stay intact so you can reopen it. Delete that example's directory yourself when you no longer want its files. Other example copies are independent.
 
-**To query the example:** Press **Alt+W** to leave the README. Enter `select count(*) as films from main.film` and press **Ctrl+Enter**. The SQLite dbt target returns `1000` even before a build. After building, you can also query `pagila_analytics_row_count`. No PostgreSQL connection is involved.
-
 Both example wizards download the [pinned project release](https://github.com/harryvgiunta/pagila-analytics/releases/tag/v1.0.1) only on **Create** and verify its size and SHA-256. The SQLite wizard copies the input into a private `pagila.sqlite3` and points sources at `main`. The PostgreSQL wizard uses `public` and leaves out the SQLite file and local profile. See [data provenance](https://github.com/harryvgiunta/pagila-analytics/blob/dev/data/PROVENANCE.txt).
 
 <a name="build-the-missing-rentals-fact-table"></a>
 ## Build staff and rentals with AI and Git
 
-Both variants build before the exercise. The [project walkthrough](https://github.com/harryvgiunta/pagila-analytics#your-turn-who-handled-each-checkout-and-how-much-did-it-earn) covers branching, drafting the two missing models, testing and committing. A clone already has Git history. When creating a copy through the menu you can choose **Set up local Git** and **Open the AI exercise draft**. Neither is required.
+Build the example before starting the exercise. The [project walkthrough](https://github.com/harryvgiunta/pagila-analytics#your-turn-who-handled-each-checkout-and-how-much-did-it-earn) covers branching, drafting the two missing models, testing and committing. A clone already has Git history. When creating a copy through the menu you can choose **Set up local Git** and **Open AI exercise (draft only)**. Neither is required.
 
 Follow [EXERCISE.md](https://github.com/harryvgiunta/pagila-analytics/blob/dev/EXERCISE.md) manually or paste it into [Ask AI](ai.md#ask-about-a-page-dbt-project-or-local-function). Review the changes, run a full build and [commit](dbt-files.md#sync-commit-and-review-changes-with-git) on your own feature branch.
 

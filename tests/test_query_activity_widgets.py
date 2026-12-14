@@ -8,7 +8,7 @@ from textual.widgets import Button, Static
 
 from datapug.themes import CUSTOM_THEMES
 from datapug.tui import query_activity
-from datapug.tui.query_activity import ActivityOutput, OrbitMark, QueryRunButton, QueryStatus
+from datapug.tui.query_activity import ActivityOutput, OrbitMark, QueryStatus
 from datapug.tui.query_toolbar import QueryToolbar, RunSplitButton
 from tests.test_native_tui import async_test
 
@@ -19,7 +19,6 @@ class ActivityApp(App):
     def compose(self) -> ComposeResult:
         with QueryToolbar(id="query-toolbar"):
             with Horizontal(id="run-tools"):
-                yield Button("+", id="toolbar-new-query", compact=True)
                 split = RunSplitButton("Run choices")
                 split.main.disabled = split.arrow.disabled = True
                 yield split
@@ -52,7 +51,7 @@ async def test_activity_animates_only_its_cells_in_both_palettes(theme, monkeypa
     async with app.run_test(size=(85, 12)) as pilot:
         await pilot.pause()
         run, output, mark, status = [app.query_one(kind) for kind in
-                                     (QueryRunButton, ActivityOutput, OrbitMark, QueryStatus)]
+                                     ("#run-query", ActivityOutput, OrbitMark, QueryStatus)]
         mode = app.query_one("#run-arrow")
         close = app.query_one("#output-close")
         detail = "[bold]source[/bold] · F8 to cancel"
@@ -102,7 +101,7 @@ async def test_reduced_motion_keeps_elapsed_and_cancellation_literal(monkeypatch
     app.animation_level = "none"
     async with app.run_test(size=(76, 12)) as pilot:
         run, output, mark, status = [app.query_one(kind) for kind in
-                                     (QueryRunButton, ActivityOutput, OrbitMark, QueryStatus)]
+                                     ("#run-query", ActivityOutput, OrbitMark, QueryStatus)]
         for widget in (run, output, mark, status):
             widget.set_activity(1.0)
         assert "Busy" in line(run) and "Busy" in line(output)
@@ -134,7 +133,7 @@ async def test_small_toolbar_keeps_busy_command_and_neighbor_in_place():
     app = ActivityApp()
     async with app.run_test(size=(27, 10)) as pilot:
         await pilot.pause()  # Let the toolbar apply its initial tiny/stacked layout.
-        run = app.query_one(QueryRunButton)
+        run = app.query_one("#run-query")
         mode = app.query_one("#run-arrow")
         toolbar = app.query_one(QueryToolbar)
         idle = (run.region, mode.region)

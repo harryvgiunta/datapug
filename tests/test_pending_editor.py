@@ -94,9 +94,9 @@ def test_keyboard_reaches_changes_across_wrapping_folds_and_scrolling():
             assert '− old;' in frame(editor)[1]
             assert '+    wide界' in frame(editor)[2] and '+' in frame(editor)[3]
             await pilot.press('shift+f7', 'alt+j')
-            assert any('> Apply <' in row and 'Change 1/2' in row for row in frame(editor))
+            assert any('>Apply edit<' in row and 'Change 1/2' in row for row in frame(editor))
             await pilot.press('alt+j', 'alt+a')
-            assert any('> Apply <' in row and 'Change 2/2' in row for row in frame(editor))
+            assert any('>Apply edit<' in row and 'Change 2/2' in row for row in frame(editor))
             assert editor.scroll_offset.y > 0 and editor.cursor_location == (0, 0)
             assert app.applies == [(editor, patch, patch.hunks[1])]
             await pilot.press('alt+j', 'alt+a')
@@ -176,6 +176,39 @@ def test_proposal_replaced_between_mouse_down_and_click_cannot_apply_either_vers
     asyncio.run(run())
 
 
+def test_narrow_review_shows_selected_edit_and_keeps_scope_separate():
+    class HeaderApp(ReviewApp):
+        def compose(self) -> ComposeResult:
+            yield FileReviewBar()
+            yield from super().compose()
+
+    async def run():
+        before = 'first\n' + 'same\n' * 25 + 'last\n'
+        patch = LinePatch.between(before, before.replace('first', 'FIRST').replace('last', 'LAST'))
+        app = HeaderApp(before)
+        async with app.run_test(size=(40, 12)) as pilot:
+            editor = app.editor
+            editor.set_pending_patch(patch)
+            bar = app.query_one(FileReviewBar)
+            bar.show_patch(patch, 'orders.sql', viewer=editor)
+            await pilot.pause()
+            for action in ('apply', 'skip', 'next', 'group'):
+                button = bar.query_one(f'#proposal-{action}')
+                assert button.is_on_screen and bar.region.contains_region(button.region)
+            assert not bar.query_one(ApplyFileButton).is_on_screen
+            assert await pilot.click('#proposal-next')
+            await pilot.pause()
+            assert editor.has_focus and any('>Apply edit<' in row and '2/2' in row for row in frame(editor))
+            assert await pilot.click('#proposal-apply')
+            assert app.applies == [(editor, patch, patch.hunks[1])]
+            assert editor.text == before
+            assert await pilot.click('#proposal-group')
+            assert bar.query_one(ApplyFileButton).is_on_screen and not bar.query_one('#proposal-next').is_on_screen
+            await pilot.press('escape')
+            assert bar.query_one('#proposal-group').has_focus and not bar.query_one(ApplyFileButton).is_on_screen
+    asyncio.run(run())
+
+
 def test_header_click_does_not_accept_a_retargeted_file():
     from textual.events import MouseUp
 
@@ -201,8 +234,10 @@ def test_header_click_does_not_accept_a_retargeted_file():
     async def run():
         app = HeaderHost()
         async with app.run_test() as pilot:
+            assert await pilot.click('#proposal-group')
             assert await pilot.click('#apply-file')
             assert not app.approved
+            assert await pilot.click('#proposal-group')
             assert await pilot.click('#apply-file')
             assert app.approved == [app.second]
     asyncio.run(run())
