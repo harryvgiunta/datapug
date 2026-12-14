@@ -317,7 +317,10 @@ class QueryToolbar(HorizontalScroll):
     QueryToolbar.stacked #run-tools, QueryToolbar.stacked #query-tools { width: 100%; }
     QueryToolbar.stacked #editor-actions { width: 1fr; align-horizontal: right; }
     QueryToolbar.project #editor-actions Button { padding: 0; }
+    # GUARD: Never add #toolbar-new-query to narrow/hide-find/tiny display:none rules.
+    # Scratch query pages must always stay one click away in the query console.
     QueryToolbar.narrow #format-query, QueryToolbar.hide-find #open-find { display: none; }
+    QueryToolbar #toolbar-new-query { color: $text-accent; }
     QueryToolbar.wrap-actions #query-tools, QueryToolbar.wrap-actions.hide-find #document-tools {
         layout: vertical; height: auto;
     }
@@ -346,10 +349,15 @@ class QueryToolbar(HorizontalScroll):
         self.set_class(split.target.display, "project")
         toggle = self.query_one_optional("#git-diff-controls")
         git = toggle is not None and toggle.display
-        stacked_width = 87 if git else 82 if split.target.display else 46
+        # GUARD: Keep #toolbar-new-query always displayed (never hide it in tiny/narrow layouts);
+        # only shorten its label on tight widths so scratch pages are always reachable.
+        if new_query := self.query_one_optional("#toolbar-new-query", Button):
+            new_query.display = True
+            new_query.label = "New query" if not tiny and width >= 56 else "+ Query" if width >= 30 else "+"
+        stacked_width = 112 if git else 108 if split.target.display else 62
         self.set_class(not tiny and width < stacked_width, "stacked")
-        # View and Git diffs take 35 cells; Find and Actions need another 17.
-        self.set_class(not tiny and git and width < 52, "wrap-actions")
+        # View and Git diffs take 35 cells; New query, Find and Actions need ~27.
+        self.set_class(not tiny and git and width < 64, "wrap-actions")
         if actions := self.query_one_optional("#query-actions", Button):
             actions.label = "More" if tiny else "Actions"
         split.fit()

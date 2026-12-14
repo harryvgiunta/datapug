@@ -56,8 +56,9 @@ class _ReviewFiles(DbtFiles):
         self.changed = ""
         super().__init__(home)
 
-    def read(self, relative: str, *, missing: bool = False) -> DbtFile:
-        current = super().read(relative, missing=missing)
+    def read(self, relative: str, *, missing: bool = False, compute_revision: bool = True) -> DbtFile:
+        # Always compute revisions so _ReviewFiles detects mid-review edits even during DbtIndex reads.
+        current = super().read(relative, missing=missing, compute_revision=True)
         key = current.revision, current.bom
         if self.inputs.setdefault(relative, key) != key:
             self.changed = relative

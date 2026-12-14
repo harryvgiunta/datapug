@@ -310,40 +310,56 @@ class OutputControls(Horizontal):
         title = self.query_one(ActivityOutput)
         grip = self.query_one("#output-splitter-grip")
         actions = self.query_one("#results-actions")
-        width = self.size.width
-        wide = width >= 76
+        total_w = self.size.width
+        # GUARD: Keep a wide, obvious drag grip (#output-splitter-grip) on #editor-splitter
+        # at every workbench width so query results are never stuck or crushed to 0-3 cells.
+        wide = total_w >= 104
         close = self.query_one("#output-close", Button)
         close.label = "Hide output" if wide else "Hide"
-        buttons = Content.from_text(close.label).cell_length + 1
-        close.styles.width = buttons
         copy = self.query_one("#results-copy", Button)
-        copy.label = "Copy" if width < 42 else self.copy_label
+        copy.label = self.copy_label if total_w >= 58 else "Copy"
         pin = self.query_one("#results-pin", Button)
         pin.label = "Unpin" if pin.has_class("pinned") else "Keep snapshot" if wide else "Keep"
-        self.query_one("#results-close", Button).label = "Close tab" if wide else "Tab ×"
-        if actions.display:
-            for button in actions.query(Button):
-                if button.display:
-                    width = Content.from_text(button.label).cell_length
-                    button.styles.width = width
-                    buttons += width + 1
-        # Keep a drag target even when both sidebars leave only a few cells.
-        available = self.size.width - buttons
-        grip.display = available > 1
-        title.display = available >= 8
+        close_tab = self.query_one("#results-close", Button)
+        close_tab.label = "Close tab" if wide else "Tab ×"
+
+        def _measure_buttons() -> int:
+            close_w = Content.from_text(close.label).cell_length + 1
+            close.styles.width = close_w
+            used = close_w
+            if actions.display:
+                for button in actions.query(Button):
+                    if button.display:
+                        bw = Content.from_text(button.label).cell_length
+                        button.styles.width = bw
+                        used += bw + 1
+            return used
+
+        buttons = _measure_buttons()
+        # GUARD: On ultra-narrow workbenches (e.g. both sidebars open), shorten close/tab buttons
+        # before ever letting them crowd out #output-splitter-grip.
+        if total_w > 0 and total_w - buttons < 4:
+            close.label = "×"
+            close_tab.label = "×"
+            copy.label = "Copy"
+            if not pin.has_class("pinned"):
+                pin.label = "Pin"
+            buttons = _measure_buttons()
+        available = max(0, total_w - buttons)
+        grip.display = available > 0
+        min_grip = 8 if available >= 16 else 4
+        title_budget = max(0, available - min_grip - 1)  # reserve grip + right margin
+        title.display = title_budget >= 6
         title.styles.width = "auto" if title._started is not None else Content(str(title.content)).cell_length + 2
-        title.styles.max_width = max(0, available - 4)  # three grip cells and its margin
+        title.styles.max_width = title_budget
 
 
 class OutputSlot(Vertical):
-    """Resizable results pane; keeps rows visible when tight and supports keyboard resizing."""
+    """Resizable results pane; keeps rows visible when tight.
 
-    BINDINGS = [
-        Binding("alt+up", "resize_results(-1)", "Taller results window", show=False, id="results_grow_window"),
-        Binding("alt+down", "resize_results(1)", "Shorter results window", show=False, id="results_shrink_window"),
-        Binding("alt+shift+up", "resize_results(-5)", "Taller results window (5 rows)", show=False, id="results_grow_window_fast"),
-        Binding("alt+shift+down", "resize_results(5)", "Shorter results window (5 rows)", show=False, id="results_shrink_window_fast"),
-    ]
+    GUARD: Keyboard resize bindings live globally on DataPugApp so users can resize
+    query results from anywhere in the workspace, not only when OutputSlot has focus.
+    """
 
     def on_resize(self, event: events.Resize) -> None:
         if event.size.height:
@@ -352,12 +368,6 @@ class OutputSlot(Vertical):
     def on_show(self) -> None:
         if self.size.height:
             self.set_class(self.size.height <= 6, "tight-output")
-
-    def action_resize_results(self, delta: int) -> None:
-        ide = cast("DataPugApp", self.app)
-        if ide._modal_open():
-            return
-        ide.query_one("#editor-splitter", PaneSplitter).step(delta)
 
 
 class ExplorerSlot(Vertical):
@@ -585,6 +595,12 @@ class DataPugApp(App):
         Binding("ctrl+k", "compile", "SQL preview", priority=True, id="editor_compile"),
         Binding("ctrl+w", "close_result_tab", "Close result tab", show=False, id="app_close_result_tab"),
         Binding("escape", "close_output", "Hide results window", show=False, id="app_close_output"),
+        # GUARD: Keep results resize bindings global so users can resize query results
+        # from anywhere (editor, explorer, AI sidebar, results, tabs), never stuck.
+        Binding("alt+up", "resize_results(-1)", "Taller results window", show=False, id="results_grow_window"),
+        Binding("alt+down", "resize_results(1)", "Shorter results window", show=False, id="results_shrink_window"),
+        Binding("alt+shift+up", "resize_results(-5)", "Taller results window (5 rows)", priority=True, show=False, id="results_grow_window_fast"),
+        Binding("alt+shift+down", "resize_results(5)", "Shorter results window (5 rows)", priority=True, show=False, id="results_shrink_window_fast"),
         Binding("f6", "compile", "SQL preview", priority=True, show=False, id="editor_compile_f6"),
         Binding("ctrl+r", "preview_function", "Preview function", show=False, id="editor_preview_function"),
         Binding("ctrl+d", "delete_function", "Delete function", priority=True, show=False, id="editor_delete_function"),
@@ -740,9 +756,9 @@ class DataPugApp(App):
                 if self._workspace_ready and not self._closing:
                     self.active_sql_editor().dismiss_feedback_hover()
             elif event.button == 1:
-                # A terminal can deliver the entire drag in one read. Capture before
-                # Textual queues MouseDown on the title/grip, or the move and release
-                # will already have been routed to the editor or grid underneath.
+                # GUARD: A terminal can deliver an entire splitter drag in one read. Capture
+                # before Textual queues MouseDown on the title/grip, or MouseMove/MouseUp will
+                # route to the editor or results grid and leave query results stuck.
                 target = self.screen.get_focusable_widget_at(*event.screen_offset)
                 if isinstance(target, PaneSplitter) and target.can_drag:
                     target.capture_mouse()
@@ -837,6 +853,10 @@ class DataPugApp(App):
                                                                         description="Hide inline Git diff"),
                                         )
                                     with Horizontal(id="editor-actions"):
+                                        # GUARD: Never hide #toolbar-new-query in the query console —
+                                        # scratch query pages must always remain one click away.
+                                        yield Button("New query", id="toolbar-new-query", name="New Query Page", compact=True,
+                                                     tooltip=binding_tooltip(self.BINDINGS, "new_query", description="New Query Page"))
                                         yield Button("Find", id="open-find", name="Find / Replace", compact=True,
                                                      tooltip=binding_tooltip(self.BINDINGS, "find_sql"))
                                         yield Button("Format", id="format-query", name="Format", compact=True,
@@ -1421,7 +1441,7 @@ class DataPugApp(App):
 
         self.push_screen(CopyPageScreen([(label, key) for key, (label, _) in targets.items()]), copy_to)
 
-    @on(Button.Pressed, "#tab-new")
+    @on(Button.Pressed, "#tab-new, #toolbar-new-query")
     def action_new_query(self) -> None:
         """Open a blank query without discarding query, function or chat drafts."""
         if self._modal_open() or self._navigation_busy("New query page") or not self._finish_yaml_edit():
@@ -3044,6 +3064,18 @@ class DataPugApp(App):
             event.splitter.set_preferred_size(self.session.pane_sizes[event.setting_key])
         self.call_after_refresh(self._refresh_pages)
         self.call_after_refresh(self.lineage.reposition_overlays)
+
+    def action_resize_results(self, delta: int) -> None:
+        # GUARD: Query results MUST remain resizable from anywhere in the workspace
+        # (editor, explorer, AI sidebar, results, tabs), never stuck in Focus/compact mode.
+        if self._modal_open() or not self._workspace_ready:
+            return
+        splitter = self.query_one("#editor-splitter", PaneSplitter)
+        if not splitter.display and self.workspace_layout.compact and self.workspace_layout._editor_only and delta < 0:
+            self.workspace_layout._editor_only = False
+            self.workspace_layout.apply()
+        if splitter.display:
+            splitter.step(delta)
 
     def action_back_or_quit(self) -> None:
         if self.function_mode and not self._modal_open():

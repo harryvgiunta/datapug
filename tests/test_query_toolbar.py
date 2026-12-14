@@ -56,6 +56,20 @@ async def test_toolbar_new_query_opens_blank_page_without_running(size, tmp_path
         app.open_page(original)
         assert app.editor.text == draft and app.editor.cursor_location == (0, 7)
 
+        # Toolbar New query button (#toolbar-new-query) is always visible across wide, compact and tiny viewports
+        # and creates a scratch query page without running SQL.
+        toolbar_new = app.query_one("#toolbar-new-query", Button)
+        assert toolbar_new.display and toolbar_new.is_on_screen
+        assert await pilot.click(toolbar_new)
+        assert app._document_identity and app._document_identity != original and app.editor.text == ""
+        assert not session.history
+
+        # Even in tiny viewports or compact maximized-output (context-only), New query cannot be hidden.
+        await pilot.resize_terminal(44, 15)
+        await pilot.pause()
+        assert toolbar_new.display and toolbar_new.is_on_screen
+        assert new.display and new.is_on_screen
+
 
 @async_test
 async def test_run_at_caret_does_not_execute_neighbouring_statements(tmp_path, parquet_source):

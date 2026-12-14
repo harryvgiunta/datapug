@@ -17,7 +17,7 @@ from typing import TypeGuard
 import yaml
 
 from datapug.dbt import (DbtError, _artifact_directory, _literal, _load_manifest, _UniqueLoader,
-                        _variable_owner, _yaml, yaml_error_hint)
+                        _refine_yaml_error, _variable_owner, _yaml, yaml_error_hint)
 from datapug.dbt_files import DbtFiles, file_revision
 from datapug.dbt_ignore import DbtIgnore
 from datapug.dbt_profiles import DbtTarget, DbtTargetSettings
@@ -579,6 +579,7 @@ def _yaml_value(text: str, path: str) -> tuple[object, yaml.Node | None]:
         return (loader.construct_document(node) if node is not None else None), node
     except (yaml.YAMLError, RecursionError, ValueError, TypeError, OverflowError, LookupError, AttributeError) as exc:
         # PyYAML diagnostics (including invalid explicit scalar tags) may contain the full secret-bearing line.
+        exc = _refine_yaml_error(text, exc)
         mark = getattr(exc, 'problem_mark', None)
         where = f' at line {mark.line + 1}, column {mark.column + 1}' if mark is not None else ''
         raise _YamlProblem(f'Invalid YAML in {path}{where}. {yaml_error_hint(exc)}',

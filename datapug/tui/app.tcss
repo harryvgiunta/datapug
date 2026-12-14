@@ -256,7 +256,8 @@ Tabs Tab:disabled {
 #document-header.narrow #active-page-tab { width: 24; min-width: 24; max-width: 24; }
 #document-header.narrow #pinned-pages > .pinned-tab { width: 24; min-width: 24; max-width: 24; }
 #document-header.narrow #pinned-pages { max-width: 24; }
-#document-header.context-only #tab-new, #document-header.context-only #dbt-close-file { visibility: hidden; }
+/* GUARD: Never hide #tab-new (New query) in context-only mode — scratch pages must always stay reachable. */
+#document-header.context-only #dbt-close-file { visibility: hidden; }
 #document-header.single-line, #document-header.single-line #brand-tools,
 #document-header.single-line #page-pin-bar { height: 1; }
 #document-header.single-line #workspace-brand { display: none; }
@@ -799,6 +800,8 @@ CommandPalette.open {
     padding: 0 1;
 }
 
+/* GUARD: Keep #output-splitter-grip transparent and flexible (1fr) inside #editor-splitter
+ * so results resizing stays grab-friendly across every workbench width and theme. */
 #output-splitter-grip {
     display: none;
     width: 1fr;
@@ -1513,10 +1516,14 @@ App.-theme-datapug-dark {
     PaneSplitter.horizontal:hover, PaneSplitter.horizontal:focus, PaneSplitter.horizontal.dragging {
         hatch: horizontal $primary;
     }
-    #output-splitter-grip { hatch: horizontal $border; }
+    /* GUARD: Keep #output-splitter-grip transparent and flexible (1fr) inside #editor-splitter
+ * so results resizing stays grab-friendly across every workbench width and theme. */
+#output-splitter-grip { hatch: horizontal $border; }
     #editor-splitter:hover #output-splitter-grip,
     #editor-splitter:focus #output-splitter-grip,
-    #editor-splitter.dragging #output-splitter-grip {
+    #editor-splitter.dragging /* GUARD: Keep #output-splitter-grip transparent and flexible (1fr) inside #editor-splitter
+ * so results resizing stays grab-friendly across every workbench width and theme. */
+#output-splitter-grip {
         hatch: horizontal $primary;
     }
     #editor-splitter:focus .pane-title, #editor-splitter.dragging .pane-title { color: $primary; }

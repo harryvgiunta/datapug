@@ -90,8 +90,10 @@ class ActivityOutput(Static, _QueryActivity):
     DEFAULT_CSS = "ActivityOutput { height: 1; text-wrap: nowrap; text-overflow: ellipsis; }"
 
     def get_content_width(self, container: Size, viewport: Size) -> int:
-        # Reserve the ripple even when idle; the splitter caps this width in narrow panes.
-        return len(str(self.content)) + 2 + len(_RIPPLE[0])
+        # GUARD: Only reserve ripple cells while actively running so an idle title
+        # never crowds #output-splitter-grip on narrow/medium workbenches.
+        base = len(str(self.content)) + 2
+        return base + len(_RIPPLE[0]) if self._started is not None else base
 
     def render(self):
         if self._started is None:

@@ -140,6 +140,24 @@ def _mapping(loader: _UniqueLoader, node: yaml.MappingNode, deep: bool = False) 
 _UniqueLoader.add_constructor("tag:yaml.org,2002:map", _mapping)
 
 
+def _refine_yaml_error(text: str, exc: Exception) -> Exception:
+    """Re-parse broken YAML with pure-Python SafeLoader to preserve exact error marks and EOF hints."""
+    if (
+        _SAFE_LOADER is yaml.SafeLoader
+        or not isinstance(exc, yaml.YAMLError)
+        or isinstance(exc.__cause__, DbtError)
+        or getattr(exc, "problem", "") in {"Document exceeds the YAML analysis limit.", "Invalid YAML scalar value."}
+    ):
+        return exc
+    try:
+        yaml.load(text, Loader=yaml.SafeLoader)
+    except yaml.YAMLError as py_exc:
+        return py_exc
+    except Exception:
+        return exc
+    return exc
+
+
 def _yaml(text: str, path: Path, *, allow_empty: bool = False) -> dict:
     if len(text) > _MAX_PROJECT_FILE:
         raise DbtError(f"{path.name} exceeds the project YAML size limit.")
@@ -149,6 +167,7 @@ def _yaml(text: str, path: Path, *, allow_empty: bool = False) -> dict:
     except DbtError:
         raise
     except (yaml.YAMLError, RecursionError, TypeError, ValueError, OverflowError, LookupError, AttributeError) as exc:
+        exc = _refine_yaml_error(text, exc)
         mark = getattr(exc, 'problem_mark', None)
         where = f" at line {mark.line + 1}, column {mark.column + 1}" if mark is not None else ""
         hint = yaml_error_hint(exc)

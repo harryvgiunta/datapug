@@ -292,3 +292,62 @@ async def test_lineage_in_graph_editor_stays_bounded_when_results_resized(tmp_pa
         assert output.region.height == start_out + 6
         assert floating.region.bottom <= editor_slot.region.bottom
 
+
+@async_test
+async def test_results_resize_works_from_anywhere_and_stays_unstuck_in_tight_or_wide_layouts(parquet_source, tmp_path):
+    """Guard against results ever getting stuck: works from editor/explorer/AI, wide sidebars, and short terminals."""
+    session = Session({parquet_source.id: parquet_source}, data_dir=tmp_path)
+    session.update_settings(panes={"schema": True, "ai": True})
+    app = DataPugApp(session)
+    async with app.run_test(size=(160, 44)) as pilot:
+        app.editor.load_text("SELECT id, label FROM data ORDER BY id")
+        await pilot.press("f5")
+        await app.workers.wait_for_complete()
+        await pilot.pause()
+
+        output = app.query_one("#output-slot")
+        grip = app.query_one("#output-splitter-grip")
+        # Even with both Explorer and AI open on 160x44, drag grip stays wide and obvious (>= 8 cells).
+        assert grip.display and grip.region.width >= 8
+
+        # 1) Focused in SQL Editor -> Alt+Shift+Up/Down resizes results directly!
+        app.editor.focus()
+        await pilot.pause()
+        h0 = output.region.height
+        await pilot.press("alt+shift+up")
+        await pilot.pause()
+        assert output.region.height == h0 + 5
+        await pilot.press("alt+shift+down")
+        await pilot.pause()
+        assert output.region.height == h0
+
+        # 2) Focused in Explorer -> Alt+Up/Down resizes results directly!
+        app.query_one("#schema-tree").focus()
+        await pilot.pause()
+        await pilot.press("alt+up")
+        await pilot.pause()
+        assert output.region.height == h0 + 1
+        await pilot.press("alt+down")
+        await pilot.pause()
+        assert output.region.height == h0
+
+        # 3) Short non-compact terminal (160x14) -> results still resize instead of freezing at min_size!
+        await pilot.resize_terminal(160, 14)
+        await pilot.pause()
+        h_short = output.region.height
+        app.editor.focus()
+        await pilot.press("alt+shift+up")
+        await pilot.pause()
+        assert output.region.height > h_short
+
+        # 4) Short compact terminal (80x17) with maximized output -> dragging/Alt+Down still reveals editor!
+        app.set_pane("ai", False)
+        await pilot.resize_terminal(80, 17)
+        await pilot.pause()
+        app.workspace_layout.show_output()
+        await pilot.pause()
+        assert not app.query_one("#editor-slot").display
+        await pilot.press("alt+down")
+        await pilot.pause()
+        assert app.query_one("#editor-slot").display and output.display
+
