@@ -489,6 +489,7 @@ class InvestigationScreen(ModalScreen[ModelVisit | None]):
             return
         name = self.sample.columns[column]
         value = self.sample.rows[row][column]
+        had_key = self.key_cell is not None
         self.key_cell = None if isinstance(value, DisplayOnly) else (row, column)
         note = f"2 / Matches for {name} · row {row + 1}"
         if self.key_cell is None:
@@ -497,7 +498,13 @@ class InvestigationScreen(ModalScreen[ModelVisit | None]):
             note += " · no verified compiled model in this invocation. Try a model build."
         self.query_one("#invest-key", Static).update(note)
         self.query_one("#invest-column", Input).value = name if len(name) <= 63 else ""
-        self._model_changed()
+        if had_key and self.key_cell is not None:
+            # The stage belongs to the model; only its readings belong to the old key.
+            self._reset_trace()
+            self._stage_counts()
+            self._buttons()
+        else:
+            self._model_changed()
         if self.key_cell and self.evidence.models:
             self.query_one("#invest-column").focus()
             self._status("Confirm the model grain if the test renamed the column.")

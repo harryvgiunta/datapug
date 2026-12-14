@@ -313,7 +313,7 @@ class OutputControls(Horizontal):
         wide = width >= 76
         close = self.query_one("#output-close", Button)
         close.label = "Hide output" if wide else "Hide"
-        buttons = close.label.cell_length + 1
+        buttons = Content.from_text(close.label).cell_length + 1
         close.styles.width = buttons
         copy = self.query_one("#results-copy", Button)
         copy.label = "Copy" if width < 42 else self.copy_label
@@ -323,7 +323,7 @@ class OutputControls(Horizontal):
         if actions.display:
             for button in actions.query(Button):
                 if button.display:
-                    width = button.label.cell_length
+                    width = Content.from_text(button.label).cell_length
                     button.styles.width = width
                     buttons += width + 1
         # Keep a drag target even when both sidebars leave only a few cells.
@@ -4544,7 +4544,7 @@ class DataPugApp(App):
             return
         self._show_query_actions(self._query_action_items)
 
-    def _show_query_actions(self, items) -> None:
+    def _show_query_actions(self, items: Callable[[], Iterable[tuple[str, str, bool, Callable[[], None]]]]) -> None:
         if not self._workspace_ready or self._modal_open():
             return
 

@@ -220,9 +220,11 @@ class RunSplitButton(Horizontal):
         compact = self.has_class("compact-buttons")
         # Textual buttons include line padding; narrow rows omit the outer padding.
         padding = 2 if compact else 4
-        first = self.sql.label.cell_length + padding + 2 + Content(str(self.route.content)).cell_length if separate else 0
-        main = max(self._MIN_COMMAND_WIDTH, self.main.label.cell_length + padding) if self.main.display else 0
-        command = main + (max(3, self.arrow.label.cell_length + padding) if self.arrow.display else 0)
+        first = (Content.from_text(self.sql.label).cell_length + padding + 2
+                 + Content(str(self.route.content)).cell_length) if separate else 0
+        main = (max(self._MIN_COMMAND_WIDTH, Content.from_text(self.main.label).cell_length + padding)
+                if self.main.display else 0)
+        command = main + (max(3, Content.from_text(self.arrow.label).cell_length + padding) if self.arrow.display else 0)
         route = Content(str(self.primary_route.content)).cell_length + 2 if self.primary_route.display else 0
         target = Content(str(self.target.content)).cell_length + 2 if self.target.display else 0
         wrap = separate and first + command + target > width

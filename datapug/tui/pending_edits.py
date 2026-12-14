@@ -318,7 +318,7 @@ class PendingEdits:
 
     def _show(self, bar: FileReviewBar, chat: AIChat, path: str | None, patch: LinePatch) -> None:
         bundle = tuple(chat.file_patches().items())
-        paths = [name for name, _ in bundle if name is not None] if path else [None]
+        paths: list[str | None] = [name for name, _ in bundle if name is not None] if path is not None else [None]
         viewer = bar.screen.query_one(QueryTextArea) if isinstance(bar.screen, NewFileReview) else self.ide.editor
         bar.show_patch(patch, path or chat.target_label, position=paths.index(path) + 1, total=len(paths),
                        warning=self._warning(chat, path), page=path is None, viewer=viewer, bundle=bundle)

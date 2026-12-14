@@ -329,7 +329,7 @@ async def test_compact_comparison_preserves_visible_counts_and_invalidates_chang
         await app.push_screen(screen)
         await pilot.pause()
         # Exercise rendering independently of the optional live PostgreSQL fixture.
-        screen._publish('fresh', Sample(('from_field',), ((KEY,),)), None, '', '', None)
+        screen._publish('fresh', Sample(('from_field',), ((KEY,), (None,))), None, '', '', None)
         await pilot.pause()
         await pilot.press('enter', 'ctrl+shift+a', 'i', 'd', 'enter')
         stages = screen.query_one('#invest-stage', OptionList)
@@ -355,7 +355,10 @@ async def test_compact_comparison_preserves_visible_counts_and_invalidates_chang
         assert screen.query_one('#invest-after', Button).disabled
         assert not screen.query_one('#invest-captures').display
         assert all('Not read' in str(option.prompt) for option in stages.options)
-        assert not app.session.history
+        screen.query_one('#invest-rows', DataTable).focus()
+        await pilot.press('down', 'enter')
+        assert screen.key_cell == (1, 0) and stages.highlighted_option.id == 'output'
+        assert not app._query_runner.running and not app.session.history
 
 
 @pytest.mark.postgres

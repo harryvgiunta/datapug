@@ -6,6 +6,7 @@ from collections.abc import Callable
 from typing import TYPE_CHECKING, Literal
 
 from textual import events
+from textual.content import Content
 from textual.message import Message
 from textual.widget import Widget
 from textual.widgets import Button, TabbedContent
@@ -109,14 +110,14 @@ class WorkspaceLayout:
                 elif active and active != "tab-results":
                     destination = str(tabs.get_tab(active).label_text)
             surface.label = f"{shortcut(app, 'workspace_surface')} {destination}"
-            surface.styles.width = surface.label.cell_length + 2
+            surface.styles.width = Content.from_text(surface.label).cell_length + 2
         show_links = surface.display and app.size.width >= 70 and not app._workspace_query
         show_links = show_links and not app.editor.has_run_highlight and not app.query_one("#run-statement").display
         for key, action, label in (("explorer", "workspace_drawer", "Explorer"), ("runs", "runs", "Runs")):
             control = app.query_one(f"#compact-{key}", Button)
             control.display = show_links and (key != "runs" or app.session.dbt_enabled)
             control.label = f"{shortcut(app, action)} {label}"
-            control.styles.width = control.label.cell_length + 2
+            control.styles.width = Content.from_text(control.label).cell_length + 2
         # Keep both the column header and a data row above the horizontal scrollbar.
         short_output = compact and self._output and not self._drawer and not sidebar and app.size.height <= 12
         body.set_class(short_output and not app.session.dbt_enabled, "short-native-output")
