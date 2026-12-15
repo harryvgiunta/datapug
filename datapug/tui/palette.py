@@ -91,7 +91,7 @@ ACTIONS: tuple[tuple[str, str, str], ...] = (
     ("Export results", "save selected rows, the buffer or the full query result as CSV", "export-results"),
     ("Close all tabs", "close all open tabs and keep drafts in Pages", "close-all-tabs"),
     ("AI", "chat and review an AI-proposed replacement", "ai"),
-    ("Terminal command…", "stream a command in Runs or suspend DataPug for an interactive shell/task", "run-command"),
+    ("Terminal command…", "alt+x · run a workspace or terminal command in Runs / shell", "run-command"),
     ("Workspace insights", "review local recurring runs and opt-in settings", "dreams"),
     ("History", "show/hide the history pane", "history"),
     ("Pages", "show/hide the query pages pane", "toggle_pages"),

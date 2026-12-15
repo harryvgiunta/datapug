@@ -79,7 +79,8 @@ from datapug.dbt_move import DbtFileMove, apply_file_move
 from datapug.dbt_preview import dbt_preview_query
 from datapug.dbt_profiles import DbtTarget, DbtTargetSettings
 from datapug.dbt_rename import DbtRenamePlan
-from datapug.dbt_run import (DbtModelCommand, DbtRun, DbtRunResult, dbt_artifact_current,
+from datapug.dbt_cli_completion import ParsedDbtCommand
+from datapug.dbt_run import (UV_RUN_DBT_RUNTIME, DbtModelCommand, DbtRun, DbtRunResult, dbt_artifact_current,
                              find_dbt_runtime, prepare_dbt_query_preview, prepare_dbt_run)
 from datapug.dbt_source_edits import plan_source_table, validate_source_path
 from datapug.dbt_sqlite_catalog import read_sqlite_catalog, sqlite_catalog_identity
@@ -96,7 +97,7 @@ from datapug.themes import CUSTOM_THEMES
 from datapug.yaml_form import YamlFormError
 
 from .add_source import AddSourceModal
-from .command_runner import CommandRunnerScreen, TaskTrustScreen
+from .command_runner import CommandLaunch, CommandRunnerScreen, TaskTrustScreen
 from .catalog import (CatalogDefinitionScreen, DefinitionLink, add_catalog_groups, definition_leaf,
                       expand_catalog_group)
 from .connection import ConnectionProgress, build_saved_source, release_source, saved_source_label
@@ -621,6 +622,7 @@ class DataPugApp(App):
         Binding("alt+g", "git_status", "Git status", show=False, id="editor_git_status"),
         Binding("alt+shift+g", "inline_git_diff", "Toggle inline Git diff", show=False, id="editor_inline_git_diff"),
         Binding("alt+l", "lineage_graph", "Toggle Lineage Graph", show=False, id="app_lineage_graph"),
+        Binding("alt+x", "run_terminal_command", "Run command", priority=True, show=False, id="app_run_command"),
         # The way back into Settings when the Intellisense switch has the
         # palette shut — `\settings` itself needs the popup.
         Binding("f12", "dbt_definition", "Open relation definition", show=False, id="editor_dbt_definition"),
@@ -710,6 +712,7 @@ class DataPugApp(App):
         self._review_check_pending = False
         self._data_tabs: dict[str, dict] = {}
         self._data_tab_seq = 0
+        self._command_history: dict[str, list[str]] = {}
         self._results_closed = not any(self.session.pane_visibility[name] for name in self.TAB_PANES)
         self._main_outcome: RunOutcome | None = None
         self._plan_tree: PlanTree | None = None
@@ -817,6 +820,9 @@ class DataPugApp(App):
                     yield Button("×", id="lineage-tab-close", compact=True, tooltip="Close Lineage tab")
                 yield Button("+ Query", id="tab-new", name="New Query Page", compact=True,
                              tooltip=binding_tooltip(self.BINDINGS, "new_query", description="New Query Page"))
+                # GUARD: Never hide #header-command — the command runner must stay one click away.
+                yield Button(">_ Command", id="header-command", name="Run command", compact=True,
+                             tooltip=binding_tooltip(self.BINDINGS, "run_terminal_command"))
                 with Horizontal(id="workspace-links"):
                     for key, name, action in (("lineage", "Lineage", "lineage_graph"), ("runs", "Runs", "runs"),
                                               ("ai", "AI", "conversations")):
@@ -2912,6 +2918,9 @@ class DataPugApp(App):
             options.append(Option(Content("Right sidebar · Git"), id="right-git"))
             actions["right-git"] = lambda: self._show_sidebar_view("git")
 
+        options.append(Option(Content(f"Command…  {shortcut(self, 'run_terminal_command')}"), id="run-command"))
+        actions["run-command"] = self.action_run_terminal_command
+
         options.append(Option(Content(f"Settings…  {settings_key}"), id="settings"))
         actions["settings"] = self.action_settings
 
@@ -2923,6 +2932,7 @@ class DataPugApp(App):
             "right-runs": "dbt history output sidebar",
             "right-ai-edits": "review changes diff sidebar",
             "right-git": "changes staged diff sidebar",
+            "run-command": "cli terminal dbt run build test select target",
             "settings": "preferences options config keybindings theme",
         }
 
@@ -7411,6 +7421,104 @@ class DataPugApp(App):
             self._set_status(" · ".join(notes))
         return report
 
+    @on(Button.Pressed, "#header-command")
+    def _header_command_pressed(self) -> None:
+        self.action_run_terminal_command()
+
+    def _record_command_history(self, raw_command: str, parsed_dbt: ParsedDbtCommand | None) -> None:
+        """Keep recent session commands per workspace without retaining sensitive --vars/--args."""
+        clean = raw_command.strip()
+        if not clean:
+            return
+        if parsed_dbt is not None and (parsed_dbt.vars_override or parsed_dbt.macro_args):
+            return
+        bucket = self._command_history.setdefault(self._workspace_key, [])
+        if clean in bucket:
+            bucket.remove(clean)
+        bucket.insert(0, clean)
+        del bucket[20:]
+
+    @staticmethod
+    def _format_cli_run_label(parsed: ParsedDbtCommand) -> str:
+        verb = "source freshness" if parsed.subcommand == "source-freshness" else parsed.subcommand
+        parts = [f"dbt {verb}"]
+        if parsed.target_override:
+            parts.append(f"-t {parsed.target_override}")
+        if parsed.named_selector:
+            parts.append(f"--selector {parsed.named_selector}")
+        elif parsed.select:
+            parts.append(f"-s {' '.join(parsed.select)}")
+        if parsed.exclude:
+            parts.append(f"--exclude {' '.join(parsed.exclude)}")
+        if parsed.macro_name:
+            parts.append(parsed.macro_name)
+        if parsed.full_refresh:
+            parts.append("--full-refresh")
+        label = " ".join(parts)
+        return label if len(label) <= 64 else label[:61] + "…"
+
+    def _execute_parsed_dbt_command(self, home: str, parsed: ParsedDbtCommand) -> None:
+        """Dispatch a structured dbt CLI command through the rich Runs sidebar with target protection."""
+        assert parsed.dbt_command is not None
+        if not self._dbt_action_allowed(f"dbt {parsed.subcommand}"):
+            return
+        if not self.session.dbt_enabled or self.session.dbt_project_dir != home:
+            self._set_status("The dbt project changed. Reopen Command to run.")
+            return
+        self._flush_workspace()
+        settings = self.session.dbt_target_settings(home)
+        runtime = UV_RUN_DBT_RUNTIME if parsed.use_uv_runtime else self.session.dbt_runtime_path
+        selection_settings = DbtTargetSettings(
+            profiles_path=parsed.profiles_dir or settings.profiles_path,
+            override=parsed.target_override or settings.override,
+        )
+        try:
+            project = DbtFiles(home)
+            resolved_target = selection_settings.resolve(project.root, project.config)
+            if resolved_target is None and parsed.dbt_command != "debug":
+                raise DbtError("No dbt profile found. Check profile: in dbt_project.yml and Path to dbt Profiles.")
+            self.session.check_dbt_dispatch(resolved_target)
+        except (DbtError, OSError) as exc:
+            self._set_status(str(exc) if isinstance(exc, DbtError) else "Cannot resolve dbt project or target.")
+            return
+
+        once: DbtTarget | None = (
+            resolved_target
+            if resolved_target is not None and (not self._destination_resolved or resolved_target != self._destination_target)
+            else None
+        )
+        select_str = " ".join(parsed.select)
+        exclude_str = " ".join(parsed.exclude)
+        dbt_cmd = parsed.dbt_command
+
+        def prepare(values: str) -> DbtRun:
+            return prepare_dbt_run(
+                home, "", "", selection_settings, dbt_cmd,
+                runtime_path=runtime,
+                named_selector=parsed.named_selector,
+                state_path=parsed.state_path,
+                defer=parsed.defer,
+                vars_override=values,
+                select=select_str,
+                exclude=exclude_str,
+                compile_report=(dbt_cmd == "compile"),
+                full_refresh=parsed.full_refresh,
+                threads=parsed.threads,
+                fail_fast=parsed.fail_fast,
+                store_failures=parsed.store_failures,
+                indirect_selection=parsed.indirect_selection,
+                macro_name=parsed.macro_name,
+                macro_args=parsed.macro_args,
+                allow_unselected=True,
+            )
+
+        self._launch_dbt(
+            prepare,
+            label=self._format_cli_run_label(parsed),
+            vars_override=parsed.vars_override,
+            once=once,
+        )
+
     def action_run_terminal_command(
         self,
         *,
@@ -7418,8 +7526,8 @@ class DataPugApp(App):
         initial_mode: CommandMode = "non_interactive",
         cwd_override: Path | None = None,
     ) -> None:
-        """Open the same-terminal command runner modal (non-interactive streaming or interactive suspend)."""
-        if self._modal_open() or self._closing:
+        """Open the command runner modal with workspace dbt IntelliSense and terminal execution."""
+        if not self._workspace_ready or self._modal_open() or self._closing:
             return
         if self.runs.busy:
             self._set_status("Wait for or cancel the active run before starting another command.")
@@ -7427,10 +7535,24 @@ class DataPugApp(App):
         home = self._dbt_home or (self.session.dbt_project_dir if self.session.dbt_enabled else "")
         project_root = cwd_override or (Path(home) if home else None)
         repo_root = self._enclosing_git_root(home) if home else cwd_override
+        history = tuple(self._command_history.get(self._workspace_key, ()))
+        origin_workspace = self._workspace_key
 
-        def chosen(spec: CommandSpec | None) -> None:
-            if spec is not None:
-                self.execute_command_spec(spec)
+        def chosen(launch: CommandLaunch | None) -> None:
+            if launch is None or self._closing or self._workspace_key != origin_workspace:
+                return
+            self._record_command_history(launch.raw_command, launch.parsed_dbt)
+            dbt_dir = self.session.dbt_project_dir if self.session.dbt_enabled else ""
+            if (
+                launch.spec.mode == "non_interactive"
+                and launch.parsed_dbt is not None
+                and launch.parsed_dbt.structured
+                and dbt_dir
+                and launch.spec.cwd.resolve() == Path(dbt_dir).resolve()
+            ):
+                self._execute_parsed_dbt_command(dbt_dir, launch.parsed_dbt)
+            else:
+                self.execute_command_spec(launch.spec)
 
         self.push_screen(
             CommandRunnerScreen(
@@ -7439,6 +7561,7 @@ class DataPugApp(App):
                 repo_root=repo_root,
                 initial_command=initial_command,
                 initial_mode=initial_mode,
+                history=history,
             ),
             chosen,
         )

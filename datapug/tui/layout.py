@@ -177,15 +177,38 @@ class WorkspaceLayout:
             pin_bar.styles.margin = margin
         if fn_heading.styles.margin != margin:
             fn_heading.styles.margin = margin
-        available = app.size.width - offset - (0 if header.has_class("narrow") else 15)
-        # GUARD: Never hide #tab-new; always keep New query reachable in the header.
+        sidebar_w = 3 if app.query_one("#show-sidebar").display else 0
+        bar_width = app.size.width - header.styles.padding.width - sidebar_w
+        if not self.compact and explorer.display and bench.display:
+            pin_bar_width = max(0, bar_width - target_x + header.styles.padding.left)
+        else:
+            brand_w = 3 if (header.has_class("narrow") or header.has_class("single-line")) else 15
+            pin_bar_width = max(0, bar_width - brand_w)
+        tab_w = 24 if header.has_class("narrow") else 30
+        slots = min(3, max(1, len(app._open_pages)))
+        lineage_w = 24 if app.query_one("#lineage-tab").display else 0
+        spare = pin_bar_width - tab_w * slots - lineage_w
+        # GUARD: Never hide #tab-new or #header-command; always keep New query and Command reachable.
         new = app.query_one("#tab-new", Button)
         new.display = True
-        new.label = "+ Query" if available >= 64 else "+"
+        cmd = app.query_one("#header-command", Button)
+        cmd.display = True
+        if header.has_class("narrow") or spare < 12:
+            new.label = "+"
+            cmd.label = ">_"
+        elif spare >= 23:
+            new.label = "+ Query"
+            cmd.label = ">_ Command"
+        elif spare >= 19:
+            new.label = "+ Query"
+            cmd.label = ">_ Cmd"
+        else:
+            new.label = "+"
+            cmd.label = ">_ Cmd"
+        cmd.set_class(header.has_class("narrow") or spare < 16, "compact-cmd")
         links = app.query_one("#workspace-links")
-        # Leave the first three fixed-width tab slots fully clickable before adding shortcuts.
-        slots = min(3, len(app._open_pages))
-        links.display = not self.compact and available >= max(98, 30 * slots + 55)
+        # Leave the first three fixed-width tab slots plus primary header actions clickable before shortcuts.
+        links.display = not self.compact and spare >= 48
         app.query_one("#nav-lineage").display = app.session.dbt_enabled and not app.lineage.is_open
         app.query_one("#nav-runs").display = app.session.dbt_enabled
         app.query_one("#nav-git").display = app._sidebar.git.display
