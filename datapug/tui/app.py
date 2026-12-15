@@ -29,6 +29,7 @@ from textual.containers import Horizontal, HorizontalScroll, Vertical
 from textual.css.query import NoMatches
 from textual.content import Content
 from textual.driver import Driver
+from textual.errors import NoWidget
 from textual.screen import ModalScreen, Screen
 from textual.timer import Timer
 from textual.widget import Widget
@@ -118,7 +119,7 @@ from .destinations import ProtectionScreen, SetupSourceScreen
 from .dreams import DreamInbox
 from .diff_view import DiffController, LineageDiffPopup, UnifiedDiffBar
 from .model_badges import WorkspaceModelBadges, collect_workspace_badges
-from .editing import CursorPosition, adjust_sql_indent
+from .editing import CursorPosition, DraftTextArea, adjust_sql_indent, shift_select_input
 from .editor_tools import FindBar, ProjectSearchScreen, format_editor
 from .git_status import GitStatusButton, GitStatusScreen
 from .inline_git import InlineGit
@@ -260,6 +261,14 @@ class IdeScreen(Screen):
         return (self.app.query_one(QueryToolbar).has_focus_within or self.app.query_one("#document-header").has_focus_within
                 or self.app.query_one(AssistantSlot).has_focus_within
                 or (self.focused is not None and any(isinstance(parent, ProblemsDock) for parent in self.focused.ancestors)))
+
+    def _forward_event(self, event: events.Event) -> None:
+        if (not event.is_forwarded and isinstance(event, events.MouseDown)
+                and event.button == 1 and event.shift and not event.ctrl and not event.meta
+                and not self.app.mouse_captured and self._ide._shift_select_input(event)):
+            event._set_forwarded()
+            return
+        super()._forward_event(event)
 
     def action_dismiss_transient(self) -> None:
         lineage = self._ide.lineage
@@ -724,6 +733,16 @@ class DataPugApp(App):
         """The IDE runs on `IdeScreen`, whose tab does not walk the panes."""
         return IdeScreen(id="_default")
 
+    def _shift_select_input(self, event: events.MouseDown) -> bool:
+        try:
+            widget, region = self.screen.get_widget_at(*event.screen_offset)
+        except NoWidget:
+            return False
+        if not isinstance(widget, Input) or not shift_select_input(widget, event, region):
+            return False
+        self.screen.clear_selection()
+        return True
+
     async def on_event(self, event: events.Event) -> None:
         if (self._opening is not None and self._workspace_ready and not event.is_forwarded
                 and isinstance(event, (events.Key, events.Paste, events.MouseDown))):
@@ -748,6 +767,8 @@ class DataPugApp(App):
             if (captured := self.mouse_captured) is not None:
                 if isinstance(captured, TextArea):
                     captured._end_mouse_selection()
+                elif isinstance(captured, Input):
+                    captured._end_selecting()
                 captured.release_mouse()
             if isinstance(event, events.AppBlur):
                 self.screen.suppress_click()
@@ -760,6 +781,8 @@ class DataPugApp(App):
                 target = self.screen.get_focusable_widget_at(*event.screen_offset)
                 if isinstance(target, PaneSplitter) and target.can_drag:
                     target.capture_mouse()
+                elif event.shift and not event.ctrl and not event.meta and self._shift_select_input(event):
+                    return
         await super().on_event(event)
 
     # -- layout -------------------------------------------------------------
@@ -880,7 +903,7 @@ class DataPugApp(App):
                                 yield YamlForm(self._apply_yaml_form, load_tests=self._yaml_tests, id="yaml-form")
                                 with Vertical(id="dbt-compiled-pane"):
                                     yield Static("", id="dbt-compiled-status", markup=False)
-                                    yield TextArea("", read_only=True, soft_wrap=True, id="dbt-compiled-sql")
+                                    yield DraftTextArea("", read_only=True, soft_wrap=True, id="dbt-compiled-sql")
                                     with HorizontalScroll(id="dbt-compiled-actions"):
                                         yield Button("Preview Model", id="dbt-preview-model", compact=True)
                                         yield Button("Preview CTE", id="dbt-preview-cte", compact=True,
@@ -932,7 +955,7 @@ class DataPugApp(App):
                             yield ResultsTable(id="results-table", session=self.session, zebra_stripes=True, cursor_type="cell")
                             yield Static(_EMPTY_RESULTS, id="results-status", markup=False)
                         with TabPane("SQL", id="tab-sql"):
-                            yield TextArea("", read_only=True, soft_wrap=False, id="sql-text")
+                            yield DraftTextArea("", read_only=True, soft_wrap=False, id="sql-text")
                         with TabPane("History", id="tab-history"):
                             yield DataTable(id="history-table", zebra_stripes=True, cursor_type="row")
                         with TabPane("Problems", id="tab-problems"):

@@ -22,6 +22,7 @@ from datapug.dbt_index import DbtIndex
 from datapug.dbt_investigation import verify_inputs
 from datapug.dbt_profiles import postgres_route
 from datapug.dbt_run import prepare_dbt_run
+from .editing import DraftTextArea
 
 if TYPE_CHECKING:
     from .app import DataPugApp
@@ -64,7 +65,7 @@ class AttachmentScreen(_EvidenceScreen):
     def compose(self) -> ComposeResult:
         with VerticalScroll(classes='evidence'):
             yield Static('Attach ' + self.attachment.label, markup=False)
-            yield TextArea(self.attachment.preview, read_only=True)
+            yield DraftTextArea(self.attachment.preview, read_only=True)
             yield Static(f'Provider model: {self.provider[1].model}. Only this metadata and your question; no tools or history.',
                          id='evidence-status', markup=False)
             with Horizontal():
@@ -190,12 +191,12 @@ class RegressionScreen(_EvidenceScreen):
         with VerticalScroll(classes='evidence'):
             yield Static('Explain failing test and propose regression')
             yield Select([], prompt='Affected model', id='regression-model')
-            yield TextArea('', read_only=True, id='regression-evidence')
+            yield DraftTextArea('', read_only=True, id='regression-evidence')
             with Horizontal():
                 yield Button('Send reviewed evidence', id='regression-send', variant='primary', compact=True, disabled=True)
                 yield Button('Attach to chat', id='regression-attach', compact=True, disabled=True)
             yield Static('', markup=False, id='regression-explanation')
-            yield TextArea('', read_only=True, id='regression-diff')
+            yield DraftTextArea('', read_only=True, id='regression-diff')
             yield Static('Loading verified local metadata...', id='evidence-status', markup=False)
             yield Static('Validation: not run', id='regression-receipts', markup=False)
             with Horizontal():

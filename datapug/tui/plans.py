@@ -13,6 +13,8 @@ from textual.containers import Horizontal, Vertical
 from textual.screen import ModalScreen
 from textual.widgets import Button, Static, TextArea
 
+from .editing import DraftTextArea
+
 
 IMPORT_LIMIT = 64_000
 QUALS = ("Filter", "Index Cond", "Recheck Cond", "Hash Cond", "Merge Cond", "Join Filter",
@@ -120,7 +122,7 @@ class ImportActualPlan(ModalScreen[dict | None]):
     def compose(self) -> ComposeResult:
         with Vertical(classes="plan-dialog"):
             yield Static("Import actual plan · paste PostgreSQL JSON · local data only", markup=False)
-            yield TextArea(id="actual-plan-json", tab_behavior="focus")
+            yield DraftTextArea(id="actual-plan-json", tab_behavior="focus")
             yield Static("", id="actual-plan-error", markup=False)
             with Horizontal():
                 yield Button("Import", variant="primary", id="import-plan")
@@ -155,7 +157,7 @@ class PlanComparison(ModalScreen):
     def compose(self) -> ComposeResult:
         with Vertical(classes="plan-dialog"):
             yield Static(f"Pinned vs current estimate · {self.source} · planner costs, not elapsed time", markup=False)
-            yield TextArea(self.changes, read_only=True, soft_wrap=False, tab_behavior="focus")
+            yield DraftTextArea(self.changes, read_only=True, soft_wrap=False, tab_behavior="focus")
             yield Button("Close", id="close-comparison")
 
     def discard(self) -> None:

@@ -1179,7 +1179,8 @@ class QueryTextArea(DraftTextArea):
                 event.prevent_default()
                 event.stop()
                 return
-        if not self.show_line_numbers or event.button != 1 or event.x - self.gutter.left != self.gutter_width - 2:
+        if (not self.show_line_numbers or event.button != 1 or event.shift or event.ctrl or event.meta
+                or event.x - self.gutter.left != self.gutter_width - 2):
             return  # Textual's normal mouse-selection handler still runs.
         y = event.y - self.gutter.top + self.scroll_offset.y
         line = self._folded.visual_line(y)

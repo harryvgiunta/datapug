@@ -322,7 +322,7 @@ class AIDiagnosticsScreen(ModalScreen):
                 id="ai-log-notice",
                 markup=False,
             )
-            yield TextArea("", read_only=True, soft_wrap=True, id="ai-log-text")
+            yield DraftTextArea("", read_only=True, soft_wrap=True, id="ai-log-text")
             with Horizontal(id="ai-log-buttons"):
                 yield Button("Copy logs", id="ai-log-copy")
                 yield Button("Refresh", id="ai-log-refresh")
