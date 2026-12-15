@@ -147,6 +147,7 @@ class WorkspaceLayout:
         bench = app.query_one("#work-bench")
         pin_bar = app.query_one("#page-pin-bar")
         fn_heading = app.query_one("#function-heading")
+        target_x: int | None = None
         if not self.compact and explorer.display and bench.display:
             target_x = bench.region.x
             if target_x == 0:
@@ -179,7 +180,7 @@ class WorkspaceLayout:
             fn_heading.styles.margin = margin
         sidebar_w = 3 if app.query_one("#show-sidebar").display else 0
         bar_width = app.size.width - header.styles.padding.width - sidebar_w
-        if not self.compact and explorer.display and bench.display:
+        if target_x is not None:
             pin_bar_width = max(0, bar_width - target_x + header.styles.padding.left)
         else:
             brand_w = 3 if (header.has_class("narrow") or header.has_class("single-line")) else 15
