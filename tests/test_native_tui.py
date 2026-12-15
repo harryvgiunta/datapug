@@ -147,6 +147,211 @@ async def test_editor_click_selects_caret_word_and_logical_line():
 
 
 @async_test
+async def test_editor_shift_click_highlights_between_clicks_across_lines_wraps_and_drags():
+    from textual._xterm_parser import XTermParser
+    from textual.widgets.text_area import Selection
+
+    session = Session()
+    session.update_settings(intellisense=False)
+    app = DataPugApp(session)
+    async with app.run_test(size=(110, 42)) as pilot:
+        editor = app.editor
+        word = "注文.order_id"
+        middle = "\tSELECT " + "value, " * 20 + word + "  FROM orders;"
+        sql = "-- before\r\n" + middle + "\r\n-- after"
+        editor.soft_wrap = True
+        editor.load_text(sql)
+        await pilot.pause()
+
+        def offset_of(location):
+            point = editor.wrapped_document.location_to_offset(location) - editor.scroll_offset
+            return (editor.gutter.left + editor.gutter_width + point.x, editor.gutter.top + point.y)
+
+        start = (1, middle.index("SELECT"))
+        mid = (1, middle.index(word) + len(word))
+        after = (2, len("-- af"))
+        before = (0, len("-- "))
+
+        # Forward selection across tabs, soft-wrap, wide characters, and CRLF lines.
+        assert await pilot.click(editor, offset=offset_of(start))
+        assert editor.selection == Selection.cursor(start)
+        assert await pilot.click(editor, offset=offset_of(mid), shift=True)
+        assert editor.selection == Selection(start, mid)
+        assert editor.selected_text == middle[start[1]:mid[1]]
+
+        # Subsequent Shift+Click keeps the original anchor, both forward and backward.
+        assert await pilot.click(editor, offset=offset_of(after), shift=True)
+        assert editor.selection == Selection(start, after)
+        assert editor.selected_text == middle[start[1]:] + "\r\n-- af"
+        assert await pilot.click(editor, offset=offset_of(before), shift=True)
+        assert editor.selection == Selection(start, before)
+        assert editor.selected_text == "before\r\n" + middle[:start[1]]
+
+        # Rapid double Shift+Click keeps the anchor instead of triggering word selection.
+        assert await pilot.click(editor, offset=offset_of(mid), shift=True, times=2)
+        assert editor.selection == Selection(start, mid)
+        assert editor.selected_text == middle[start[1]:mid[1]]
+
+        # Shift+Click back onto the anchor collapses cleanly to that caret.
+        assert await pilot.click(editor, offset=offset_of(start), shift=True)
+        assert editor.selection == Selection.cursor(start) and not editor.selected_text
+
+        # Shift+MouseDown followed by drag preserves the first click's anchor.
+        drag_mid = (1, middle.index("value, ") + 7)
+        await pilot.mouse_down(editor, offset=offset_of(drag_mid), shift=True)
+        await pilot.hover(editor, offset=offset_of(mid))
+        await pilot.mouse_up(editor, offset=offset_of(mid), shift=True)
+        assert editor.selection == Selection(start, mid)
+        assert editor.selected_text == middle[start[1]:mid[1]]
+
+        # Keyboard extension, copy, replacement, and undo interoperate normally.
+        await pilot.press("shift+right", "ctrl+c")
+        assert editor.selected_text == middle[start[1]:mid[1] + 1]
+        assert app.clipboard == middle[start[1]:mid[1] + 1]
+        await pilot.press("x")
+        assert editor.text != sql
+        await pilot.press("ctrl+z")
+        assert editor.text == sql
+
+        # Double-clicking a word then Shift+Clicking extends from the word start.
+        word_loc = (1, middle.index("_"))
+        line_end = (1, len(middle))
+        assert await pilot.click(editor, offset=offset_of(word_loc), times=2)
+        assert editor.selected_text == word
+        assert await pilot.click(editor, offset=offset_of(line_end), shift=True)
+        assert editor.selection == Selection((1, middle.index(word)), line_end)
+        assert editor.selected_text == middle[middle.index(word):]
+
+        # Plain click afterwards collapses selection; non-Shift modifiers and right-click do not extend.
+        assert await pilot.click(editor, offset=offset_of(before))
+        assert editor.selection == Selection.cursor(before)
+        await pilot.click(editor, offset=offset_of(after), shift=True, control=True)
+        assert editor.selection == Selection.cursor(before) and not editor.selected_text
+        await pilot.click(editor, offset=offset_of(after), shift=True, meta=True)
+        assert editor.selection == Selection.cursor(after) and not editor.selected_text
+        assert await pilot.click(editor, offset=offset_of(before))
+        await pilot.click(editor, offset=offset_of(after), shift=True, button=3)
+        assert editor.selection == Selection.cursor(after) and not editor.selected_text
+
+        # End-to-end SGR mouse escape sequences through XTermParser (click + Shift+Click).
+        parser = XTermParser()
+        p1 = editor.region.offset + offset_of((0, 3))
+        p2 = editor.region.offset + offset_of((0, 9))
+        for seq in (
+            f"\x1b[<0;{p1.x + 1};{p1.y + 1}M\x1b[<0;{p1.x + 1};{p1.y + 1}m",
+            f"\x1b[<4;{p2.x + 1};{p2.y + 1}M\x1b[<4;{p2.x + 1};{p2.y + 1}m",
+        ):
+            for msg in parser.feed(seq):
+                app.post_message(msg)
+            await pilot.pause()
+        assert editor.selection == Selection((0, 3), (0, 9))
+        assert editor.selected_text == "before"
+
+
+@async_test
+async def test_shift_click_across_folds_ghost_diffs_readonly_views_and_inputs():
+    from textual._xterm_parser import XTermParser
+    from textual.widgets.input import Selection as InputSelection
+    from textual.widgets.text_area import Selection
+
+    from datapug.tui.inline_git import inline_changes
+
+    session = Session()
+    session.update_settings(intellisense=False)
+    app = DataPugApp(session)
+    async with app.run_test(size=(130, 44)) as pilot:
+        editor = app.editor
+        sql = "WITH alpha AS (\n  SELECT 1 AS id\n)\nSELECT id FROM alpha;\nSELECT 42;"
+        editor.load_text(sql)
+        await pilot.pause()
+
+        def offset_of(widget, location):
+            point = widget.wrapped_document.location_to_offset(location) - widget.scroll_offset
+            return (widget.gutter.left + widget.gutter_width + point.x, widget.gutter.top + point.y)
+
+        # Collapse the CTE, then click above and Shift+Click below the fold.
+        await pilot.press("f7")
+        assert editor.virtual_size.height == 3
+        assert await pilot.click(editor, offset=offset_of(editor, (0, 5)))
+        assert await pilot.click(editor, offset=offset_of(editor, (4, 9)), shift=True)
+        assert editor.selection == Selection((0, 5), (4, 9))
+        assert editor.selected_text == "alpha AS (\n  SELECT 1 AS id\n)\nSELECT id FROM alpha;\nSELECT 42"
+
+        # Shift+Clicking the gutter fold column extends selection instead of toggling the fold.
+        fold_y = editor.wrapped_document.location_to_offset((0, 0)).y - editor.scroll_offset.y
+        assert await pilot.click(editor, offset=(editor.gutter.left + editor.gutter_width - 2, editor.gutter.top + fold_y), shift=True)
+        assert editor.virtual_size.height == 3
+        assert editor.selection == Selection((0, 5), (0, 0))
+        assert editor.selected_text == "WITH "
+
+        # Inline git diff ghost lines do not hijack Shift+Click, while real lines across them map accurately.
+        await pilot.press("f7")
+        old_sql = "SELECT 1;\nSELECT deleted_line;\nSELECT 2;"
+        new_sql = "SELECT 1;\nSELECT kept_line;\nSELECT 2;"
+        editor.load_text(new_sql)
+        await pilot.pause()
+        editor.set_inline_diff(inline_changes(old_sql, new_sql))
+        await pilot.pause()
+        assert "deleted_line" in editor.render_line(1).text
+        assert await pilot.click(editor, offset=offset_of(editor, (0, 7)))
+        ghost_y = editor.gutter.top + 1  # Deleted line rendered above row 1.
+        await pilot.click(editor, offset=(editor.gutter.left + editor.gutter_width + 3, ghost_y), shift=True)
+        assert editor.selection == Selection.cursor((0, 7))
+        assert await pilot.click(editor, offset=offset_of(editor, (2, 8)), shift=True)
+        assert editor.selection == Selection((0, 7), (2, 8))
+        assert editor.selected_text == "1;\nSELECT kept_line;\nSELECT 2"
+
+        # Read-only SQL preview pane (#sql-text) also supports Shift+Click selection and copy.
+        editor.set_inline_diff(None)
+        await pilot.press("ctrl+k")
+        await pilot.pause()
+        preview = app.query_one("#sql-text", TextArea)
+        assert preview.text == new_sql
+        assert await pilot.click(preview, offset=offset_of(preview, (0, 7)))
+        assert await pilot.click(preview, offset=offset_of(preview, (1, 11)), shift=True)
+        assert preview.selected_text == "1;\nSELECT kept"
+        await pilot.press("ctrl+c")
+        assert app.clipboard == "1;\nSELECT kept"
+
+        # Single-line Input (#find-query) supports click -> Shift+Click forward, backward, and drag.
+        editor.focus()
+        await pilot.press("ctrl+f")
+        find_input = app.query_one("#find-query", Input)
+        find_input.value = "alpha beta gamma"
+        await pilot.pause()
+
+        def input_offset(index):
+            return (find_input.gutter.left + index - find_input.scroll_offset.x, find_input.gutter.top)
+
+        assert await pilot.click(find_input, offset=input_offset(6))
+        assert find_input.selection == InputSelection.cursor(6)
+        assert await pilot.click(find_input, offset=input_offset(10), shift=True)
+        assert find_input.selection == InputSelection(6, 10)
+        assert find_input.selected_text == "beta"
+        assert await pilot.click(find_input, offset=input_offset(0), shift=True)
+        assert find_input.selection == InputSelection(6, 0)
+        assert find_input.selected_text == "alpha "
+
+        # Shift+Drag in Input keeps the first click's anchor, and plain click collapses.
+        await pilot.mouse_down(find_input, offset=input_offset(10), shift=True)
+        await pilot.hover(find_input, offset=input_offset(16))
+        await pilot.mouse_up(find_input, offset=input_offset(16), shift=True)
+        assert find_input.selection == InputSelection(6, 16)
+        assert find_input.selected_text == "beta gamma"
+        assert await pilot.click(find_input, offset=input_offset(2))
+        assert find_input.selection == InputSelection.cursor(2)
+
+        # SGR Shift+Click through App.on_event also extends selection in Input.
+        parser = XTermParser()
+        p2 = find_input.region.offset + input_offset(10)
+        for msg in parser.feed(f"\x1b[<4;{p2.x + 1};{p2.y + 1}M\x1b[<4;{p2.x + 1};{p2.y + 1}m"):
+            app.post_message(msg)
+        await pilot.pause()
+        assert find_input.selection == InputSelection(2, 10)
+        assert find_input.selected_text == "pha beta"
+
+
+@async_test
 async def test_source_menu_does_not_swallow_editor_or_run_clicks(parquet_source, d1_source):
     session = Session({parquet_source.id: parquet_source, d1_source.id: d1_source})
     app = DataPugApp(session)

@@ -13,6 +13,7 @@ from textual.widgets import Button, Select, Static, TextArea
 
 from datapug.engine.datasources import EngineError
 from datapug.engine.pg_workload import Evidence, collect_workload
+from .editing import DraftTextArea
 from .session import Session
 
 
@@ -79,14 +80,14 @@ class PgWorkloadScreen(ModalScreen[None]):
         with Vertical():
             yield Static('PostgreSQL workload and index evidence')
             yield Select(tables, prompt='Optional table for index review', id='workload-table')
-            yield TextArea('', id='workload-sql', tab_behavior='focus', tooltip='Optional: one native query you approve for a local estimate.')
+            yield DraftTextArea('', id='workload-sql', tab_behavior='focus', tooltip='Optional: one native query you approve for a local estimate.')
             with Horizontal(id='workload-actions'):
                 yield Button('Read counters', id='workload-read', compact=True,
                              tooltip='Read existing statistics once for this role/database. No SQL text or provider request.')
                 yield Button('Read + estimate', id='workload-plan', compact=True, disabled=True,
                              tooltip='Refresh counters and plan this exact query without executing it. Planning may evaluate immutable functions.')
                 yield Button('Close', id='workload-close', compact=True)
-            yield TextArea('No evidence collected.', id='workload-output', read_only=True, tab_behavior='focus')
+            yield DraftTextArea('No evidence collected.', id='workload-output', read_only=True, tab_behavior='focus')
 
     def on_mount(self) -> None:
         self.query_one('#workload-sql', TextArea).border_title = 'Optional statement to estimate'

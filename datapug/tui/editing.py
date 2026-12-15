@@ -4,7 +4,9 @@ import re
 
 from textual import events
 from textual.binding import Binding
-from textual.widgets import Static, TextArea
+from textual.geometry import Region
+from textual.widgets import Input, Static, TextArea
+from textual.widgets.input import Selection as InputSelection
 from textual.widgets.text_area import Document, Edit, EditResult, Location, Selection
 
 from datapug.formatting import FormattingProfile
@@ -23,6 +25,17 @@ class _IndentEdit(Edit):
         # Redo invokes do() again; undo restores Edit's original selection.
         self._updated_selection = self.selection_after
         return result
+
+
+def shift_select_input(widget: Input, event: events.MouseDown, region: Region) -> bool:
+    if not widget.has_focus or widget.loading or widget.disabled:
+        return False
+    offset_x = event.screen_x - region.x - widget.gutter.left
+    widget._pause_blink(visible=True)
+    widget.selection = InputSelection(widget.selection.start, widget._cell_offset_to_index(offset_x))
+    widget._selecting = True
+    widget.capture_mouse()
+    return True
 
 
 def _next_indent(column: int, profile: FormattingProfile, tab_width: int) -> str:
@@ -221,6 +234,18 @@ class DraftTextArea(TextArea):
                     event.stop()
                     event.prevent_default()
                     self._replace_via_keyboard("\n" + indent[0], *self.selection)
+
+    async def _on_mouse_down(self, event: events.MouseDown) -> None:
+        if event.button != 1 or not event.shift or event.ctrl or event.meta:
+            return
+        event.prevent_default()
+        target = self.get_target_document_location(event)
+        self._selecting = True
+        self.selection = Selection(self.selection.start, target)
+        self.check_snippet_selection()
+        self.capture_mouse()
+        self._pause_blink(visible=False)
+        self.history.checkpoint()
 
     def on_click(self, event: events.Click) -> None:
         if event.button != 1 or event.chain not in (2, 3) or event.shift or event.ctrl or event.meta:

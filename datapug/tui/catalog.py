@@ -9,10 +9,11 @@ from textual.app import ComposeResult
 from textual.binding import Binding
 from textual.containers import Horizontal, Vertical
 from textual.screen import ModalScreen
-from textual.widgets import Button, Input, Static, TextArea
+from textual.widgets import Button, Input, Static
 
 from datapug.engine import DataSource
 from datapug.sql import CatalogObject, RoutineDef, quote_identifier, relation_parts
+from .editing import DraftTextArea
 
 
 @dataclass(frozen=True)
@@ -144,7 +145,7 @@ class CatalogDefinitionScreen(ModalScreen):
         title = "View query" if kind in {"view", "materialized view"} else f"{kind.capitalize()} definition"
         with Vertical():
             yield Static(Text(f"{title} · {self.link.title}"), classes="pane-title")
-            yield TextArea(self.definition, id="catalog-definition-text", read_only=True, show_line_numbers=True)
+            yield DraftTextArea(self.definition, id="catalog-definition-text", read_only=True, show_line_numbers=True)
             with Horizontal():
                 yield Button("Copy", id="catalog-definition-copy")
                 yield Button("Close", id="catalog-definition-close")
