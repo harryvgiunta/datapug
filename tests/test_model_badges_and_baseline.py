@@ -309,7 +309,7 @@ async def test_failed_run_badge_in_schema_dbt_explorer_and_lineage_clears_on_pas
 
 
 @async_test
-async def test_pending_ai_review_badge_pre_apply_and_post_apply_across_views(tmp_path, monkeypatch):
+async def test_pending_ai_review_badge_and_auto_apply_across_views(tmp_path):
     repo = _make_sqlite_dbt_repo(tmp_path / "shop")
     app = _app_for_repo(tmp_path, repo, auto_accept=False)
 
@@ -323,7 +323,7 @@ async def test_pending_ai_review_badge_pre_apply_and_post_apply_across_views(tmp
 
     install_omp(
         app.session,
-        script_steps([("write_file", {"path": "models/staging/stg_orders.sql", "content": ai_sql})], reply="Updated stg_orders."),
+        script_steps(disk_writes={"models/staging/stg_orders.sql": ai_sql}, reply="Updated stg_orders."),
         config=None,
     )
     async with app.run_test(size=(155, 50)) as pilot:
@@ -340,50 +340,23 @@ async def test_pending_ai_review_badge_pre_apply_and_post_apply_across_views(tmp
         app.lineage.show_sql()
         await pilot.pause()
 
-        # Ask AI with auto_accept=False -> creates PRE-APPLY pending proposal.
+        # 1) Ask AI with auto_accept=False -> OMP edits live on disk in unlocked ShadowGit AI_REVIEW -> [AI] badge!
         app.action_ai()
         await pilot.pause()
         app.ai_panel.query_one("#ai-input", TextArea).load_text("Convert amount to cents")
         app.ai_panel.action_send()
         await finish(app, pilot)
+        await pilot.pause(0.25)
+        await app.workers.wait_for_complete()
 
-        # 1) Pre-Apply pending AI edit shows [AI] in Schema Explorer, dbt Files Explorer, Lineage Inspector & Canvas!
+        mgr = app.diff_controller.active_manager()
+        assert mgr is not None and mgr.mode == DiffMode.AI_REVIEW and not mgr.is_locked("models/staging/stg_orders.sql")
         assert "[AI]" in _schema_label(app, "stg_orders")
         assert "[AI]" not in _schema_label(app, "fct_revenue")
         assert "[AI]" in _dbt_file_label(app, "models/staging/stg_orders.sql")
         assert app.lineage.canvas.model_badges.for_node(stg_key).ai_pending
         title_text = str(app.query_one("#lineage-title", Static).content)
         assert "[AI]" in title_text
-
-        # 2) Clicking manual Apply writes unlocked directly to GIT_DIFF -> [AI] clears and [GIT~] appears!
-        assert await pilot.click(app.ai_panel.query_one("#ai-apply", Button))
-        await pilot.pause(0.3)
-        await app.workers.wait_for_complete()
-        await pilot.pause(0.15)
-        mgr = app.diff_controller.active_manager()
-        assert mgr is not None and mgr.mode == DiffMode.GIT_DIFF
-        assert "[AI]" not in _schema_label(app, "stg_orders") and "[GIT~]" in _schema_label(app, "stg_orders")
-        assert "[AI]" not in _dbt_file_label(app, "models/staging/stg_orders.sql") and "[GIT~]" in _dbt_file_label(app, "models/staging/stg_orders.sql")
-
-        # 3) Auto-accept writes automatically and enters post-Apply shadow-git AI_REVIEW -> [AI] badge active!
-        app.session.update_settings(ai_auto_accept=True)
-        ai_sql_v2 = ai_sql + "-- auto-accepted edit\n"
-        install_omp(
-            app.session,
-            script_steps([("write_file", {"path": "models/staging/stg_orders.sql", "content": ai_sql_v2})], reply="Auto-updated stg_orders."),
-            config=None,
-        )
-        app.ai_chats.providers_changed()
-        app.ai_panel.query_one("#ai-input", TextArea).load_text("Annotate stg_orders")
-        app.ai_panel.action_send()
-        await finish(app, pilot)
-        await pilot.pause(0.3)
-        await app.workers.wait_for_complete()
-        mgr = app.diff_controller.active_manager()
-        assert mgr is not None and mgr.mode == DiffMode.AI_REVIEW
-        assert "[AI]" in _schema_label(app, "stg_orders")
-        assert "[AI]" in _dbt_file_label(app, "models/staging/stg_orders.sql")
-        assert app.lineage.canvas.model_badges.for_node(stg_key).ai_pending
 
         # Check Lineage Canvas renders AI badge visibly.
         app.lineage.open_graph()
@@ -393,7 +366,7 @@ async def test_pending_ai_review_badge_pre_apply_and_post_apply_across_views(tmp
         app.lineage.show_sql()
         await pilot.pause()
 
-        # 4) Accepting all AI edits transitions to GIT_DIFF -> [AI] clears and [GIT~] appears!
+        # 2) Keeping all AI edits transitions to GIT_DIFF -> [AI] clears and [GIT~] appears!
         assert await pilot.click("#diff-bulk")
         assert await pilot.click("#diff-accept-all")
         await pilot.pause(0.3)
@@ -407,43 +380,54 @@ async def test_pending_ai_review_badge_pre_apply_and_post_apply_across_views(tmp
         assert not app.lineage.canvas.model_badges.for_node(stg_key).ai_pending
         assert app.lineage.canvas.model_badges.for_node(stg_key).git_status == "modified"
 
+        # 3) Auto-accept ON records applied turn directly in GIT_DIFF ([GIT~], not [AI])!
+        app.session.update_settings(ai_auto_accept=True)
+        ai_sql_v2 = ai_sql + "-- auto-applied edit\n"
+        install_omp(
+            app.session,
+            script_steps(disk_writes={"models/staging/stg_orders.sql": ai_sql_v2}, reply="Auto-updated stg_orders."),
+            config=None,
+        )
+        app.ai_chats.providers_changed()
+        app.ai_panel.query_one("#ai-input", TextArea).load_text("Annotate stg_orders")
+        app.ai_panel.action_send()
+        await finish(app, pilot)
+        await pilot.pause(0.3)
+        await app.workers.wait_for_complete()
+        assert mgr.mode == DiffMode.GIT_DIFF
+        assert "[AI]" not in _schema_label(app, "stg_orders") and "[GIT~]" in _schema_label(app, "stg_orders")
+        assert mgr.shadow.list_turn_history()[0].status == "applied"
+
 
 @async_test
-async def test_lineage_accept_clears_only_published_model_with_companion_still_staged(tmp_path):
+async def test_lineage_accept_clears_only_selected_model_with_companion_still_pending(tmp_path):
     repo = _make_sqlite_dbt_repo(tmp_path / "shop")
-    app = _app_for_repo(tmp_path, repo)
+    app = _app_for_repo(tmp_path, repo, auto_accept=False)
     orders = "models/staging/stg_orders.sql"
     revenue = "models/marts/fct_revenue.sql"
-    original = (repo / revenue).read_text()
-    updated = (repo / orders).read_text() + "-- reviewed\n"
-    install_omp(app.session, script_steps([
-        ("write_file", {"path": orders, "content": updated}),
-    ]), config=None)
-    app.session.update_settings(ai_auto_accept=True)
+    original_rev = (repo / revenue).read_text()
+    updated_orders = (repo / orders).read_text() + "-- reviewed\n"
+    updated_rev = original_rev + "-- pending companion\n"
+    install_omp(
+        app.session,
+        script_steps(disk_writes={orders: updated_orders, revenue: updated_rev}, reply="Updated both models."),
+        config=None,
+    )
 
     async with app.run_test(size=(160, 56)) as pilot:
         await settle_catalog(app, pilot)
         app.open_dbt_file(str(repo), orders)
         app.action_ai()
         await pilot.pause()
-        app.ai_panel.query_one("#ai-input", TextArea).load_text("Annotate staging")
+        app.ai_panel.query_one("#ai-input", TextArea).load_text("Annotate staging and revenue")
         app.ai_panel.action_send()
         await finish(app, pilot)
-        assert (repo / orders).read_text() == updated
+        assert (repo / orders).read_text() == updated_orders
+        assert (repo / revenue).read_text() == updated_rev
         mgr = app.diff_controller.active_manager()
-        assert mgr is not None and mgr.mode == DiffMode.AI_REVIEW and mgr.is_locked(orders)
-
-        app.session.update_settings(ai_auto_accept=False)
-        install_omp(app.session, script_steps([
-            ("write_file", {"path": revenue, "content": original + "-- staged\n"}),
-        ]), config=None)
-        app.ai_chats.providers_changed()
-        app.ai_panel.query_one("#ai-input", TextArea).load_text("Annotate revenue")
-        app.ai_panel.action_send()
-        await finish(app, pilot)
-        chat = app.ai_panel.chat
-        assert chat is not None and set(chat.file_patches()) == {revenue}
-        assert not mgr.is_locked(revenue)
+        assert mgr is not None and mgr.mode == DiffMode.AI_REVIEW
+        assert mgr.locked_ai_paths() == {orders, revenue}
+        assert not mgr.is_locked(orders) and not mgr.is_locked(revenue)
 
         app.ai_panel.action_close()
         app.lineage.open_graph()
@@ -461,14 +445,14 @@ async def test_lineage_accept_clears_only_published_model_with_companion_still_s
         assert await pilot.click("#lineage-show-apply")
         await pilot.pause()
         await app.workers.wait_for_complete()
-        assert not mgr.is_locked(orders) and set(app.pending_edits.lineage_patches()) == {revenue}
+        assert mgr.locked_ai_paths() == {revenue}
         assert not canvas.model_badges.for_node(keys[orders]).ai_pending
         assert "[AI]" not in _dbt_file_label(app, orders)
         assert "[AI]" not in _schema_label(app, "stg_orders")
         assert canvas.model_badges.for_node(keys[revenue]).ai_pending
         assert "[AI]" in _dbt_file_label(app, revenue)
         assert "[AI]" in _schema_label(app, "fct_revenue")
-        assert (repo / revenue).read_text() == original and not app.session.history
+        assert not app.session.history
 
 
 @async_test

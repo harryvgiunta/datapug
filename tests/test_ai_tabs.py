@@ -56,7 +56,7 @@ class ConversationHost(App):
     def compose(self) -> ComposeResult:
         yield ConversationTabs(id="conversation-tabs")
         yield TextArea("SELECT 1", id="editor")
-        yield AIPanel(self.session, self.target, self.apply_proposal, self.focus_editor, id="panel")
+        yield AIPanel(self.session, self.target, self.focus_editor, id="panel")
 
     @property
     def panel(self) -> AIPanel:
@@ -72,9 +72,10 @@ class ConversationHost(App):
     def focus_editor(self) -> None:
         self.query_one("#editor", TextArea).focus()
 
-    def apply_proposal(self, proposal: Any) -> None:
-        self.applied.append(proposal)
-        self.query_one("#editor", TextArea).load_text(proposal.body)
+    def _ai_edit_current_sql(self, _target: AITarget, sql: str, description: str) -> dict[str, Any]:
+        self.applied.append((sql, description))
+        self.query_one("#editor", TextArea).load_text(sql)
+        return {"ok": True, "lines": len(sql.splitlines())}
 
     def open_ai_chat(self, chat_id: str | None) -> None:
         if chat_id:
@@ -180,12 +181,11 @@ async def test_compact_live_activity_and_reply_survive_hiding_redraw_and_reopen(
         assert composer.text == "keep this draft"
         await pilot.press("alt+i")
         assert line.is_on_screen and stream_box.display and "Receiving reply" in str(line.content)
-        assert not chat.messages and chat.transcript == "You: A long task\n\n"
+        assert chat.transcript == "You: A long task\n\n"
         finish.set()
         await finish_chat(app, pilot)
         assert not line.display and not stream_box.display and not toggle.display and composer.has_focus
         assert composer.text == "keep this draft"
-        assert chat.messages[-1] == {"role": "assistant", "content": "First part. Still streaming. Done."}
         expected = "You: A long task\n\nAssistant: First part. Still streaming. Done.\n\n"
         assert str(transcript.content) == chat.transcript == session.load_chats()[chat.id]["transcript"] == expected
 
@@ -211,7 +211,7 @@ async def test_runtime_activity_only_shows_safe_phases_between_reply_bursts(sess
         await wait_for_text(pilot, transcript, "Assistant: Beginning.")
         app.focus_editor()
         await pilot.pause()
-        await transport.push({"type": "tool_execution_start", "toolName": "read_file",
+        await transport.push({"type": "tool_execution_start", "toolName": "read",
                               "args": {"path": "models/intermediate/int_orders.sql"}})
         await wait_for_text(pilot, stream, "File read · models/intermediate/int_orders.sql")
         for kind, name, expected in (
@@ -264,7 +264,7 @@ async def test_split_credential_never_reaches_live_or_saved_reply(session):
         assert "test-secret-" not in str(transcript.content)
         finish.set()
         await finish_chat(app, pilot)
-        assert chat.status == "error" and not chat.messages
+        assert chat.status == "error" and "Assistant:" not in chat.transcript
         assert "credential" in str(app.panel.query_one("#ai-status", Static).content)
         assert "test-secret-" not in str(session.load_chats()[chat.id]) + str(transcript.content)
         assert not app.panel.query_one("#ai-activity").display
@@ -344,13 +344,11 @@ async def test_multi_chat_concurrency_tab_switch_and_close_never_abort_other_cha
         if "slow-one" in msg:
             started_first.set()
             await gate_first.wait()
-            await transport.call_host_tool("stage_sql_page", {"sql": "SELECT 111 AS slow_val"})
-            await transport.emit_text("Slow done.")
+            await transport.emit_text("Slow done 111.")
         else:
             started_second.set()
             await gate_second.wait()
-            await transport.call_host_tool("stage_sql_page", {"sql": "SELECT 222 AS fast_val"})
-            await transport.emit_text("Fast done.")
+            await transport.emit_text("Fast done 222.")
         await transport.finish_turn(pid, status="completed", settled=True)
 
     install_omp(session, handler, config=None)
@@ -369,7 +367,7 @@ async def test_multi_chat_concurrency_tab_switch_and_close_never_abort_other_cha
             while chat2.worker is not None:
                 await pilot.pause(0.02)
         assert chat2.status == "idle"
-        assert chat2.proposal is not None and "222" in chat2.proposal.body
+        assert "Fast done 222." in chat2.transcript
         # chat1 must STILL be working cleanly in the background!
         assert chat1.status == "working"
         app.panel.select_chat(chat1.id)
@@ -382,22 +380,20 @@ async def test_multi_chat_concurrency_tab_switch_and_close_never_abort_other_cha
         gate_first.set()
         await finish_chat(app, pilot)
         assert chat1.status == "idle"
-        assert chat1.proposal is not None and "111" in chat1.proposal.body
+        assert "Slow done 111." in chat1.transcript
         assert chat1.unread is True
 
 
 @async_test
 async def test_narrow_chat_keeps_tier_controls_and_selection_accessible(session):
-    session.set_ai_execution_mode("trusted_host")
     session.update_settings(ai_auto_accept=True)
     app = ConversationHost(session)
     async with app.run_test(size=(26, 25)) as pilot:
         app.panel.open()
         panel = app.panel
         tier = panel.query_one("#ai-tier", Static)
-        assert "Trusted host" in str(tier.content) and "Auto-apply" in str(tier.content)
-        assert "Review before writing" not in str(tier.content)
-        assert not panel.query_one("#ai-apply").display and not panel.query_one("#ai-cancel").display
+        assert "SQL / DB tools only" in str(tier.content)
+        assert not panel.query_one("#ai-cancel").display
         composer = panel.query_one("#ai-input", TextArea)
         composer.load_text("an unsent question")
         composer.focus()
@@ -409,11 +405,11 @@ async def test_narrow_chat_keeps_tier_controls_and_selection_accessible(session)
         assert composer.has_focus and composer.selected_text == "an unsent question"
         assert await pilot.click("#ai-more")
         assert await pilot.click("#ai-more-back")
-        assert not app.applied and not session.history and not panel.messages
+        assert not app.applied and not session.history
 
 
 @async_test
-async def test_direct_cancel_preserves_follow_up_draft_and_other_chat_review(session):
+async def test_direct_cancel_preserves_follow_up_draft_and_other_chat_transcript(session):
     started = asyncio.Event()
 
     async def handler(transport, frame):
@@ -421,7 +417,7 @@ async def test_direct_cancel_preserves_follow_up_draft_and_other_chat_review(ses
             started.set()
             await asyncio.Event().wait()
         else:
-            await transport.call_host_tool("stage_sql_page", {"sql": "SELECT 7 AS proposed"})
+            await transport.emit_text("Completed answer 7.")
             await transport.finish_turn(frame["id"], status="completed", settled=True)
 
     install_omp(session, handler, config=None)
@@ -429,8 +425,7 @@ async def test_direct_cancel_preserves_follow_up_draft_and_other_chat_review(ses
     async with app.run_test(size=(44, 32)) as pilot:
         original = await send(app, pilot, "Propose a change")
         await finish_chat(app, pilot)
-        proposal = original.proposal
-        assert proposal is not None
+        assert "Completed answer 7." in original.transcript
         running = await send(app, pilot, "hold turn")
         await asyncio.wait_for(started.wait(), 3)
         composer = app.panel.query_one("#ai-input", TextArea)
@@ -440,16 +435,15 @@ async def test_direct_cancel_preserves_follow_up_draft_and_other_chat_review(ses
         assert composer.text == "Do not change the assertion"
         app.panel.select_chat(original.id)
         await pilot.pause()
-        assert original.proposal is proposal and app.panel.query_one("#ai-apply").is_on_screen
+        assert "Completed answer 7." in original.transcript
         started.clear()
-        composer.load_text("hold turn to discuss the proposal")
+        composer.load_text("hold turn to discuss the answer")
         composer.focus()
         await pilot.press("enter")
         await asyncio.wait_for(started.wait(), 3)
-        assert not app.panel.query_one("#ai-apply").display
         assert await pilot.click("#ai-cancel")
-        assert original.proposal is proposal and not app.panel.query_one("#ai-apply", Button).disabled
-        assert composer.text == "hold turn to discuss the proposal"
+        assert "Completed answer 7." in original.transcript
+        assert composer.text == "hold turn to discuss the answer"
         assert not app.applied and not session.history
 
 
@@ -467,7 +461,7 @@ async def test_send_while_working_uses_abort_and_prompt_steering(session):
             started_first.set()
             await asyncio.Event().wait()  # cancelled when steered!
         else:
-            await transport.call_host_tool("stage_sql_page", {"sql": "SELECT 'steered' AS result"})
+            await transport.call_host_tool("edit_current_sql", {"sql": "SELECT 'steered' AS result", "description": "steer"})
             await transport.emit_text("Steered cleanly.")
             await transport.finish_turn(pid, status="completed", settled=True)
 
@@ -489,9 +483,8 @@ async def test_send_while_working_uses_abort_and_prompt_steering(session):
         assert await pilot.click("#ai-send")
         await finish_chat(app, pilot)
         assert chat.status == "idle"
-        assert chat.proposal is not None and "steered" in chat.proposal.body
+        assert "steered" in app.query_one("#editor", TextArea).text
         assert not app.panel.query_one("#ai-cancel").display
-        assert str(app.panel.query_one("#ai-apply", Button).label) == "Apply query draft"
         assert any(f.get("type") == "abort_and_prompt" for f in transports[0].sent)
         assert "Superseded reply." not in str(transcript.content) and "Steered cleanly." in str(transcript.content)
         assert not app.panel.query_one("#ai-activity").display
@@ -650,7 +643,6 @@ async def test_yielded_vs_settled_and_restart_restores_interrupted_without_autor
             "status": "working",
             "status_text": "Working…",
             "transcript": "You: Long task\n\n",
-            "messages": [],
             "input": "",
             "turns": 1,
             "unread": False,
@@ -676,14 +668,14 @@ async def test_offline_disconnected_chat_authoring_and_per_chat_model_effort_and
     sess = Session(data_dir=tmp_path / "offline-state")
     sess.save_ai_provider("Primary", AIConfig("https://a.invalid/v1", "model-a", "k1"), remember=False)
     second_id = sess.save_ai_provider("Secondary", AIConfig("https://b.invalid/v1", "model-b", "k2"), remember=False)
-    transports = install_omp(sess, script_steps([("stage_sql_page", {"sql": "SELECT 1 AS offline_ok"})], reply="Offline SQL."), config=None)
+    transports = install_omp(sess, script_steps([("edit_current_sql", {"sql": "SELECT 1 AS offline_ok", "description": "offline"})], reply="Offline SQL."), config=None)
     app = ConversationHost(sess)
     async with app.run_test(size=(110, 44)) as pilot:
         assert not sess.source_connected()
         chat = await send(app, pilot, "Draft an offline query")
         await finish_chat(app, pilot)
         assert chat.status == "idle"
-        assert chat.proposal is not None and "offline_ok" in chat.proposal.body
+        assert "offline_ok" in app.query_one("#editor", TextArea).text
         # Per-chat model override & unified effort modal
         assert "Secondary" in str(app.panel.query_one("#ai-model-pick", Button).label)
         assert await pilot.click("#ai-model-pick")
@@ -702,14 +694,11 @@ async def test_offline_disconnected_chat_authoring_and_per_chat_model_effort_and
         await pilot.press("escape")
         await pilot.pause()
 
-        # Deleting the chat purges its persisted record and overlay checkpoint cleanly
+        # Deleting the chat purges its persisted record and stops its worker
         chat_id = chat.id
-        ckpt = app.ai_chats.runtime.overlay_checkpoint_path(chat.source_key, chat_id)
-        assert ckpt.is_file()
         app.ai_chats.delete(chat_id)
         await pilot.pause(0.1)
         assert chat_id not in app.ai_chats.chats
-        assert not ckpt.exists()
         assert transports and second_id
 
 

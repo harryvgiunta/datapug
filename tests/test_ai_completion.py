@@ -178,10 +178,10 @@ async def test_bad_target_is_rejected_before_network(request_context, monkeypatc
         await complete_sql(CONFIG, replace(request_context, end=len(request_context.document)+1))
 
 
-def test_ai_completion_opt_in_persists_without_enabling_execution_or_autoapply():
+def test_ai_completion_opt_in_persists_without_enabling_execution_or_sampling():
     session = Session()
     assert not session.ai_completion
-    session.update_settings(ai_test_queries=False)
+    session.update_settings(ai_test_queries=False, ai_auto_accept=False)
     session.update_settings(ai_completion=True)
     restored = Session()
     assert restored.ai_completion

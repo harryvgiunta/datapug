@@ -268,24 +268,16 @@ class SetupGuide(ModalScreen[str]):
         provider = "configured" if session.active_ai_provider else "not configured"
         if session.ai_credentials_missing:
             provider += " (remembered credentials unavailable)"
-        mode_labels = {
-            "trusted_host": "Trusted host (default · host shell)",
-            "overlay": "Confined overlay (no shell)",
-            "sandbox": "Container sandbox",
-        }
-        mode = mode_labels.get(session.ai_execution_mode(), "Trusted host (default · host shell)")
-        hooks = " → ".join(session.ai_post_hooks) if session.ai_post_hooks else "none"
-        hooks_auth = _on_off(session.ai_dbt_hooks_authorized)
         history = _on_off(session.chat_history_grant() is not None)
         return (
-            f"Provider: {provider}  |  Execution tier: {mode}\n"
+            f"Provider: {provider}  |  Auto-approve tools: {_on_off(session.ai_auto_approve_tools)}  |  "
+            f"Auto-apply edits: {_on_off(session.ai_auto_accept)}\n"
+            f"Allowed tools: {len(session.ai_allowed_tools)}  |  "
             f"Schema sharing: {_on_off(session.ai_allow_schema_refreshes)}  |  "
             f"Sample data: {_on_off(session.ai_allow_sample_data)}  |  "
             f"Query history: {history}\n"
             f"Validate proposed SQL: {_on_off(session.ai_test_queries)}  |  "
             f"Read-only SQL execution: {_on_off(session.ai_allow_query_execution)}\n"
-            f"Post AI dbt hooks: {hooks} (authorized: {hooks_auth})\n"
-            f"Automatic edits: {_on_off(session.ai_auto_accept)}  |  "
             f"Completion while typing: {_on_off(session.ai_completion)}  |  "
             f"Auto-document pages: {_on_off(session.ai_auto_document_pages)}"
         )

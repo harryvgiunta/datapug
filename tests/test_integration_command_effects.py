@@ -86,11 +86,11 @@ async def test_ai_command_rejected_send_preserves_drafts(sources, monkeypatch):
         await pilot.press(*"explain", "enter")
         assert "Configure Settings" in str(app.query_one("#ai-status", Static).content)
         assert composer.text == "explain" and app.editor.text == sql
-        assert app.query_one("#ai-apply", Button).disabled and not app.query_one("#ai-proposal").display
+        assert not app.query_one("#ai-turn-actions").display
         assert await pilot.click("#assistant-close")
         await command(app, pilot, "ai")
         assert composer.has_focus and composer.text == "explain"
-        assert not session.history and not app.ai_panel.messages
+        assert not session.history and not (app.ai_panel.chat and app.ai_panel.chat.transcript)
 
 
 @async_test

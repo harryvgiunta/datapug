@@ -101,14 +101,17 @@ async def test_project_graph_from_ai_locked_yaml_without_a_resource(tmp_path, d1
         requests = list(d1_harness.requests)
 
         # A properties entry with no matching model leaves a diagnostic, not an empty project.
-        app.diff_controller.capture_before_ai(str(root), (path,))
+        before = app.diff_controller.begin_omp_turn(str(root))
         text = 'version: 2\nmodels:\n  - name: not_created_yet\n'
         put(root, path, text)
-        app.diff_controller.finish_ai_write(str(root), (path,))
+        app.diff_controller.finish_omp_turn(
+            str(root), before, turn_id='t1', chat_id='c1', chat_title='AI',
+            turn_number=1, prompt='edit schema', auto_apply=False,
+        )
         app.open_dbt_file(str(root), path)
         await feedback_ready(app, pilot)
         manager = app.diff_controller.active_manager()
-        assert manager.is_locked(path)
+        assert path in manager.locked_ai_paths() and not manager.is_locked(path)
         assert panel.query_one('#lineage-problems').is_on_screen
         assert not panel.query_one('#lineage-sections').display and not panel.key
         assert await pilot.click('#lineage-open')
@@ -120,7 +123,7 @@ async def test_project_graph_from_ai_locked_yaml_without_a_resource(tmp_path, d1
         assert canvas.graph.column_edges
         await pilot.press('escape')
         assert app._dbt_file['path'] == path and app.editor.text == text
-        assert manager.is_locked(path) and not app.session.history and d1_harness.requests == requests
+        assert path in manager.locked_ai_paths() and not app.session.history and d1_harness.requests == requests
 
 
 @async_test
@@ -852,9 +855,9 @@ def _card_label(canvas, key, label):
     return None
 
 
-@pytest.mark.parametrize('card_first', [True, False])
 @async_test
-async def test_apply_staged_source_in_lineage_preserves_page_and_companion(tmp_path, card_first):
+async def test_keep_pending_ai_source_and_model_in_lineage_preserves_page(tmp_path):
+    from datapug.diff_state import DiffMode
     from tests.omp_test_support import project_app, script_steps, send_chat
 
     root, sql = lineage_project(tmp_path)
@@ -862,22 +865,25 @@ async def test_apply_staged_source_in_lineage_preserves_page_and_companion(tmp_p
     source = 'version: 2\nsources:\n  - name: landing\n    tables:\n      - name: invoices\n'
     companion = 'models/report.sql'
     before = (root / companion).read_text()
-    turn = script_steps([
-        ('write_file', {'path': path, 'content': source, 'create_only': True}),
-        ('write_file', {'path': companion, 'content': before + '\n-- pending\n'}),
-    ])
+    turn = script_steps(
+        disk_writes={path: source, companion: before + '\n-- pending\n'},
+        reply='Added landing.invoices source and annotated report.',
+    )
     app = project_app(tmp_path, root, turn, auto_accept=False)
     async with app.run_test(size=(160, 52)) as pilot:
         app.open_dbt_file(str(root), 'models/marts/fct_shutdown_scenarios.sql')
         page = app._document_identity
         await send_chat(app, pilot, 'Add a source and annotate the report')
         chat = app.ai_panel.chat
-        assert chat is not None and chat.proposal, chat.status_text if chat else ''
+        assert chat is not None and set(chat.last_turn_paths) == {path, companion}
         await pilot.press('escape', 'alt+l')
         await feedback_ready(app, pilot)
-        # Show is still a preview; only an explicit Apply writes the file.
+        manager = app.diff_controller.active_manager()
+        assert manager is not None and manager.mode == DiffMode.AI_REVIEW
+        assert manager.locked_ai_paths() == {path, companion}
         canvas = app.lineage.canvas
         report = next(k for k, node in canvas.graph.nodes.items() if node.path == companion)
+        invoices = next(k for k, r in canvas.graph.index.resources.items() if r.source == 'landing' and r.name == 'invoices')
         canvas.focus_node(report)
         await pilot.pause()
         assert _card_label(canvas, report, '[AI]') is not None
@@ -888,56 +894,31 @@ async def test_apply_staged_source_in_lineage_preserves_page_and_companion(tmp_p
         popup = app.lineage.code_popup
         await choose_lineage_action(app, pilot, report, 'show')
         assert popup.is_on_screen and popup.node_key == report and not app._modal_open()
-        assert popup.viewer.pending_patch is chat.file_patches()[companion]
         assert popup.query_one('#lineage-show-apply').is_on_screen
         assert any('-- pending' in popup.viewer.render_line(y).text for y in range(popup.viewer.size.height))
         await pilot.press('escape')
-        assert (root / companion).read_text() == before and set(chat.file_patches()) == {path, companion}
+        assert manager.locked_ai_paths() == {path, companion}
 
-        app.pending_edits.open(chat, path)
-        await pilot.pause()
-        assert popup.is_on_screen and not app._modal_open() and not (root / path).exists()
-        assert popup.viewer.pending_patch is chat.file_patches()[path]
-        assert not popup.query_one('#lineage-show-edit').is_on_screen
-        assert 'invoices' in app.export_screenshot(simplify=True)
-        assert await pilot.click('#lineage-show-copy')
-        assert app.clipboard == source and not (root / path).exists()
-        await pilot.press('escape')
-        if card_first:
-            # The card targets only its own file, even with another proposal waiting.
-            button = _card_label(canvas, report, '[Apply]')
-            assert button is not None and await pilot.click('#lineage-dag', offset=button)
-            await feedback_ready(app, pilot)
-            assert not popup.display and not app.lineage.diff_popup.display and not app._modal_open()
-            assert (root / companion).read_text() == before + '\n-- pending\n', chat.status_text
-            assert not (root / path).exists() and set(chat.file_patches()) == {path}
-
-        assert await pilot.click('#lineage-apply-ai')
-        if not card_first:
-            menu = app.screen.query_one(OptionList)
-            menu.highlighted = menu.get_option_index(path)
-            await pilot.press('enter')
-        assert not popup.display and not app._modal_open()
+        # Card [Apply] keeps only report.sql while new_sources.yml remains pending.
+        button = _card_label(canvas, report, '[Apply]')
+        assert button is not None and await pilot.click('#lineage-dag', offset=button)
         await feedback_ready(app, pilot)
-        assert (root / path).read_text() == source, chat.status_text
-        assert app.lineage.visible and app.lineage.canvas.view.has_focus
-        assert any(r.source == 'landing' and r.name == 'invoices' for r in app.lineage.graph.index.resources.values())
-        assert app._document_identity == page and app.editor.text == sql and not app.session.history
-
-        if not card_first:
-            assert (root / companion).read_text() == before and set(chat.file_patches()) == {companion}
-            await choose_lineage_action(app, pilot, report, 'show')
-            assert await pilot.click('#lineage-show-apply')
-            await feedback_ready(app, pilot)
-        assert (root / companion).read_text() == before + '\n-- pending\n', chat.status_text
         assert not popup.display and not app.lineage.diff_popup.display and not app._modal_open()
-        assert app.lineage.visible and canvas.view.has_focus and not chat.file_patches()
+        assert manager.locked_ai_paths() == {path}
+
+        # Show + Apply on landing.invoices resolves the remaining pending file and preserves the open page.
+        await choose_lineage_action(app, pilot, invoices, 'show')
+        assert await pilot.click('#lineage-show-apply')
+        await feedback_ready(app, pilot)
+        assert not manager.locked_ai_paths() and manager.mode == DiffMode.GIT_DIFF
+        assert (root / path).read_text() == source
+        assert (root / companion).read_text() == before + '\n-- pending\n'
+        assert app.lineage.visible and canvas.view.has_focus
         assert app._document_identity == page and app.editor.text == sql and not app.session.history
 
 
-@pytest.mark.parametrize('published', [False, True])
 @async_test
-async def test_card_applies_one_yaml_table_not_its_sibling(tmp_path, published):
+async def test_card_applies_one_yaml_table_not_its_sibling(tmp_path):
     from datapug.shadow_git import AI_BASE_REF
     from tests.omp_test_support import project_app, script_steps, send_chat
     from tests.test_lineage_diff_and_selector import _make_dbt_repo
@@ -945,13 +926,11 @@ async def test_card_applies_one_yaml_table_not_its_sibling(tmp_path, published):
     root = _make_dbt_repo(tmp_path / 'shop')
     path, model = 'models/staging/sources.yml', 'models/staging/stg_orders.sql'
     header = (root / path).read_text()
-    first, second = '      - name: t1\n', '      - name: t2\n'
-    put(root, path, header if published else header + first + second)
-    t1 = first if published else first + '        description: First table\n'
-    t2 = second if published else second + '        description: Second table\n'
+    put(root, path, header)
+    t1, t2 = '      - name: t1\n', '      - name: t2\n'
     target = header + t1 + t2
-    turn = script_steps([('write_file', {'path': path, 'content': target})])
-    app = project_app(tmp_path, root, turn, auto_accept=published)
+    turn = script_steps(disk_writes={path: target}, reply='Added t1 and t2.')
+    app = project_app(tmp_path, root, turn, auto_accept=False)
     async with app.run_test(size=(160, 52)) as pilot:
         app.open_dbt_file(str(root), model)
         await send_chat(app, pilot, 'Update both source tables')
@@ -964,8 +943,7 @@ async def test_card_applies_one_yaml_table_not_its_sibling(tmp_path, published):
 
         keys = raw_keys()
         manager = app.diff_controller.active_manager()
-        if published:
-            assert len(manager.file_diff(path).hunks) == 1
+        assert len(manager.file_diff(path).hunks) == 1
         assert not canvas.has_file_review(keys['orders'], path)
         for name in ('t1', 't2'):
             key = keys[name]
@@ -976,7 +954,6 @@ async def test_card_applies_one_yaml_table_not_its_sibling(tmp_path, published):
             button = _card_label(canvas, key, '[Apply]')
             assert button is not None and await pilot.click('#lineage-dag', offset=button)
             await feedback_ready(app, pilot)
-            # Publishing t1's description moves t2 down a row, changing its indexed graph key.
             keys = raw_keys()
             key = keys[name]
             assert not app.lineage.code_popup.display and not app._modal_open() and canvas.view.has_focus
@@ -986,47 +963,14 @@ async def test_card_applies_one_yaml_table_not_its_sibling(tmp_path, published):
                 canvas.toggle_filter('ai')
                 assert canvas.visible_keys.intersection(keys.values()) == {keys['t2']}
                 canvas.toggle_filter('clear')
-                if published:
-                    assert manager.is_locked(path) and (root / path).read_text() == target
-                    assert manager.shadow.show_ref_file(AI_BASE_REF, path) == header + t1
-                else:
-                    remaining = app.ai_panel.chat.file_patches()[path]
-                    assert remaining.before == (root / path).read_text() == header + t1 + second
-                    assert remaining.after == target
-        assert not manager.is_locked(path) and (root / path).read_text() == target
+                assert path in manager.locked_ai_paths() and (root / path).read_text() == target
+                assert manager.shadow.show_ref_file(AI_BASE_REF, path) == header + t1
+        assert not manager.locked_ai_paths() and (root / path).read_text() == target
         assert app._dbt_file['path'] == model and not app.session.history
 
 
 @async_test
-async def test_unpublished_yaml_tables_can_be_chosen_individually_without_cards(tmp_path):
-    from tests.omp_test_support import project_app, script_steps, send_chat
-
-    root, _ = lineage_project(tmp_path)
-    path = 'models/new_sources.yml'
-    header = 'version: 2\nsources:\n  - name: landing\n    tables:\n'
-    t1, t2 = '      - name: t1\n', '      - name: t2\n'
-    turn = script_steps([('write_file', {'path': path, 'content': header + t1 + t2, 'create_only': True})])
-    app = project_app(tmp_path, root, turn, auto_accept=False)
-    async with app.run_test(size=(160, 52)) as pilot:
-        app.open_dbt_file(str(root), 'models/report.sql')
-        await send_chat(app, pilot, 'Add t1 and t2')
-        await pilot.press('escape', 'alt+l')
-        await feedback_ready(app, pilot)
-        assert await pilot.click('#lineage-apply-ai')
-        menu = app.screen.query_one(OptionList)
-        menu.highlighted = next(i for i, option in enumerate(menu.options) if 'landing.t2' in str(option.prompt))
-        await pilot.press('enter')
-        await feedback_ready(app, pilot)
-        assert (root / path).read_text() == header + t2
-        assert app.ai_panel.chat.file_patches()[path].after == header + t1 + t2
-        assert await pilot.click('#lineage-apply-ai')
-        await feedback_ready(app, pilot)
-        assert (root / path).read_text() == header + t1 + t2 and not app.ai_panel.chat.file_patches()
-        assert not app.lineage.code_popup.display and not app._modal_open()
-
-
-@async_test
-async def test_apply_published_ai_source_from_graph_only_unlocks_reviewed_yaml(tmp_path):
+async def test_apply_published_ai_source_from_graph_only_clears_reviewed_yaml(tmp_path):
     from datapug.diff_state import DiffMode
     from tests.omp_test_support import project_app, script_steps, send_chat
     from tests.test_lineage_diff_and_selector import _make_dbt_repo
@@ -1035,18 +979,18 @@ async def test_apply_published_ai_source_from_graph_only_unlocks_reviewed_yaml(t
     path = 'models/staging/sources.yml'
     source = (root / path).read_text() + '      - name: invoices\n'
     model = 'models/staging/stg_orders.sql'
-    turn = script_steps([
-        ('write_file', {'path': path, 'content': source}),
-        ('write_file', {'path': model, 'content': (root / model).read_text() + '-- pending\n'}),
-    ])
-    app = project_app(tmp_path, root, turn)
+    turn = script_steps(
+        disk_writes={path: source, model: (root / model).read_text() + '-- pending\n'},
+        reply='Added raw invoices and annotated staging.',
+    )
+    app = project_app(tmp_path, root, turn, auto_accept=False)
     async with app.run_test(size=(160, 52)) as pilot:
         app.open_dbt_file(str(root), model)
         await send_chat(app, pilot, 'Add raw invoices and annotate staging')
         await pilot.press('escape', 'alt+l')
         await feedback_ready(app, pilot)
         manager = app.diff_controller.active_manager()
-        assert manager.mode == DiffMode.AI_REVIEW and manager.is_locked(path) and manager.is_locked(model)
+        assert manager.mode == DiffMode.AI_REVIEW and manager.locked_ai_paths() == {path, model}
         key = next(k for k, r in app.lineage.graph.index.resources.items() if r.source == 'raw' and r.name == 'invoices')
         await choose_lineage_action(app, pilot, key, 'show')
         popup = app.lineage.code_popup
@@ -1057,7 +1001,7 @@ async def test_apply_published_ai_source_from_graph_only_unlocks_reviewed_yaml(t
         model_key = next(k for k, n in app.lineage.graph.nodes.items() if n.path == model)
         app.lineage.show_node(model_key)
         await pilot.pause()
-        assert popup.node_key == model_key and manager.is_locked(path) and manager.is_locked(model)
+        assert popup.node_key == model_key and manager.locked_ai_paths() == {path, model}
         await pilot.press('escape')
         canvas = app.lineage.canvas
         canvas.focus_node(key)
@@ -1068,7 +1012,7 @@ async def test_apply_published_ai_source_from_graph_only_unlocks_reviewed_yaml(t
         assert button is not None and await pilot.click('#lineage-dag', offset=button)
         assert not popup.display and not app.lineage.diff_popup.display and not app._modal_open()
         await pilot.pause()
-        assert not manager.is_locked(path) and manager.is_locked(model)
+        assert manager.locked_ai_paths() == {model}
         assert _card_label(canvas, key, 'Apply') is None and not popup.display
         assert app.lineage.visible and app.lineage.canvas.view.has_focus
         assert app._dbt_file['path'] == model and not app.session.history

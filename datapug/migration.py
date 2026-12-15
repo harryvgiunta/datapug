@@ -57,6 +57,14 @@ def _pgtui_settings_document(value: object) -> dict:
         raise ValueError("unsupported PGTUI settings version")
     converted = deepcopy(value)
     converted["version"] = 4
+    for retired_top in (
+        "ai_post_hooks",
+        "ai_dbt_hooks_authorized",
+        "ai_sandbox_cpus",
+        "ai_sandbox_memory_mb",
+        "ai_sandbox_command_timeout",
+    ):
+        converted.pop(retired_top, None)
     providers = converted.get("ai_providers")
     if isinstance(providers, list):
         for profile in providers:

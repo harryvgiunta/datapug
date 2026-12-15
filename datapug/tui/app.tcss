@@ -1287,11 +1287,6 @@ AIPanel #ai-review-files {
     max-height: 5;
 }
 
-AIPanel #ai-proposal {
-    min-height: 4;
-    border: round $accent;
-}
-
 AIPanel #ai-input {
     height: 20%;
     min-height: 3;
@@ -1312,29 +1307,6 @@ AIPanel Button {
 }
 
 AIPanel #conversation-new { width: 3; min-width: 3; }
-
-AIPanel #ai-apply {
-    width: 100%;
-}
-
-AIPanel #ai-apply:enabled {
-    background: #17643b;
-    color: #ffffff;
-    text-style: bold;
-}
-
-AIPanel #ai-apply:enabled:hover {
-    background: #1f7a49;
-}
-
-AIPanel #ai-apply:enabled:focus {
-    text-style: bold underline;
-}
-
-AIPanel #ai-function-details {
-    height: auto;
-    color: $accent;
-}
 
 
 /* -- AI diagnostic snapshot --------------------------------------------- */

@@ -45,8 +45,8 @@ from .lineage_details import GraphInspector
 from .lineage_explore import (
     FILTERS, Neighborhood, TraceReview, matching_nodes, operation_label, port_label, transformation_detail,
 )
-from .model_badges import EMPTY_BADGES, WorkspaceModelBadges, staged_yaml_entries
-from .pending_edits import ReviewButton
+from .model_badges import EMPTY_BADGES, WorkspaceModelBadges
+from .review_controls import ReviewButton
 from .query_toolbar import QueryActions
 
 
@@ -1814,13 +1814,7 @@ class LineageCanvas(Vertical):
             self.apply_ai.patch = files
             self.apply_ai.display = bool(files)
             self._fit_toolbar(self.size.width)
-            self.yaml_entries = {p: staged_yaml_entries(patch) for p, patch in files.items()
-                                 if p.lower().endswith(('.yml', '.yaml'))}
-            single = next(iter(files)) if len(files) == 1 else ''
-            entries = self.yaml_entries.get(single)
-            self.apply_ai.label = 'Apply File' if single and not entries else 'Apply AI…'
-            self.apply_ai.tooltip = (f'Apply the entire file: {single}' if single and not entries else
-                                     'Apply a proposed dbt file or a single YAML entry')
+            self.yaml_entries = {}
             self._statuses_changed()
 
     def set_impact_report(self, report: LineageImpactReport | None) -> None:

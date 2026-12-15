@@ -189,7 +189,7 @@ async def test_up_from_first_function_or_empty_list_returns_to_search(parquet_so
         assert search.has_focus and search.value == "no matching function"
         assert app.editor.text == "SELECT 99" and not session.history
         if chat_picker:
-            assert app.ai_panel.chat.input == "\\fn" and not app.ai_panel.chat.messages
+            assert app.ai_panel.chat.input == "\\fn" and not app.ai_panel.chat.transcript
         await pilot.press("escape")
         await pilot.pause()
         assert app.editor.has_focus
@@ -393,7 +393,7 @@ async def test_chat_function_command_replaces_only_command_and_preserves_editors
         assert app.editor.text == "SELECT 99"
         assert app.function_editor.query_one("#fn-body", TextArea).text == body
         assert session.fns == functions
-        assert not session.history and not panel.chat.messages
+        assert not session.history and not panel.chat.transcript
         composer.action_undo()
         assert composer.text == "Please explain \\fn on this source."
         await pilot.pause()
@@ -437,7 +437,7 @@ async def test_restored_chat_command_requires_explicit_activation_and_can_cancel
         assert app.editor.text == "SELECT 99"
         assert chat.input == "\\fn"
         assert app.session.load_chats()[chat.id]["input"] == "\\fn"
-        assert not chat.messages and not app.session.history
+        assert not chat.transcript and not app.session.history
 
 
 @pytest.mark.parametrize("change", ["chat", "source", "reload", "definition", "hide"])
@@ -501,7 +501,7 @@ async def test_chat_function_command_does_not_hijack_paths_or_escaped_text(parqu
         await pilot.pause()
         assert not isinstance(app.screen, FunctionPicker)
         assert composer.text.endswith("\\fn")
-        assert not app.ai_panel.chat.messages
+        assert not app.ai_panel.chat.transcript
 
 
 @pytest.mark.parametrize("focus", [
@@ -560,7 +560,7 @@ async def test_escape_returns_to_query_without_losing_function_or_chat_drafts(pa
             assert not app.query_one("#assistant-slot").display
             assert chat.input == "Keep this unsent chat draft"
             assert session.load_chats()[chat.id]["input"] == chat.input
-            assert not chat.messages
+            assert not chat.transcript
 
 
 @async_test
@@ -584,4 +584,4 @@ async def test_chat_escape_returns_focus_even_when_preferences_cannot_save(parqu
         assert app.ai_panel.display
         assert chat.input == "Keep this unsent chat draft"
         assert app.editor.text == "SELECT 99"
-        assert not chat.messages and not app.session.history
+        assert not chat.transcript and not app.session.history

@@ -9,6 +9,7 @@ This is a private loopback HTTP client relay, never a browser or web app server.
 from __future__ import annotations
 
 import asyncio
+import codecs
 import hmac
 import json
 import secrets
@@ -49,8 +50,11 @@ class ProxyGrant:
 class _Route:
     config: AIConfig
     secrets: tuple[str, ...] = field(repr=False)
+    effort: str = ""
     on_diagnostic: DiagnosticCallback | None = None
     on_usage: UsageCallback | None = None
+    client: httpx.AsyncClient | None = field(default=None, repr=False)
+    client_factory: object = field(default=None, repr=False)
 
 
 def _chat_completions_url(base_url: str) -> str:
@@ -71,6 +75,7 @@ class LoopbackProviderProxy:
         self._server: asyncio.AbstractServer | None = None
         self._port: int = 0
         self._routes: dict[str, _Route] = {}
+        self._closing_clients: set[asyncio.Task[None]] = set()
         self._lock = asyncio.Lock()
 
     @property
@@ -97,12 +102,48 @@ class LoopbackProviderProxy:
             self._server = server
             return self.base_url
 
+    def _schedule_close_client(self, client: httpx.AsyncClient | None) -> None:
+        if client is None:
+            return
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return
+        task = loop.create_task(self._close_client_safe(client))
+        self._closing_clients.add(task)
+        task.add_done_callback(self._closing_clients.discard)
+
+    @staticmethod
+    async def _close_client_safe(client: httpx.AsyncClient) -> None:
+        try:
+            await client.aclose()
+        except Exception:
+            pass
+
+    def _route_client(self, route: _Route) -> httpx.AsyncClient:
+        # Reuse one pooled client per route for TCP/TLS keep-alive while honoring test monkeypatches.
+        factory = create_client
+        if route.client is None or route.client.is_closed or route.client_factory is not factory:
+            if route.client is not None and not route.client.is_closed:
+                self._schedule_close_client(route.client)
+            route.client = factory(route.config)
+            route.client_factory = factory
+        return route.client
+
     async def close(self) -> None:
         async with self._lock:
+            routes = list(self._routes.values())
             self._routes.clear()
             server = self._server
             self._server = None
             self._port = 0
+        for route in routes:
+            if route.client is not None and not route.client.is_closed:
+                await self._close_client_safe(route.client)
+                route.client = None
+        pending = list(self._closing_clients)
+        if pending:
+            await asyncio.gather(*pending, return_exceptions=True)
         if server is not None:
             server.close()
             try:
@@ -122,6 +163,7 @@ class LoopbackProviderProxy:
         self._routes[nonce] = _Route(
             config=config,
             secrets=credential_values(config),
+            effort=(config.effort or "").strip().lower(),
             on_diagnostic=on_diagnostic,
             on_usage=on_usage,
         )
@@ -132,10 +174,15 @@ class LoopbackProviderProxy:
         route = self._routes.get(nonce)
         if route is None:
             return False
-        # Effort is switched independently via OMP's set_thinking_level RPC.
+        # Effort is switched independently via OMP's set_thinking_level RPC + update_effort.
         if config.effort != route.config.effort:
             config = replace(config, effort=route.config.effort)
         return route.config == config
+
+    def update_effort(self, nonce: str, effort: str) -> None:
+        route = self._routes.get(nonce)
+        if route is not None:
+            route.effort = (effort or "").strip().lower()
 
     def set_callbacks(
         self,
@@ -150,10 +197,18 @@ class LoopbackProviderProxy:
             route.on_usage = on_usage
 
     def revoke(self, nonce: str) -> None:
-        self._routes.pop(nonce, None)
+        route = self._routes.pop(nonce, None)
+        if route is not None and route.client is not None:
+            self._schedule_close_client(route.client)
+            route.client = None
 
     def revoke_all(self) -> None:
+        routes = list(self._routes.values())
         self._routes.clear()
+        for route in routes:
+            if route.client is not None:
+                self._schedule_close_client(route.client)
+                route.client = None
 
     def _authenticate(self, auth_header: str) -> tuple[str, _Route] | None:
         scheme, _, token = auth_header.partition(" ")
@@ -243,23 +298,13 @@ class LoopbackProviderProxy:
         return await asyncio.wait_for(reader.readexactly(length), timeout=30.0)
 
     async def _forward_models(self, writer: asyncio.StreamWriter, route: _Route) -> None:
-        url = _models_url(route.config.base_url)
-        headers = _request_headers(route.config, "application/json")
-        headers["Accept-Encoding"] = "identity"
-        try:
-            async with create_client(route.config) as client:
-                resp = await client.get(url, headers=headers, follow_redirects=False)
-                raw = resp.content
-                if len(raw) > MAX_REQUEST_BYTES:
-                    await self._write_json(writer, 502, {"error": {"message": "Model list exceeded size limit"}})
-                    return
-                text = raw.decode("utf-8", errors="replace")
-                reject_credentials(text, route.secrets)
-                await self._write_bytes(writer, resp.status_code, resp.headers.get("content-type", "application/json"), raw)
-        except CredentialEcho:
-            await self._write_json(writer, 502, {"error": {"message": "Upstream response contained a configured credential and was discarded."}})
-        except httpx.HTTPError:
-            await self._write_json(writer, 502, {"error": {"message": "Upstream model discovery failed."}})
+        # Serve the configured single model locally so OMP startup never hits the remote /models endpoint.
+        model_id = route.config.model.strip()
+        await self._write_json(
+            writer,
+            200,
+            {"object": "list", "data": [{"id": model_id, "object": "model"}]},
+        )
 
     async def _forward_chat(
         self, writer: asyncio.StreamWriter, nonce: str, route: _Route, raw_body: bytes
@@ -286,6 +331,9 @@ class LoopbackProviderProxy:
             # Auto: never let OMP's synthetic models.yml placeholder cap upstream output.
             payload.pop("max_tokens", None)
             payload.pop("max_completion_tokens", None)
+        # Preserve true "Provider default" ("") and "off" without forcing reasoning_effort upstream.
+        if route.effort in {"", "off", "none"}:
+            payload.pop("reasoning_effort", None)
         if payload.get("stream") and (route.config.request_usage or urlsplit(url).hostname == "api.openai.com"):
             payload.setdefault("stream_options", {"include_usage": True})
         out_bytes = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
@@ -298,57 +346,63 @@ class LoopbackProviderProxy:
             route.on_usage("request", None)
         usage = AIUsage()
         try:
-            async with create_client(route.config) as client:
-                async with client.stream("POST", url, headers=headers, content=out_bytes, follow_redirects=False) as resp:
-                    status = resp.status_code
-                    if route.on_diagnostic is not None:
-                        route.on_diagnostic("Provider relay", f"Upstream HTTP {status}")
-                    if 300 <= status <= 399:
-                        await self._write_json(
-                            writer, 502, {"error": {"message": f"Upstream redirect (HTTP {status}) refused."}}
-                        )
-                        return
-                    if status != 200:
-                        safe_msg = (
-                            f"The AI provider rejected authentication (HTTP {status}). Check credentials and headers."
-                            if status in {401, 403}
-                            else f"The AI provider rejected the request (HTTP {status})."
-                        )
-                        await self._write_json(writer, status, {"error": {"message": safe_msg}})
-                        return
-                    ct = resp.headers.get("content-type", "text/event-stream")
-                    head = (
-                        f"HTTP/1.1 200 OK\r\n"
-                        f"Content-Type: {ct}\r\n"
-                        f"Transfer-Encoding: chunked\r\n"
-                        f"Connection: close\r\n\r\n"
-                    ).encode("latin-1")
-                    writer.write(head)
-                    await writer.drain()
-                    cred_stream = _CredentialStream(route.secrets) if route.secrets else None
-                    sse_buf = ""
-                    async for chunk in resp.aiter_bytes():
-                        if nonce not in self._routes:
-                            # Revoked mid-stream: terminate immediately.
-                            break
-                        text = chunk.decode("utf-8", errors="replace")
-                        if cred_stream is not None:
-                            safe_text = cred_stream.feed(text, final=False)
-                        else:
-                            safe_text = text
-                        if safe_text:
-                            sse_buf = self._sniff_usage(sse_buf + safe_text, usage_box := [usage])
-                            usage = usage_box[0]
-                            out = safe_text.encode("utf-8")
-                            writer.write(f"{len(out):x}\r\n".encode("ascii") + out + b"\r\n")
-                            await writer.drain()
-                    if cred_stream is not None and nonce in self._routes:
-                        tail = cred_stream.feed("", final=True)
-                        if tail:
-                            out = tail.encode("utf-8")
-                            writer.write(f"{len(out):x}\r\n".encode("ascii") + out + b"\r\n")
-                    writer.write(b"0\r\n\r\n")
-                    await writer.drain()
+            client = self._route_client(route)
+            async with client.stream("POST", url, headers=headers, content=out_bytes, follow_redirects=False) as resp:
+                status = resp.status_code
+                if route.on_diagnostic is not None:
+                    route.on_diagnostic("Provider relay", f"Upstream HTTP {status}")
+                if 300 <= status <= 399:
+                    await self._write_json(
+                        writer, 502, {"error": {"message": f"Upstream redirect (HTTP {status}) refused."}}
+                    )
+                    return
+                if status != 200:
+                    safe_msg = (
+                        f"The AI provider rejected authentication (HTTP {status}). Check credentials and headers."
+                        if status in {401, 403}
+                        else f"The AI provider rejected the request (HTTP {status})."
+                    )
+                    await self._write_json(writer, status, {"error": {"message": safe_msg}})
+                    return
+                ct = resp.headers.get("content-type", "text/event-stream")
+                head = (
+                    f"HTTP/1.1 200 OK\r\n"
+                    f"Content-Type: {ct}\r\n"
+                    f"Transfer-Encoding: chunked\r\n"
+                    f"Connection: close\r\n\r\n"
+                ).encode("latin-1")
+                writer.write(head)
+                await writer.drain()
+                cred_stream = _CredentialStream(route.secrets) if route.secrets else None
+                utf8_decoder = codecs.getincrementaldecoder("utf-8")("replace")
+                sse_buf = ""
+                async for chunk in resp.aiter_bytes():
+                    if nonce not in self._routes:
+                        # Revoked mid-stream: terminate immediately.
+                        break
+                    text = utf8_decoder.decode(chunk, final=False)
+                    if not text:
+                        continue
+                    if cred_stream is not None:
+                        safe_text = cred_stream.feed(text, final=False)
+                    else:
+                        safe_text = text
+                    if safe_text:
+                        sse_buf = self._sniff_usage(sse_buf + safe_text, usage_box := [usage])
+                        usage = usage_box[0]
+                        out = safe_text.encode("utf-8")
+                        writer.write(f"{len(out):x}\r\n".encode("ascii") + out + b"\r\n")
+                        await writer.drain()
+                if nonce in self._routes:
+                    rem = utf8_decoder.decode(b"", final=True)
+                    tail = cred_stream.feed(rem, final=True) if cred_stream is not None else rem
+                    if tail:
+                        sse_buf = self._sniff_usage(sse_buf + tail, usage_box := [usage])
+                        usage = usage_box[0]
+                        out = tail.encode("utf-8")
+                        writer.write(f"{len(out):x}\r\n".encode("ascii") + out + b"\r\n")
+                writer.write(b"0\r\n\r\n")
+                await writer.drain()
         except CredentialEcho:
             if route.on_diagnostic is not None:
                 route.on_diagnostic("Provider relay", "Discarded upstream response containing configured credential.")

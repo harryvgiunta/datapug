@@ -113,7 +113,7 @@ def test_accept_yaml_entry_inside_one_hunk_and_revert_the_rest(tmp_path, new_fil
     assert len(reviewed.hunks) == 1
     real = _snapshot_real_git(repo)
     change = state.accept_file(path, reviewed=reviewed, entry=('source', 'raw', 't2'))
-    assert not change.unlocked and state.is_locked(path) and state.mode == DiffMode.AI_REVIEW
+    assert not change.unlocked and path in state.locked_ai_paths() and not state.is_locked(path) and state.mode == DiffMode.AI_REVIEW
     assert (repo / path).read_bytes() == target and _snapshot_real_git(repo) == real
     assert state.shadow.show_ref_file(AI_BASE_REF, path) == header + t2
     with pytest.raises(ShadowGitError):
@@ -126,7 +126,7 @@ def test_accept_yaml_entry_inside_one_hunk_and_revert_the_rest(tmp_path, new_fil
     with pytest.raises(ExternalEditConflict):
         state.revert_all()
     assert (repo / path).read_bytes() == target + b'# external edit\r\n'
-    assert state.is_locked(path) and state.shadow.show_ref_file(AI_BASE_REF, path) == header + t2
+    assert path in state.locked_ai_paths() and not state.is_locked(path) and state.shadow.show_ref_file(AI_BASE_REF, path) == header + t2
     (repo / path).write_bytes(target)
     state.revert_all()
     assert (repo / path).read_bytes() == (header + t2).encode()
@@ -163,9 +163,8 @@ def test_accept_and_revert_individual_hunks_and_new_deleted_files(tmp_path):
 
     diffs = state.finish_ai_turn(["models/orders.sql", "models/new_model.sql", "models/legacy.sql"])
     assert state.mode == DiffMode.AI_REVIEW
-    assert state.is_locked("models/orders.sql")
-    assert state.is_locked("models/new_model.sql")
-    assert state.is_locked("models/legacy.sql")
+    assert state.locked_ai_paths() == {"models/orders.sql", "models/new_model.sql", "models/legacy.sql"}
+    assert not state.is_locked("models/orders.sql")
     assert len(diffs["models/orders.sql"].hunks) == 2
     assert diffs["models/new_model.sql"].status == "added"
     assert diffs["models/legacy.sql"].status == "deleted"
@@ -273,7 +272,7 @@ def test_external_disk_edit_during_ai_review_warns_and_rediffs(tmp_path):
     assert "model.sql" in state.external_warnings
     with pytest.raises(ExternalEditConflict) as conflict:
         state.revert_file('model.sql')
-    assert state.is_locked('model.sql') and 'formatted externally' in f.read_text(encoding='utf-8')
+    assert 'model.sql' in state.locked_ai_paths() and 'formatted externally' in f.read_text(encoding='utf-8')
     state.revert_file('model.sql', confirmation=conflict.value.confirmation)
     assert f.read_text(encoding="utf-8") == "select 1\n"
 
@@ -330,7 +329,7 @@ def test_confirming_one_hunk_does_not_authorize_other_external_edits(tmp_path):
         state.revert_hunk(path.name, 1, confirmation=blocked.value.confirmation)
     state.revert_hunk(path.name, 0, confirmation=blocked.value.confirmation)
     assert path.read_bytes() == b'select 1\n' + middle + b'-- manual\n'
-    assert state.is_locked(path.name) and path.name in state.external_warnings
+    assert path.name in state.locked_ai_paths() and path.name in state.external_warnings
     with pytest.raises(ExternalEditConflict):
         state.revert_all()
     assert path.read_bytes().endswith(b'-- manual\n')
@@ -380,7 +379,7 @@ def test_follow_up_and_restart_do_not_hide_an_external_save(tmp_path):
     restarted.resume_orphaned_review()
     with pytest.raises(ExternalEditConflict):
         restarted.revert_all()
-    assert restarted.is_locked(path.name) and path.read_bytes() == b'select 3\n-- manual\n'
+    assert path.name in restarted.locked_ai_paths() and path.read_bytes() == b'select 3\n-- manual\n'
 
 
 @pytest.mark.parametrize("real_git", [True, False], ids=["nested-git", "shadow"])
@@ -403,7 +402,7 @@ def test_restart_retires_last_ai_edit_deleted_by_user(tmp_path, real_git, create
     state.begin_ai_turn([rel])
     model.write_bytes(b"select 2\n")
     state.finish_ai_turn([rel])
-    assert state.is_locked(rel)
+    assert rel in state.locked_ai_paths() and not state.is_locked(rel)
     other.write_bytes(b"version: 2\nsources: []\n")
     model.unlink()
     before = _snapshot_real_git(root) if real_git else None

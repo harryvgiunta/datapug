@@ -12,8 +12,6 @@ import pytest
 
 from datapug.ai import host_tools as host_tools_module
 from datapug.ai.host_tools import HostToolBroker
-from datapug.ai.overlay import WorkspaceOverlay
-from datapug.ai.sandbox import SandboxRunner
 from datapug.engine import EngineError, cancel_source, execute_sql, explain_sql, transaction_open
 from datapug.tui.session import Session
 from tests.test_native_engine import postgres_source
@@ -33,13 +31,10 @@ def plan_session(postgres_source, tmp_path):
 
 
 def plan_broker(session: Session) -> HostToolBroker:
-    overlay = WorkspaceOverlay()
     return HostToolBroker(
         session=session,
         source=session.source,
         source_key=session.source_key(),
-        overlay=overlay,
-        sandbox=SandboxRunner("overlay", overlay),
         generation_check=lambda: True,
     )
 

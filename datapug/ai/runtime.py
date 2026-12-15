@@ -1,9 +1,9 @@
-"""OMP session lifecycle manager, settled-worker pool, and active-elapsed budgeter.
+"""OMP-native session lifecycle manager, shared agent_dir, settled-worker pool, and budgeter.
 
-Manages per-chat live OmpRpcClient process bindings (never switching sessions on
-a busy worker), pools only settled workers, preserves immediate Send-while-working
-via abort_and_prompt, tracks prompt_result (yield) vs session_settled (quiescence),
-and pauses active elapsed ceilings while awaiting human approval/UI input.
+Runs OMP natively in project_root (for enabled dbt workspaces) or a scratch dir (for
+non-dbt SQL workspaces) using one shared isolated agent_dir (no per-chat models.db
+rebuilds, no 6-14 live thinking_capability probe storms), persistent resumable OMP
+sessions per chat, and a pooled settled-worker cache reused via open_session.
 """
 from __future__ import annotations
 
@@ -12,7 +12,7 @@ from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 import hashlib
 from pathlib import Path
-import shutil
+import re
 from time import monotonic
 from typing import Any
 
@@ -22,6 +22,7 @@ from .client import AIConfig, AIError, AIUsage, UsageCallback
 from .host_tools import HostToolBroker
 from .omp_rpc import (
     HostToolResult,
+    NATIVE_OMP_TOOLS,
     OmpRpcClient,
     OmpRpcError,
     OmpRuntimeInfo,
@@ -34,12 +35,15 @@ from .omp_rpc import (
     write_isolated_agent_config,
 )
 from .proxy import LoopbackProviderProxy, ProxyGrant
-from .tasks import DEFAULT_TASK_ELAPSED_SECONDS, TaskEnvelope, build_system_prompt
+from .tasks import DEFAULT_TASK_ELAPSED_SECONDS, TaskEnvelope, build_append_system_prompt
 
 RuntimeEventCallback = Callable[["RuntimeEvent"], None]
 UIRequestCallback = Callable[[dict[str, Any]], Awaitable[dict[str, Any] | None]]
 DiagnosticCallback = Callable[[str, str], None]
 TransportFactory = Callable[[list[str], dict[str, str], Path], OmpTransport]
+
+_UUID_RE = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$")
+_MAX_IDLE_POOL = 2
 
 
 @dataclass(frozen=True)
@@ -56,13 +60,15 @@ class _ChatWorker:
     client: OmpRpcClient
     grant: ProxyGrant
     agent_dir: Path
-    scratch_cwd: Path
+    cwd: Path
     session_dir: Path
+    signature: tuple[Any, ...]
     effort: str = ""
     busy: bool = False
     settled: bool = True
     provider_revision: int = 0
     seen_message_usage_ids: set[str] = field(default_factory=set)
+    last_tool_wire: list[dict[str, Any]] | None = None
     ui_wait_started: float | None = None
     ui_wait_accumulated: float = 0.0
     turn_started: float = 0.0
@@ -79,6 +85,20 @@ def _effort_to_omp_thinking(effort: str) -> str:
     if val == "none":
         return "off"
     return ""
+
+
+def _valid_session_id(chat_id: str) -> str:
+    low = (chat_id or "").strip().lower()
+    return low if _UUID_RE.fullmatch(low) else ""
+
+
+def _has_session_file(session_dir: Path, session_id: str) -> bool:
+    if not session_id or not session_dir.is_dir():
+        return False
+    try:
+        return any(session_dir.glob(f"*{session_id}*"))
+    except OSError:
+        return False
 
 
 class OmpSessionRuntime:
@@ -106,6 +126,7 @@ class OmpSessionRuntime:
         *,
         download: bool = False,
         progress: Callable[[int], None] | None = None,
+        force: bool = False,
     ) -> OmpRuntimeInfo:
         if self._transport_factory is not None:
             return OmpRuntimeInfo(
@@ -117,23 +138,22 @@ class OmpSessionRuntime:
             data_dir=self.data_dir,
             download=download,
             progress=progress,
+            force=force,
         )
 
-    def _chat_dirs(self, source_key: str, chat_id: str) -> tuple[Path, Path, Path]:
-        base = self.data_dir / "omp" / _source_slug(source_key) / chat_id
-        agent_dir = base / "agent"
-        scratch_cwd = base / "scratch"
-        session_dir = base / "sessions"
+    def _shared_agent_dir(self) -> Path:
+        agent_dir = self.data_dir / "omp" / "agent"
         agent_dir.mkdir(parents=True, exist_ok=True)
+        return agent_dir
+
+    def _source_dirs(self, source_key: str) -> tuple[Path, Path, Path]:
+        slug = _source_slug(source_key)
+        agent_dir = self._shared_agent_dir()
+        scratch_cwd = self.data_dir / "omp" / "scratch" / slug
+        session_dir = self.data_dir / "omp" / "sessions" / slug
         scratch_cwd.mkdir(parents=True, exist_ok=True)
         session_dir.mkdir(parents=True, exist_ok=True)
         return agent_dir, scratch_cwd, session_dir
-
-    def overlay_checkpoint_path(self, source_key: str, chat_id: str) -> Path:
-        return self.data_dir / "omp" / _source_slug(source_key) / chat_id / "overlay.json"
-
-    def journal_dir(self, source_key: str) -> Path:
-        return self.data_dir / "journals" / _source_slug(source_key)
 
     def is_chat_busy(self, chat_id: str) -> bool:
         w = self._workers.get(chat_id)
@@ -162,6 +182,24 @@ class OmpSessionRuntime:
         except OmpRpcError:
             return ["off", "minimal", "low", "medium", "high", "xhigh"]
 
+    def _resolve_worker_launch(self, envelope: TaskEnvelope, scratch_cwd: Path) -> tuple[Path, tuple[str, ...], bool]:
+        """Resolve (cwd, native_allowed_tools, load_context_files) respecting dbt_enabled boundary."""
+        if (
+            envelope.dbt_enabled
+            and not envelope.advice_only
+            and envelope.project_root
+            and Path(envelope.project_root).expanduser().is_dir()
+        ):
+            cwd = Path(envelope.project_root).expanduser().resolve()
+            tools = tuple(t for t in envelope.allowed_native_tools if t in NATIVE_OMP_TOOLS)
+            return cwd, tools, True
+        ask_only = (
+            ("ask",)
+            if (envelope.request_class == "agent" and "ask" in envelope.allowed_native_tools)
+            else ()
+        )
+        return scratch_cwd, ask_only, False
+
     async def _ensure_worker(
         self,
         *,
@@ -174,12 +212,29 @@ class OmpSessionRuntime:
         on_event: RuntimeEventCallback | None = None,
     ) -> _ChatWorker:
         async with self._lock:
+            agent_dir, scratch_cwd, session_dir = self._source_dirs(envelope.source_key)
+            cwd, native_tools, load_context = self._resolve_worker_launch(envelope, scratch_cwd)
+            approval_mode = envelope.approval_mode or "yolo"
+            restricted = tuple(envelope.restricted_folders)
+            # Signature excludes ephemeral per-turn context (which goes in prompt) so workers stay warm.
+            signature = (
+                str(cwd),
+                native_tools,
+                approval_mode,
+                load_context,
+                restricted,
+                envelope.dialect,
+                bool(envelope.dbt_enabled and not envelope.advice_only),
+                bool(envelope.advice_only),
+            )
+
             existing = self._workers.get(chat_id)
             if (
                 existing is not None
                 and not existing.client.is_closed
                 and existing.source_key == envelope.source_key
                 and existing.provider_revision == self._provider_revision
+                and existing.signature == signature
                 and self._proxy.matches_config(existing.grant.nonce, config)
             ):
                 return existing
@@ -188,9 +243,34 @@ class OmpSessionRuntime:
                 self._proxy.revoke(existing.grant.nonce)
                 await existing.client.close(force=True)
 
+            session_id = _valid_session_id(chat_id)
+
+            # Reuse a compatible settled worker from the idle pool via open_session.
+            for idx, pooled in enumerate(list(self._idle_pool)):
+                if (
+                    not pooled.client.is_closed
+                    and pooled.client.is_settled
+                    and pooled.source_key == envelope.source_key
+                    and pooled.provider_revision == self._provider_revision
+                    and pooled.signature == signature
+                    and self._proxy.matches_config(pooled.grant.nonce, config)
+                ):
+                    self._idle_pool.pop(idx)
+                    try:
+                        await pooled.client.open_session(
+                            session_dir=str(session_dir.resolve()),
+                            session_id=session_id or None,
+                        )
+                        pooled.chat_id = chat_id
+                        pooled.seen_message_usage_ids.clear()
+                        self._workers[chat_id] = pooled
+                        return pooled
+                    except OmpRpcError:
+                        self._proxy.revoke(pooled.grant.nonce)
+                        await pooled.client.close(force=True)
+
             await self._proxy.start()
             grant = self._proxy.register(config, on_diagnostic=on_diagnostic, on_usage=on_usage)
-            agent_dir, scratch_cwd, session_dir = self._chat_dirs(envelope.source_key, chat_id)
             omp_thinking = _effort_to_omp_thinking(effort)
             write_isolated_agent_config(
                 agent_dir,
@@ -198,21 +278,27 @@ class OmpSessionRuntime:
                 proxy_nonce=grant.nonce,
                 model_id=grant.model_id,
                 max_tokens=config.max_output_tokens,
-                reasoning=bool(omp_thinking and omp_thinking != "off"),
+                reasoning=True,
                 supports_usage=config.request_usage,
+                restricted_folders=restricted,
             )
-            system_prompt = build_system_prompt(envelope)
+            append_prompt = build_append_system_prompt(envelope)
+            resume = _has_session_file(session_dir, session_id)
             if self._transport_factory is not None:
                 cmd = build_omp_command(
                     "omp",
-                    scratch_cwd=scratch_cwd,
+                    cwd=cwd,
                     session_dir=session_dir,
                     model_id=grant.model_id,
-                    system_prompt=system_prompt,
+                    append_system_prompt=append_prompt,
+                    session_id=session_id,
+                    resume=resume,
                     thinking=omp_thinking,
-                    allow_ask=(envelope.request_class == "agent"),
+                    allowed_tools=native_tools,
+                    approval_mode=approval_mode,
+                    load_context_files=load_context,
                 )
-                transport = self._transport_factory(cmd, build_omp_env(agent_dir), scratch_cwd)
+                transport = self._transport_factory(cmd, build_omp_env(agent_dir), cwd)
             else:
                 loop = asyncio.get_running_loop()
                 last_pct = -1
@@ -239,14 +325,18 @@ class OmpSessionRuntime:
                     on_event(RuntimeEvent("status", "Starting OMP agent…"))
                 cmd = build_omp_command(
                     info.path,
-                    scratch_cwd=scratch_cwd,
+                    cwd=cwd,
                     session_dir=session_dir,
                     model_id=grant.model_id,
-                    system_prompt=system_prompt,
+                    append_system_prompt=append_prompt,
+                    session_id=session_id,
+                    resume=resume,
                     thinking=omp_thinking,
-                    allow_ask=(envelope.request_class == "agent"),
+                    allowed_tools=native_tools,
+                    approval_mode=approval_mode,
+                    load_context_files=load_context,
                 )
-                transport = SubprocessOmpTransport(cmd, env=build_omp_env(agent_dir), cwd=scratch_cwd)
+                transport = SubprocessOmpTransport(cmd, env=build_omp_env(agent_dir), cwd=cwd)
             client = OmpRpcClient(transport)
             try:
                 await client.start()
@@ -259,8 +349,9 @@ class OmpSessionRuntime:
                 client=client,
                 grant=grant,
                 agent_dir=agent_dir,
-                scratch_cwd=scratch_cwd,
+                cwd=cwd,
                 session_dir=session_dir,
+                signature=signature,
                 effort=omp_thinking,
                 provider_revision=self._provider_revision,
             )
@@ -316,6 +407,7 @@ class OmpSessionRuntime:
             on_diagnostic=on_diagnostic,
             on_usage=_proxy_usage,
         )
+        self._proxy.update_effort(worker.grant.nonce, effort)
 
         async def _handle_host_tool(req_id: str, name: str, args: dict[str, Any]) -> HostToolResult:
             if on_diagnostic is not None:
@@ -367,8 +459,7 @@ class OmpSessionRuntime:
                     )
                     parsed = AIUsage(prompt_tokens=p_tok, completion_tokens=c_tok, total_tokens=t_tok)
                     rpc_usages.append(parsed)
-                    if on_event is not None:
-                        on_event(RuntimeEvent("usage_snapshot", data={"usage": parsed}))
+                    on_event(RuntimeEvent("usage_snapshot", data={"usage": parsed}))
             elif ftype == "tool_execution_start":
                 on_event(RuntimeEvent("tool_start", str(frame.get("toolName") or ""), frame))
             elif ftype == "tool_execution_end":
@@ -391,7 +482,11 @@ class OmpSessionRuntime:
             on_ui_request=_handle_ui,
         )
         try:
-            await worker.client.set_host_tools(broker.tool_specs())
+            specs = broker.tool_specs()
+            wire = [s.to_wire() for s in specs]
+            if wire != worker.last_tool_wire:
+                await worker.client.set_host_tools(specs)
+                worker.last_tool_wire = wire
             omp_thinking = _effort_to_omp_thinking(effort)
             if omp_thinking and omp_thinking != worker.effort:
                 try:
@@ -399,13 +494,14 @@ class OmpSessionRuntime:
                     worker.effort = omp_thinking
                 except OmpRpcError:
                     pass
+            elif not omp_thinking and worker.effort:
+                worker.effort = ""
             on_event(RuntimeEvent("status", "Sending request to model…"))
             outcome_fut = await worker.client.prompt(prompt, abort_existing=abort_existing)
             raw_ceiling = envelope.task_elapsed_seconds
             ceiling = 0 if raw_ceiling == 0 else max(30, int(raw_ceiling or DEFAULT_TASK_ELAPSED_SECONDS))
             while not outcome_fut.done():
                 if ceiling > 0:
-                    # Check active task elapsed ceiling excluding human approval wait time.
                     paused = worker.ui_wait_accumulated + (
                         (monotonic() - worker.ui_wait_started) if worker.ui_wait_started is not None else 0.0
                     )
@@ -417,7 +513,7 @@ class OmpSessionRuntime:
                             pass
                         raise AIError(
                             f"Agent task reached its active elapsed ceiling ({ceiling // 60} min). "
-                            "Staged overlay progress was retained; send Continue to resume explicitly."
+                            "Workspace changes remain on disk; send Continue to resume."
                         )
                 done, _ = await asyncio.wait({outcome_fut}, timeout=0.5)
                 if done:
@@ -440,6 +536,20 @@ class OmpSessionRuntime:
         finally:
             worker.busy = False
 
+    async def release_chat(self, chat_id: str) -> None:
+        """Return a settled idle worker to the pool (e.g. on closing a chat tab)."""
+        async with self._lock:
+            w = self._workers.pop(chat_id, None)
+            if w is None:
+                return
+            if not self._closing and not w.busy and w.settled and not w.client.is_closed and len(self._idle_pool) < _MAX_IDLE_POOL:
+                w.client.set_handlers()
+                self._proxy.set_callbacks(w.grant.nonce)
+                self._idle_pool.append(w)
+                return
+        self._proxy.revoke(w.grant.nonce)
+        await w.client.close(force=True)
+
     async def cancel_chat(self, chat_id: str) -> None:
         # Detach before awaiting abort so a replacement turn keeps its own binding.
         w = self._workers.pop(chat_id, None)
@@ -454,9 +564,16 @@ class OmpSessionRuntime:
 
     async def delete_chat(self, source_key: str, chat_id: str) -> None:
         await self.cancel_chat(chat_id)
-        chat_dir = self.data_dir / "omp" / _source_slug(source_key) / chat_id
-        if chat_dir.exists():
-            shutil.rmtree(chat_dir, ignore_errors=False)
+        session_id = _valid_session_id(chat_id)
+        if session_id:
+            session_dir = self.data_dir / "omp" / "sessions" / _source_slug(source_key)
+            if session_dir.is_dir():
+                for item in list(session_dir.glob(f"*{session_id}*")):
+                    try:
+                        if item.is_file():
+                            item.unlink(missing_ok=True)
+                    except OSError:
+                        pass
 
     async def providers_changed(self) -> None:
         self._provider_revision += 1

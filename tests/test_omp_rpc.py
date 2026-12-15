@@ -145,7 +145,14 @@ def test_omp_isolation_env_command_and_config(tmp_path: Path, monkeypatch: pytes
     assert "sk-secret-env" not in models_text
     assert "yolo-secret" not in models_text
 
-    cmd = build_omp_command("omp", scratch_cwd=scratch_cwd, session_dir=session_dir, model_id="gpt-test")
+    cmd = build_omp_command(
+        "omp",
+        cwd=scratch_cwd,
+        session_dir=session_dir,
+        model_id="gpt-test",
+        allowed_tools=("ask",),
+        approval_mode="write",
+    )
     assert "--mode" in cmd and cmd[cmd.index("--mode") + 1] == "rpc-ui"
     assert "--no-ui" not in cmd
     assert "--no-tools" in cmd
@@ -154,7 +161,7 @@ def test_omp_isolation_env_command_and_config(tmp_path: Path, monkeypatch: pytes
     assert "--no-rules" in cmd
     assert "--no-context-files" in cmd
     assert cmd[cmd.index("--tools") + 1] == "ask"
-    assert "task" not in cmd[cmd.index("--tools") + 1]
+    assert cmd[cmd.index("--approval-mode") + 1] == "write"
 
 
 def test_rpc_client_protocol_v2_tools_and_ui_offline() -> None:

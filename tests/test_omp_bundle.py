@@ -153,12 +153,12 @@ def test_check_omp_runtime_enforces_exact_managed_version_sync_and_ignores_ambie
     assert ok.available and ok.compatible and ok.managed and ok.source == "bundled"
     assert ok.version == omp_bundle.OMP_VERSION
 
-    # Out-of-sync reported version on managed binary must fail compatibility check.
+    # Out-of-sync reported version on managed binary must fail compatibility check (bypassing stat cache via force=True).
     def drifted_run(cmd: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
         return subprocess.CompletedProcess(cmd, 0, stdout="omp/19.1.0\n", stderr="")
 
     monkeypatch.setattr(omp_rpc.subprocess, "run", drifted_run)
-    drifted = omp_rpc.check_omp_runtime("", data_dir=tmp_path / "state", download=False)
+    drifted = omp_rpc.check_omp_runtime("", data_dir=tmp_path / "state", download=False, force=True)
     assert drifted.available and not drifted.compatible and "out of sync" in drifted.error
 
     # Explicit override honors >= MIN_OMP_VERSION.
@@ -179,6 +179,7 @@ def test_omp_runtime_auto_downloads_with_status_progress_in_worker(tmp_path: Pat
         download: bool = False,
         progress: Any = None,
         timeout: float = 15.0,
+        force: bool = False,
     ) -> omp_rpc.OmpRuntimeInfo:
         seen_download_flags.append(download)
         if progress:

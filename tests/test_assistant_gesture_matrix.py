@@ -159,7 +159,7 @@ async def test_default_chat_header_and_provider_setup_preserve_both_drafts(tmp_p
         for control in (picker, panel.query_one('#conversation-new'), panel.query_one('#ai-more')):
             assert control.region.y == header.region.y and app.get_widget_at(*control.region.center)[0] is control
         assert panel.query_one('#ai-tier').region.height == 1 and not panel.query_one('#ai-status').display
-        assert not panel.query_one('#ai-cancel').display and not panel.query_one('#ai-apply').display
+        assert not panel.query_one('#ai-cancel').display and not panel.query_one('#ai-turn-actions').display
         assert panel.query_one('#ai-evidence').is_on_screen and panel.query_one('#ai-send').is_on_screen
         question = 'Why are orders duplicated?'
         composer.load_text(question)
@@ -175,7 +175,7 @@ async def test_default_chat_header_and_provider_setup_preserve_both_drafts(tmp_p
         await activate(app, pilot, '#ai-settings-save')
         assert 'Local' in str(picker.label) and 'small' in str(picker.label)
         assert not panel.query_one('#ai-status').display and composer.text == question and app.editor.text == sql
-        assert not panel.messages and not session.history and not app.runs.records
+        assert not (panel.chat and panel.chat.transcript) and not session.history and not app.runs.records
         assert await pilot.click('#ai-more')
         assert path in str(app.screen.query_one(Static).content)
         await pilot.press('escape')
@@ -278,48 +278,48 @@ async def test_evidence_plans_need_separate_approval_and_stale_files_disable_val
         assert app.screen is not review
 
 
-@pytest.mark.parametrize('authorized', [False, True])
 @async_test
-async def test_chat_apply_counts_only_remaining_files_and_warns_before_hooks(tmp_path, authorized):
+async def test_chat_turn_review_tracks_remaining_files_and_guards_external_edits(tmp_path):
+    from datapug.diff_state import DiffMode
+    from datapug.shadow_git import ExternalEditConflict
+
     home = project(tmp_path)
     path, companion = 'models/orders.sql', 'models/schema.yml'
     model = put(home, path, 'select 1 as id\n')
     schema = put(home, companion, 'version: 2\nmodels: []\n')
-    turn = script_steps([
-        ('write_file', {'path': path, 'content': 'select 2 as id\n'}),
-        ('write_file', {'path': companion, 'content': 'version: 2\nmodels:\n  - name: orders\n'}),
-    ])
+    turn = script_steps(
+        disk_writes={
+            path: 'select 2 as id\n',
+            companion: 'version: 2\nmodels:\n  - name: orders\n',
+        },
+        reply='Updated model and schema.',
+    )
     app = project_app(tmp_path, home, turn, auto_accept=False)
-    app.session.update_settings(ai_post_hooks=('compile', 'test'), ai_dbt_hooks_authorized=authorized)
     async with app.run_test(size=(145, 50)) as pilot:
         app.open_dbt_file(str(home), path)
         await send_chat(app, pilot, 'Update the model and its properties')
         panel = app.ai_panel
-        apply = panel.query_one('#ai-apply', Button)
-        assert 'Review 2 proposed files' in visible_text(panel, 'ai-review-heading')
-        assert 'Not written' in visible_text(panel, 'ai-review-heading')
-        assert apply.is_on_screen and str(apply.label) == 'Apply remaining 2 files'
-        assert model.read_text() == 'select 1 as id\n'
-        hooks = panel.query_one('#ai-hooks', Static)
-        assert hooks.display is authorized
-        if authorized:
-            assert 'Authorized dbt hooks' in str(hooks.content) and 'compile → test' in str(hooks.content)
+        keep_btn = panel.query_one('#ai-keep-turn', Button)
+        assert keep_btn.is_on_screen and panel.query_one('#ai-revert-turn', Button).is_on_screen
+        assert model.read_text() == 'select 2 as id\n'
+        assert schema.read_text() == 'version: 2\nmodels:\n  - name: orders\n'
         files = panel.query_one('#ai-review-files', OptionList)
+        assert {o.id for o in files.options} == {path, companion}
         files.highlighted = files.get_option_index(path)
         files.focus()
         await pilot.press('enter')
-        assert app.editor.pending_patch is not None
-        # A queued bundle click must not apply a narrower, newly displayed scope.
-        apply.press()
-        app.pending_edits.apply(app.editor.pending_patch)
         await pilot.pause()
-        assert model.read_text() == 'select 2 as id\n' and schema.read_text() == 'version: 2\nmodels: []\n'
-        assert [o.id for o in files.options] == [companion]
-        assert 'Review 1 proposed file' in visible_text(panel, 'ai-review-heading')
-        assert str(apply.label) == 'Apply 1 file' and hooks.display is authorized
+        mgr = app.diff_controller.active_manager()
+        assert mgr is not None and mgr.mode == DiffMode.AI_REVIEW and not mgr.is_locked(path)
+        # Accept only orders.sql -> schema.yml remains pending in AI_REVIEW
+        app.diff_controller.handle_bar_action('accept-hunk')
+        await pilot.pause(0.2)
+        assert mgr.locked_ai_paths() == {companion}
+        assert model.read_text() == 'select 2 as id\n'
+        # External disk edit on companion blocks blind revert without losing user changes
         schema.write_text('version: 2\n# manual change\n', encoding='utf8')
-        assert await pilot.click(apply)
-        assert apply.disabled and panel.chat.validation_error
+        with pytest.raises(ExternalEditConflict):
+            mgr.revert_file(companion)
         assert '# manual change' in schema.read_text() and model.read_text() == 'select 2 as id\n'
         assert not app.session.history and not app.runs.records
 

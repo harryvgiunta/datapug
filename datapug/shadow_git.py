@@ -246,6 +246,22 @@ class TurnMetadata:
 
 
 @dataclass(frozen=True, slots=True)
+class AITurnRecord:
+    """Durable turn-level ShadowGit snapshot linked back to an OMP chat conversation."""
+
+    turn_id: str
+    chat_id: str
+    chat_title: str
+    turn_number: int
+    prompt: str
+    before_commit: str
+    after_commit: str
+    paths: tuple[str, ...]
+    status: str  # "applied" | "pending" | "reverted"
+    timestamp: float = 0.0
+
+
+@dataclass(frozen=True, slots=True)
 class OrphanedReview:
     commit: str
     paths: tuple[str, ...]
@@ -744,6 +760,7 @@ class ShadowGit:
         self.temp_index = self.state_dir / "ai-base.index"
         self.read_index = self.state_dir / "read.index"
         self.meta_path = self.state_dir / "meta.json"
+        self.history_path = self.state_dir / "turn_history.json"
 
         detected = self._detect_real_repo()
         if detected is not None:
@@ -3057,6 +3074,363 @@ class ShadowGit:
             head_changed=head_changed,
             ai_review_reset=ai_review_reset,
         )
+
+    # -- OMP-native whole-workspace turn snapshots & persistent history ----
+
+    _TURN_HISTORY_LIMIT = 50
+    _TURN_SKIP_DIRS = frozenset({"target", "logs", "dbt_packages", "dbt_modules", ".git", ".venv", "venv", "node_modules", "__pycache__"})
+
+    def _read_turn_history_raw(self) -> list[dict[str, Any]]:
+        if not self.history_path.is_file():
+            return []
+        try:
+            data = json.loads(self.history_path.read_text(encoding="utf-8"))
+            if isinstance(data, list):
+                return [item for item in data if isinstance(item, dict)]
+        except (OSError, ValueError):
+            pass
+        return []
+
+    def _write_turn_history_raw(self, records: list[dict[str, Any]]) -> None:
+        self.state_dir.mkdir(parents=True, exist_ok=True)
+        trimmed = records[-self._TURN_HISTORY_LIMIT :]
+        tmp = self.state_dir / "turn_history.json.tmp"
+        tmp.write_text(json.dumps(trimmed, indent=2, ensure_ascii=False), encoding="utf-8")
+        os.replace(tmp, self.history_path)
+
+    @staticmethod
+    def _decode_turn_record(raw: dict[str, Any]) -> AITurnRecord | None:
+        try:
+            tid = str(raw.get("turn_id") or "")
+            before = str(raw.get("before_commit") or "")
+            after = str(raw.get("after_commit") or "")
+            if not tid or not before or not after:
+                return None
+            paths = tuple(str(p) for p in (raw.get("paths") or ()) if isinstance(p, str) and p)
+            status = str(raw.get("status") or "applied")
+            if status not in {"applied", "pending", "reverted"}:
+                status = "applied"
+            return AITurnRecord(
+                turn_id=tid,
+                chat_id=str(raw.get("chat_id") or ""),
+                chat_title=str(raw.get("chat_title") or "Chat"),
+                turn_number=int(raw.get("turn_number") or 1),
+                prompt=str(raw.get("prompt") or ""),
+                before_commit=before,
+                after_commit=after,
+                paths=paths,
+                status=status,
+                timestamp=float(raw.get("timestamp") or 0.0),
+            )
+        except (TypeError, ValueError):
+            return None
+
+    @_synchronized
+    def capture_workspace_snapshot(self) -> str:
+        """Snapshot the current workspace working tree into a shadow commit without touching .git/index."""
+        self._ensure_shadow_repo()
+        if not self.is_real_git:
+            self.ensure_work_base()
+        snap_index = self.state_dir / "turn-snap.index"
+        snap_index.unlink(missing_ok=True)
+        try:
+            if self.is_real_git:
+                head = self.head_commit()
+                if head:
+                    self._exec("read-tree", head, index_file=snap_index)
+                target = self.project_prefix.rstrip("/") if self.project_prefix else "."
+                code, _, err = self._exec("add", "-A", "--", target, index_file=snap_index)
+                if code != 0:
+                    raise ShadowGitError(f"Could not snapshot workspace: {err.decode('utf-8', errors='replace').strip()}")
+            else:
+                files = self._iter_shadow_project_files()
+                if files:
+                    entries_bytes: list[bytes] = []
+                    for rel in files:
+                        fpath = self.work_tree / rel
+                        if not fpath.is_file():
+                            continue
+                        data = fpath.read_bytes()
+                        if self._hash_bytes == 20:
+                            oid = self._write_loose_object(b"blob", data)
+                        else:
+                            code, out, err = self._exec("hash-object", "-w", "--stdin", stdin_bytes=data, index_file=snap_index)
+                            if code != 0:
+                                raise ShadowGitError(f"Could not hash {rel}: {err.decode('utf-8', errors='replace').strip()}")
+                            oid = out.decode("ascii").strip()
+                        entries_bytes.append(
+                            f"100644 {oid}\t".encode("ascii") + rel.encode("utf-8", errors="surrogateescape") + b"\x00"
+                        )
+                    if entries_bytes:
+                        code, _, err = self._exec(
+                            "update-index", "-z", "--index-info",
+                            stdin_bytes=b"".join(entries_bytes),
+                            index_file=snap_index,
+                        )
+                        if code != 0:
+                            raise ShadowGitError(f"Could not build snapshot index: {err.decode('utf-8', errors='replace').strip()}")
+            code, tree_out, err = self._exec("write-tree", index_file=snap_index)
+            if code != 0:
+                raise ShadowGitError(f"Could not write snapshot tree: {err.decode('utf-8', errors='replace').strip()}")
+            tree_oid = tree_out.decode("ascii").strip()
+            return self._write_ai_base_commit(tree_oid)
+        finally:
+            snap_index.unlink(missing_ok=True)
+
+    def _diff_commit_paths(self, before_commit: str, after_commit: str) -> list[str]:
+        if before_commit == after_commit:
+            return []
+        code, out, _ = self._exec(
+            "diff-tree", "-r", "--no-commit-id", "--name-only", "-z", before_commit, after_commit,
+        )
+        if code != 0 or not out:
+            return []
+        paths: list[str] = []
+        for raw in out.split(b"\x00"):
+            if not raw:
+                continue
+            rp = raw.decode("utf-8", errors="surrogateescape")
+            ws_rel = self._from_repo_path(rp)
+            if not ws_rel:
+                continue
+            parts = ws_rel.split("/")
+            if any(p.lower() in self._TURN_SKIP_DIRS for p in parts[:-1]) or parts[-1].lower() in self._TURN_SKIP_DIRS:
+                continue
+            paths.append(ws_rel)
+        return sorted(dict.fromkeys(paths))
+
+    def _pin_turn_refs(self, turn_id: str, before_commit: str, after_commit: str) -> None:
+        safe = re.sub(r"[^A-Za-z0-9_.-]", "_", turn_id)[:64]
+        self._exec("update-ref", f"refs/ide/ai-turns/{safe}-before", before_commit)
+        self._exec("update-ref", f"refs/ide/ai-turns/{safe}-after", after_commit)
+
+    def _unpin_turn_refs(self, turn_id: str) -> None:
+        safe = re.sub(r"[^A-Za-z0-9_.-]", "_", turn_id)[:64]
+        self._exec("update-ref", "-d", f"refs/ide/ai-turns/{safe}-before")
+        self._exec("update-ref", "-d", f"refs/ide/ai-turns/{safe}-after")
+
+    @_synchronized
+    def finish_omp_turn(
+        self,
+        before_commit: str,
+        *,
+        turn_id: str,
+        chat_id: str,
+        chat_title: str,
+        turn_number: int,
+        prompt: str,
+        auto_apply: bool,
+    ) -> AITurnRecord | None:
+        """Compare post-turn working tree against before_commit and record turn history."""
+        after_commit = self.capture_workspace_snapshot()
+        changed = self._diff_commit_paths(before_commit, after_commit)
+        if not changed:
+            return None
+        self._pin_turn_refs(turn_id, before_commit, after_commit)
+        now = time.time()
+        status = "applied" if auto_apply else "pending"
+        raw_entry: dict[str, Any] = {
+            "turn_id": turn_id,
+            "chat_id": chat_id,
+            "chat_title": chat_title[:120],
+            "turn_number": int(turn_number),
+            "prompt": prompt[:500],
+            "before_commit": before_commit,
+            "after_commit": after_commit,
+            "paths": changed,
+            "status": status,
+            "timestamp": now,
+        }
+        history = self._read_turn_history_raw()
+        history.append(raw_entry)
+        if len(history) > self._TURN_HISTORY_LIMIT:
+            for evicted in history[: -self._TURN_HISTORY_LIMIT]:
+                if old_id := str(evicted.get("turn_id") or ""):
+                    self._unpin_turn_refs(old_id)
+        self._write_turn_history_raw(history)
+
+        if not auto_apply:
+            # Activate single-step unlocked AI_REVIEW anchored to before_commit for these paths.
+            existing_base, meta = self._review_state()
+            tracked: dict[str, dict[str, object]] = dict(meta.get("tracked", {}))
+            turns_meta: list[dict[str, object]] = list(meta.get("turns", []))
+            repo_paths = [self._to_repo_path(p) for p in changed]
+            before_blobs = self._read_ref_blobs_batch(before_commit, repo_paths)
+            if existing_base is None:
+                code, _, err = self._exec("update-ref", AI_BASE_REF, before_commit)
+                if code != 0:
+                    raise ShadowGitError(f"Could not set {AI_BASE_REF}: {err.decode('utf-8', errors='replace').strip()}")
+                base_oid = before_commit
+                meta["workspace"] = str(self.workspace)
+                meta["head_at_start"] = (self.head_commit() or "") if self.is_real_git else ""
+            else:
+                # Preserve existing baseline for already-tracked paths; graft pre-turn blobs for new paths.
+                loose_updates: dict[str, tuple[str, bytes] | None] = {}
+                for ws_rel, rp in zip(changed, repo_paths):
+                    if ws_rel not in tracked:
+                        loose_updates[rp] = before_blobs.get(rp)
+                if loose_updates:
+                    updated = self._update_commit_tree_loose(existing_base, loose_updates)
+                    base_oid = updated if updated is not None else existing_base
+                else:
+                    base_oid = existing_base
+            for ws_rel, rp in zip(changed, repo_paths):
+                disk_path = self._repo_file(rp)
+                post_fp = _file_fingerprint(disk_path) or {"exists": False}
+                if ws_rel in tracked:
+                    tracked[ws_rel]["post_ai"] = post_fp
+                    tracked[ws_rel]["turn_id"] = turn_id
+                    tracked[ws_rel]["prompt"] = prompt[:500]
+                else:
+                    tracked[ws_rel] = {
+                        "repo_path": rp,
+                        "existed_before": before_blobs.get(rp) is not None,
+                        "prompt": prompt[:500],
+                        "turn_id": turn_id,
+                        "timestamp": now,
+                        "post_ai": post_fp,
+                    }
+            turns_meta.append({
+                "turn_id": turn_id,
+                "chat_id": chat_id,
+                "prompt": prompt[:500],
+                "paths": changed,
+                "timestamp": now,
+            })
+            meta["tracked"] = tracked
+            meta["turns"] = turns_meta[-50:]
+            meta["commit"] = base_oid
+            self._write_meta(meta)
+
+        return self._decode_turn_record(raw_entry)
+
+    @_synchronized
+    def list_turn_history(self) -> tuple[AITurnRecord, ...]:
+        """Return durable AI turn records, newest first."""
+        out: list[AITurnRecord] = []
+        for raw in reversed(self._read_turn_history_raw()):
+            rec = self._decode_turn_record(raw)
+            if rec is not None:
+                out.append(rec)
+        return tuple(out)
+
+    @_synchronized
+    def get_turn(self, turn_id: str) -> AITurnRecord | None:
+        for raw in reversed(self._read_turn_history_raw()):
+            if str(raw.get("turn_id") or "") == turn_id:
+                return self._decode_turn_record(raw)
+        return None
+
+    @_synchronized
+    def set_turn_status(self, turn_id: str, status: str) -> None:
+        if status not in {"applied", "pending", "reverted"}:
+            return
+        history = self._read_turn_history_raw()
+        changed = False
+        for item in history:
+            if str(item.get("turn_id") or "") == turn_id and item.get("status") != status:
+                item["status"] = status
+                changed = True
+        if changed:
+            self._write_turn_history_raw(history)
+
+    @_synchronized
+    def mark_pending_turns_status(self, status: str) -> None:
+        if status not in {"applied", "reverted"}:
+            return
+        history = self._read_turn_history_raw()
+        changed = False
+        for item in history:
+            if item.get("status") == "pending":
+                item["status"] = status
+                changed = True
+        if changed:
+            self._write_turn_history_raw(history)
+
+    @_synchronized
+    def diff_turn(self, turn_id: str) -> list[FileDiff]:
+        """Return exact FileDiffs for one recorded AI turn (before_commit -> after_commit)."""
+        rec = self.get_turn(turn_id)
+        if rec is None or not rec.paths:
+            return []
+        repo_paths = [self._to_repo_path(p) for p in rec.paths]
+        code, out, _ = self._exec(
+            "diff", "-U3", "--no-renames", "--no-ext-diff",
+            rec.before_commit, rec.after_commit, "--", *repo_paths,
+        )
+        if code != 0 or not out:
+            return []
+        parsed = parse_unified_diff(out)
+        results: list[FileDiff] = []
+        for item in parsed:
+            ws_rel = self._from_repo_path(item.path)
+            if ws_rel:
+                ws_old = self._from_repo_path(item.old_path) or ws_rel
+                results.append(FileDiff(
+                    path=ws_rel,
+                    old_path=ws_old,
+                    status=item.status,
+                    hunks=item.hunks,
+                    binary=item.binary,
+                ))
+        return results
+
+    @_synchronized
+    def revert_turn(self, turn_id: str) -> tuple[str, ...]:
+        """Restore every file touched in turn_id back to its exact pre-turn ShadowGit baseline."""
+        rec = self.get_turn(turn_id)
+        if rec is None:
+            raise ShadowGitError(f"AI turn '{turn_id}' was not found in ShadowGit history.")
+        if not rec.paths:
+            return ()
+        repo_paths = [self._to_repo_path(p) for p in rec.paths]
+        before_blobs = self._read_ref_blobs_batch(rec.before_commit, repo_paths, restoring=True)
+        reverted: list[str] = []
+        for ws_rel, rp in zip(rec.paths, repo_paths):
+            disk_path = self._repo_file(rp)
+            blob = before_blobs.get(rp)
+            if blob is None:
+                if disk_path.exists() or disk_path.is_symlink():
+                    disk_path.unlink(missing_ok=True)
+                    # Prune empty directories created by that turn inside workspace.
+                    parent = disk_path.parent
+                    while parent != self.workspace and parent.is_relative_to(self.workspace):
+                        try:
+                            parent.rmdir()
+                        except OSError:
+                            break
+                        parent = parent.parent
+                reverted.append(ws_rel)
+            else:
+                mode, data = blob
+                disk_path.parent.mkdir(parents=True, exist_ok=True)
+                tmp = disk_path.with_name(f".{disk_path.name}.datapug-revert.tmp")
+                try:
+                    tmp.write_bytes(data)
+                    if os.name != "nt" and mode == "100755":
+                        os.chmod(tmp, 0o755)
+                    os.replace(tmp, disk_path)
+                finally:
+                    tmp.unlink(missing_ok=True)
+                reverted.append(ws_rel)
+        self.set_turn_status(turn_id, "reverted")
+        # If this turn had active pending AI_REVIEW entries, clear them cleanly.
+        base, meta = self._review_state()
+        if base is not None:
+            tracked = dict(meta.get("tracked", {}))
+            removed_any = False
+            for ws_rel in rec.paths:
+                entry = tracked.get(ws_rel)
+                if isinstance(entry, dict) and entry.get("turn_id") == turn_id:
+                    tracked.pop(ws_rel, None)
+                    removed_any = True
+            if removed_any:
+                if not tracked:
+                    self._clear_ai_review(base)
+                else:
+                    meta["tracked"] = tracked
+                    self._write_meta(meta)
+        return tuple(reverted)
 
     @_synchronized
     def cleanup_temp_files(self) -> None:

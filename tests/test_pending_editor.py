@@ -7,8 +7,8 @@ from textual.app import App, ComposeResult
 
 from datapug.dbt_git import inline_changes
 from datapug.line_patch import LinePatch
-from datapug.tui.pending_edits import ApplyFileButton, FileReviewBar
 from datapug.tui.query_editor import QueryTextArea
+from datapug.tui.review_controls import ApplyFileButton
 
 
 class ReviewApp(App):
@@ -176,68 +176,52 @@ def test_proposal_replaced_between_mouse_down_and_click_cannot_apply_either_vers
     asyncio.run(run())
 
 
-def test_narrow_review_shows_selected_edit_and_keeps_scope_separate():
-    class HeaderApp(ReviewApp):
-        def compose(self) -> ComposeResult:
-            yield FileReviewBar()
-            yield from super().compose()
-
-    async def run():
-        before = 'first\n' + 'same\n' * 25 + 'last\n'
-        patch = LinePatch.between(before, before.replace('first', 'FIRST').replace('last', 'LAST'))
-        app = HeaderApp(before)
-        async with app.run_test(size=(40, 12)) as pilot:
-            editor = app.editor
-            editor.set_pending_patch(patch)
-            bar = app.query_one(FileReviewBar)
-            bar.show_patch(patch, 'orders.sql', viewer=editor)
-            await pilot.pause()
-            for action in ('apply', 'skip', 'next', 'group'):
-                button = bar.query_one(f'#proposal-{action}')
-                assert button.is_on_screen and bar.region.contains_region(button.region)
-            assert not bar.query_one(ApplyFileButton).is_on_screen
-            assert await pilot.click('#proposal-next')
-            await pilot.pause()
-            assert editor.has_focus and any('>Apply edit<' in row and '2/2' in row for row in frame(editor))
-            assert await pilot.click('#proposal-apply')
-            assert app.applies == [(editor, patch, patch.hunks[1])]
-            assert editor.text == before
-            assert await pilot.click('#proposal-group')
-            assert bar.query_one(ApplyFileButton).is_on_screen and not bar.query_one('#proposal-next').is_on_screen
-            await pilot.press('escape')
-            assert bar.query_one('#proposal-group').has_focus and not bar.query_one(ApplyFileButton).is_on_screen
-    asyncio.run(run())
+@pytest.mark.parametrize('order', [(0, 1, 2), (2, 0, 1), (1, 2, 0)])
+def test_selective_splices_preserve_exact_text_and_duplicate_context(order):
+    parts = ['-- first\r\n', 'select 1;\n', '-- tail']
+    changes = ['', 'select 2;\r\nselect 3;\n', '-- tail\n']
+    separator = '-- same\r\n' * 3
+    final = separator.join(changes)
+    patch = LinePatch.between(separator.join(parts), final)
+    pending = [0, 1, 2]
+    for which in order:
+        hunk = patch.hunks[pending.index(which)]
+        patch = patch.accept(hunk)
+        parts[which] = changes[which]
+        pending.remove(which)
+        assert patch.before == separator.join(parts) and patch.after == final
+        with pytest.raises(ValueError):
+            patch.accept(hunk)
+    assert not patch.hunks
 
 
-def test_header_click_does_not_accept_a_retargeted_file():
+def test_apply_file_button_does_not_accept_a_retargeted_patch():
     from textual.events import MouseUp
 
-    class HeaderHost(App):
+    class ButtonHost(App):
         first = LinePatch.between('first', 'FIRST')
         second = LinePatch.between('second', 'SECOND')
 
         def compose(self) -> ComposeResult:
-            yield FileReviewBar()
+            yield ApplyFileButton('Keep file', id='apply-file')
 
         def on_mount(self):
             self.approved = []
-            self.query_one(FileReviewBar).show_patch(self.first, 'first.sql')
+            self.query_one(ApplyFileButton).patch = self.first
 
         @on(MouseUp, '#apply-file')
         def switch_file(self):
-            self.query_one(FileReviewBar).show_patch(self.second, 'second.sql')
+            self.query_one(ApplyFileButton).patch = self.second
 
         @on(ApplyFileButton.Requested)
         def approve(self, event):
             self.approved.append(event.patch)
 
     async def run():
-        app = HeaderHost()
+        app = ButtonHost()
         async with app.run_test() as pilot:
-            assert await pilot.click('#proposal-group')
             assert await pilot.click('#apply-file')
             assert not app.approved
-            assert await pilot.click('#proposal-group')
             assert await pilot.click('#apply-file')
             assert app.approved == [app.second]
     asyncio.run(run())

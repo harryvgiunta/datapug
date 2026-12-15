@@ -9,7 +9,6 @@ import psycopg
 import pytest
 from textual.widgets import Button, Input, OptionList, Static, TabbedContent, TextArea, Tree
 
-from datapug.ai.context import AIProposal, AIQuery
 from datapug.engine import close_source
 from datapug.source_keys import profile_key
 from datapug.tui.app import DataPugApp
@@ -47,13 +46,15 @@ async def test_pages_keep_creation_order_across_open_search_proposal_and_restore
         await pilot.pause()
         assert visible() == [first, last]
         search.value = ""
-        app._apply_ai_document(AIProposal("", queries=(AIQuery("A", "SELECT 1"), AIQuery("B", "SELECT 2"), AIQuery("C", "SELECT 3"))))
+        app._ai_edit_current_sql(app._ai_target(), "SELECT 1", "A")
+        app._ai_create_sql_page("B", "SELECT 2", "")
+        app._ai_create_sql_page("C", "SELECT 3", "")
         await pilot.pause()
         pages = session.workspace["pages"]
         assert visible() == [page["id"] for page in pages]
         assert visible()[:3] == [first, middle, last]
         assert [page["title"] for page in pages[3:]] == ["B", "C"]
-        assert pages[1]["title"] == "A"
+        assert pages[1]["document"] == "SELECT 1"
         ids = visible()
         app.open_page(first)
         assert visible() == ids
