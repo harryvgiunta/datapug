@@ -244,6 +244,69 @@ def test_external_edit_revert_requires_current_confirmation(tmp_path, action):
     asyncio.run(scenario())
 
 
+def test_external_edit_sync_mid_click_still_prompts_revert_and_blocks_keep(tmp_path):
+    """Background external-edit refreshes during a click must reach RevertConflictScreen but still reject Keep."""
+    repo = _make_dbt_repo(tmp_path / "shop")
+    name = "models/staging/stg_orders.sql"
+    path = repo / name
+
+    async def scenario():
+        app = _app_for_project(tmp_path, repo, auto_accept=False)
+        async with app.run_test(size=(150, 50)) as pilot:
+            app.open_dbt_file(str(repo), name)
+            await pilot.pause(0.2)
+            before = app.diff_controller.begin_omp_turn(str(repo))
+            path.write_bytes(b"select 2\n")
+            app.diff_controller.finish_omp_turn(
+                str(repo), before, turn_id="t1", chat_id="c1", chat_title="AI",
+                turn_number=1, prompt="edit", auto_apply=False,
+            )
+            await pilot.pause(0.2)
+            mgr = app.diff_controller.active_manager()
+            assert mgr is not None and name in mgr.locked_ai_paths()
+
+            # 1) External edit detected between MouseDown and Click on Revert edit must still open RevertConflictScreen.
+            path.write_bytes(b"select 3\n")
+            revert_btn = app.query_one("#diff-revert-hunk", Button)
+            assert revert_btn.patch is not None and revert_btn.patch.file is not None
+            assert not revert_btn.patch.file.externally_modified
+            revert_btn.on_mouse_down(events.MouseDown(revert_btn, 0, 0, 0, 0, 1, False, False, False))
+            app.diff_controller.sync_editor(check_external=True)
+            assert revert_btn.patch.file.externally_modified
+            await revert_btn._on_click(events.Click(revert_btn, 0, 0, 0, 0, 1, False, False, False))
+            await pilot.pause()
+            assert isinstance(app.screen, RevertConflictScreen)
+            await pilot.press("escape")
+            await pilot.pause()
+            assert not isinstance(app.screen, RevertConflictScreen)
+
+            # 2) External edit refresh keeps #diff-bulk-row open and still reaches RevertConflictScreen when queued before sync.
+            assert await pilot.click("#diff-bulk")
+            path.write_bytes(b"select 4\n")
+            app.diff_controller.sync_editor(check_external=True)
+            revert_all = app.query_one("#diff-revert-all", Button)
+            assert revert_all.is_on_screen
+            path.write_bytes(b"select 5\n")
+            revert_all.press()
+            app.diff_controller.sync_editor(check_external=True)
+            await pilot.pause()
+            assert isinstance(app.screen, RevertConflictScreen)
+            await pilot.press("escape")
+            await pilot.pause()
+
+            # 3) External edit detected between MouseDown and Click on Keep edit must STILL cancel the click.
+            path.write_bytes(b"select 6\n")
+            keep_btn = app.query_one("#diff-accept-hunk", Button)
+            keep_btn.on_mouse_down(events.MouseDown(keep_btn, 0, 0, 0, 0, 1, False, False, False))
+            app.diff_controller.sync_editor(check_external=True)
+            await keep_btn._on_click(events.Click(keep_btn, 0, 0, 0, 0, 1, False, False, False))
+            await pilot.pause()
+            assert mgr.mode == DiffMode.AI_REVIEW and name in mgr.locked_ai_paths()
+            assert path.read_bytes() == b"select 6\n"
+
+    asyncio.run(scenario())
+
+
 def test_startup_detects_orphaned_ai_base_and_prompts_recovery(tmp_path):
     repo = _make_dbt_repo(tmp_path / "shop")
     data_dir = tmp_path / "workspace"

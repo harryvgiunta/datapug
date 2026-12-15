@@ -1087,7 +1087,7 @@ class AIChats:
         dbt_cli_hint = ""
         if dbt_home:
             # Auto-save clean-revision dirty dbt tabs before OMP inspects/edits files on disk.
-            autosave = getattr(self.app, "_autosave_dirty_dbt_files", None)
+            autosave: Callable[[str], list[str]] | None = getattr(self.app, "_autosave_dirty_dbt_files", None)
             if callable(autosave):
                 try:
                     saved_paths = autosave(dbt_home)
@@ -1107,7 +1107,7 @@ class AIChats:
                     chat.status_text = str(exc)
                     self.changed(chat)
                     return False
-            hint_fn = getattr(self.app, "_dbt_cli_hint", None)
+            hint_fn: Callable[[str, DbtTargetSettings | None], str] | None = getattr(self.app, "_dbt_cli_hint", None)
             if callable(hint_fn):
                 dbt_cli_hint = hint_fn(dbt_home, target.dbt_settings)
 
@@ -1213,7 +1213,7 @@ class AIChats:
             return await self._prompt_ui(chat, generation, req)
 
         def read_current_sql() -> dict[str, Any]:
-            reader = getattr(self.app, "_ai_read_current_sql", None)
+            reader: Callable[[AITarget], dict[str, Any]] | None = getattr(self.app, "_ai_read_current_sql", None)
             if callable(reader):
                 return reader(target)
             return {
@@ -1224,19 +1224,25 @@ class AIChats:
             }
 
         async def edit_current_sql(sql: str, description: str) -> dict[str, Any]:
-            editor_fn = getattr(self.app, "_ai_edit_current_sql", None)
+            editor_fn: Callable[[AITarget, str, str], dict[str, Any]] | None = getattr(
+                self.app, "_ai_edit_current_sql", None
+            )
             if not callable(editor_fn):
                 raise ValueError("Editing scratch SQL tabs is not supported in this view.")
             return editor_fn(target, sql, description)
 
         async def create_sql_page(title: str, sql: str, description: str) -> dict[str, Any]:
-            creator = getattr(self.app, "_ai_create_sql_page", None)
+            creator: Callable[[str, str, str], dict[str, Any]] | None = getattr(
+                self.app, "_ai_create_sql_page", None
+            )
             if not callable(creator):
                 raise ValueError("Creating SQL tabs is not supported in this view.")
             return creator(title, sql, description)
 
         async def edit_function_draft(update: FunctionDraftUpdate) -> dict[str, Any]:
-            fn_editor = getattr(self.app, "_ai_edit_function_draft", None)
+            fn_editor: Callable[[FunctionDraftUpdate], dict[str, Any]] | None = getattr(
+                self.app, "_ai_edit_function_draft", None
+            )
             if not callable(fn_editor):
                 raise ValueError("Editing function drafts is not supported in this view.")
             return fn_editor(update)

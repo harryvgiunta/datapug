@@ -18,6 +18,9 @@ class ReviewButton[T](Button):
     patch: T | None = None
     _mouse_patch: T | None = None
 
+    def _matches_patch(self, pressed: T, current: T | None) -> bool:
+        return pressed is current
+
     def on_mouse_down(self, event: events.MouseDown) -> None:
         self._mouse_patch = self.patch if event.button == 1 else None
 
@@ -25,7 +28,7 @@ class ReviewButton[T](Button):
         event.prevent_default()
         event.stop()
         pressed, self._mouse_patch = self._mouse_patch, None
-        if pressed is not None and pressed is self.patch:
+        if pressed is not None and self._matches_patch(pressed, self.patch):
             self.press()
 
 

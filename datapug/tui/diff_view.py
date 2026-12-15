@@ -230,6 +230,13 @@ class _ReviewAction:
 
 
 class _DiffButton(ReviewButton[_Comparison]):
+    def _matches_patch(self, pressed: _Comparison, current: _Comparison | None) -> bool:
+        if pressed is current:
+            return True
+        if current is None or not self.id:
+            return False
+        return _ReviewAction(self.id.removeprefix("diff-"), pressed).matches(current)
+
     def press(self) -> Self:
         if self.id and self.patch is not None and self.is_on_screen and not self.disabled:
             action = _ReviewAction(self.id.removeprefix("diff-"), self.patch)
@@ -388,8 +395,14 @@ class UnifiedDiffBar(Vertical):
             return
         self._last_state = state_key
         if comparison != self.comparison:
+            previous = self.comparison
             self.comparison = comparison
-            self.close_group()
+            if not (
+                previous is not None
+                and comparison is not None
+                and _ReviewAction("revert-all", previous).matches(comparison)
+            ):
+                self.close_group()
             for button in (self._diff_buttons or self.query(_DiffButton)):
                 button.patch = comparison
         self.display = want_display
@@ -2087,7 +2100,8 @@ class DiffController:
             bar = self.ide.screen_stack[0].query_one(UnifiedDiffBar)
             if (not bar.display or self.ide.editor.pending_patch is not None
                     or (confirmation is None and (self.ide._modal_open() or not bar.is_on_screen
-                                                   or bar.comparison is not action.comparison))
+                                                   or bar.comparison is None
+                                                   or not action.matches(bar.comparison)))
                     or not action.matches(self._comparison(mgr, path))):
                 self.ide._set_status("Review changed. Check the current comparison before continuing.")
                 return

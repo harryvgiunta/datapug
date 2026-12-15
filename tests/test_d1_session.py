@@ -177,9 +177,8 @@ def test_d1_functions_history_pages_and_chats_stay_source_scoped(d1_source, parq
     assert session.run(query).rows == [["beta"], [None]]
     session.save_workspace(source=KEY, dialect="sqlite", document=query)
     page_id = session.workspace["document_id"]
-    session.save_chat("d1-chat", {"messages": [{"role": "user", "content": "Explain records"},
-        {"role": "assistant", "content": "Three records."}], "transcript": "Three records.",
-        "input": "", "turns": 1, "visible": True, "target_key": KEY, "title": "D1 chat",
+    session.save_chat("d1-chat", {"transcript": "Three records.",
+        "input": "", "turns": 1, "visible": True, "closed": False, "target_key": KEY, "title": "D1 chat",
         "status": "idle", "status_text": "", "unread": False, "selected": True})
     session.set_active(parquet_source.id)
     assert "labels" not in session.fns and session.history == []
