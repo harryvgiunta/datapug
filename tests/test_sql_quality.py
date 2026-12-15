@@ -8,10 +8,7 @@ import sqlite3
 import duckdb
 import pytest
 
-from datapug.ai.host_tools import HostToolBroker
-from datapug.ai.overlay import WorkspaceOverlay
-from datapug.ai.review_context import OverlayReviewContext, overlay_to_proposal
-from datapug.ai.sandbox import SandboxRunner
+from datapug.ai.host_tools import FunctionDraftUpdate, HostToolBroker
 from datapug.quality import quality_functions
 from datapug.sql import (FnDef, SqlError, expand_functions, format_parameters, function_query,
                      parse_parameters, validate_function)
@@ -305,35 +302,42 @@ def test_quality_install_is_opt_in_atomic_source_local_and_persistent(parquet_so
         assert session.fns == before_collision
 
 
-def test_typed_ai_proposals_and_baselines_survive_storage(parquet_source, tmp_path):
+def test_typed_ai_function_draft_and_save_survive_storage(parquet_source, tmp_path):
     session = Session({parquet_source.id: parquet_source}, data_dir=tmp_path / "typed-ai")
     original = session.save_fn("project", "source:relation, field:identifier", "SELECT @field FROM @source", "")
-    overlay = WorkspaceOverlay()
+    drafts: list[FunctionDraftUpdate] = []
+
+    async def on_draft(update: FunctionDraftUpdate) -> dict:
+        drafts.append(update)
+        return {"ok": True, "name": update.name}
+
+    async def on_save(fn: FnDef) -> tuple[bool, str]:
+        session.save_fn(fn.name, format_parameters(fn), fn.body, fn.doc)
+        return True, f"Saved {fn.name}"
+
     broker = HostToolBroker(
-        session=session, source=parquet_source, source_key=session.source_key(parquet_source.id),
-        overlay=overlay, sandbox=SandboxRunner("overlay", overlay), generation_check=lambda: True,
+        session=session,
+        source=parquet_source,
+        source_key=session.source_key(parquet_source.id),
+        generation_check=lambda: True,
+        edit_function_draft_cb=on_draft,
+        save_function_cb=on_save,
     )
-    asyncio.run(broker.execute("fn-1", "stage_function_draft", {
+    res = asyncio.run(broker.execute("fn-1", "edit_function_draft", {
         "name": "project",
         "parameters": ["source:relation", "field:identifier"],
         "body": "SELECT @field FROM @source",
         "description": "typed",
         "arguments": "data, id",
     }))
-    proposal = overlay_to_proposal(overlay, function_mode=True, original_function_name="project")
-    assert proposal is not None and proposal.function is not None
-    assert proposal.function.param_types == ("relation", "identifier")
-    review = OverlayReviewContext(
-        session=session, source=parquet_source, source_key=session.source_key(parquet_source.id),
-        overlay=overlay, parameters=(), function_name="project",
-    )
-    assert review.validate_replacement(proposal) is None
-    saved = session.save_fn(proposal.function.name, format_parameters(proposal.function), proposal.function.body, proposal.function.doc)
-    assert saved.param_types == original.param_types
-    stale = OverlayReviewContext(
-        session=session, source=parquet_source, source_key=session.source_key(parquet_source.id),
-        overlay=overlay, parameters=(), function_name="project",
-    )
-    session.save_fn("project", "source:relation, field", "SELECT @field FROM @source", "changed types")
-    err = stale.replacement_guard(proposal)
-    assert err is not None and "changed" in err
+    assert not res.is_error
+    assert len(drafts) == 1
+    assert drafts[0].param_types == ("relation", "identifier")
+    save_res = asyncio.run(broker.execute("fn-2", "save_local_function", {
+        "name": "project",
+        "parameters": ["source:relation", "field:identifier"],
+        "body": "SELECT @field FROM @source",
+        "description": "typed",
+    }))
+    assert not save_res.is_error and json.loads(save_res.text)["saved"] is True
+    assert session.fns["project"].param_types == original.param_types

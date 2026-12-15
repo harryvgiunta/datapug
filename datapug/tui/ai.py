@@ -1,17 +1,16 @@
-"""Durable independent AI chats backed by OMP Protocol v2, confined overlay, and host approvals."""
+"""Durable independent AI chats backed natively by OMP Protocol v2 and ShadowGit turn history."""
 from __future__ import annotations
 
 import asyncio
-import hashlib
 import json
 import traceback
 from collections.abc import Callable
-from dataclasses import asdict, dataclass, field, replace
+from dataclasses import dataclass, field, replace
 from functools import cached_property, partial
 from io import StringIO
 from pathlib import Path
 from time import monotonic
-from typing import TYPE_CHECKING, Any, Literal, Self, cast
+from typing import TYPE_CHECKING, Any, Literal, Self
 from uuid import uuid4
 
 from rich.text import Text
@@ -30,13 +29,9 @@ from textual.widgets.text_area import Document
 from textual.worker import Worker
 
 from datapug.ai import client
-from datapug.ai.context import AIProposal
-from datapug.ai.dbt_naming import naming_examples
 from datapug.ai.diagnostics import AIDiagnostics, secret_forms
 from datapug.ai.evidence import Attachment, EVIDENCE_SYSTEM, reviewed_answer
-from datapug.ai.host_tools import HostToolBroker, ToolReceipt
-from datapug.ai.overlay import StagedFunctionDraft, WorkspaceOverlay
-from datapug.ai.review_context import OverlayReviewContext, overlay_to_proposal
+from datapug.ai.host_tools import FunctionDraftUpdate, HostToolBroker, ToolReceipt
 from datapug.ai.rpc_forms import (
     FormField,
     FormOption,
@@ -45,20 +40,17 @@ from datapug.ai.rpc_forms import (
     validate_and_encode_form,
 )
 from datapug.ai.runtime import OmpSessionRuntime, RuntimeEvent
-from datapug.ai.sandbox import ExecutionMode, SandboxLimits, SandboxRunner
-from datapug.ai.tasks import TaskEnvelope
+from datapug.ai.tasks import TaskEnvelope, build_turn_context, compose_turn_prompt
 from datapug.credentials import CredentialError
 from datapug.dbt import DbtError
 from datapug.dbt_files import DbtFiles
 from datapug.dbt_ignore import DbtIgnore
 from datapug.dbt_profiles import DbtTargetSettings
 from datapug.dbt_run_status import RunFixRequest, run_fix_prompt, run_fix_title
-from datapug.line_patch import LineHunk, LinePatch, editor_replacement
+from datapug.diff_state import DiffMode
 from datapug.sql import FnDef, format_parameters
-from datapug.yaml_review import EntryKey, apply_entry
-from .chat_dbt_action import ChatDbtAction
 from .editing import DraftTextArea
-from .pending_edits import PendingEdits, ReviewButton
+from .review_controls import ReviewButton
 
 if TYPE_CHECKING:
     from .app import DataPugApp
@@ -69,23 +61,25 @@ _WAITING_FOR_APPROVAL = "Waiting for approval."
 _WAITING_FOR_ANSWER = "Waiting for an answer."
 _REPLY_COMPLETE = "Response complete. Reply below to continue."
 
-_EXECUTION_BADGE: dict[str, str] = {
-    "overlay": "Confined",
-    "sandbox": "Container sandbox",
-    "trusted_host": "Trusted host · Host shell",
-}
-
-# Only these local labels (never RPC tool names, arguments or results) reach the activity line.
-_TOOL_LABELS = {
-    "list_files": "File list",
-    "read_file": "File read",
-    "search_files": "File search",
-    "write_file": "File draft",
-    "edit_file": "File edit",
-    "delete_file": "File deletion draft",
-    "move_file": "File move draft",
+# Local activity labels for native OMP tools and thin DataPug host tools.
+_TOOL_LABELS: dict[str, str] = {
+    # Native OMP tools
+    "read": "File read",
+    "edit": "File edit",
+    "write": "File write",
+    "bash": "Command",
+    "grep": "Search",
+    "glob": "Find files",
+    "todo": "Checklist",
+    "ask": "Question",
+    "task": "Subtask",
+    # Thin DataPug host tools
     "read_current_sql": "SQL read",
-    "stage_sql_page": "SQL draft",
+    "edit_current_sql": "SQL edit",
+    "create_sql_page": "New SQL tab",
+    "list_local_functions": "Function list",
+    "edit_function_draft": "Function edit",
+    "save_local_function": "Function save",
     "inspect_schema": "Schema lookup",
     "refresh_schema": "Schema refresh",
     "validate_sql": "SQL validation",
@@ -94,50 +88,85 @@ _TOOL_LABELS = {
     "sample_table": "Table sample",
     "profile_table": "Table profile",
     "read_query_history": "History lookup",
-    "list_local_functions": "Function list",
-    "stage_function_draft": "Function draft",
-    "request_save_function": "Function save request",
-    "run_dbt": "dbt request",
-    "run_command": "Command request",
 }
 
+_MUTATING_NATIVE_TOOLS = frozenset({"edit", "write", "bash"})
+_SAFE_HINT_TOOLS = frozenset({
+    "read", "edit", "write", "grep", "glob", "bash",
+    "inspect_schema", "sample_table", "profile_table",
+    "edit_current_sql", "create_sql_page", "edit_function_draft", "save_local_function",
+})
 
 _MAX_STREAM_STEPS = 24
 _MAX_THINKING_CHARS = 1800
-_SAFE_PATH_TOOLS = frozenset({
-    "read_file", "write_file", "edit_file", "delete_file",
-    "move_file", "list_files", "search_files",
-})
 
 
 def _clean_stream_chunk(text: str) -> str:
     return "".join(ch for ch in text if ch in "\n\t" or (ch.isprintable() and ord(ch) >= 32))
 
 
-def _safe_tool_hint(tool_name: str, data: dict[str, Any], stream_secrets: tuple[str, ...]) -> str:
-    """Extract only safe workspace-relative path/glob hints for file tools; never query/content/result payloads."""
-    if tool_name not in _SAFE_PATH_TOOLS:
+def _relative_tool_path(raw: str, project_root: str) -> str:
+    cleaned = raw.strip().replace("\\", "/")
+    if not cleaned:
+        return ""
+    if project_root:
+        try:
+            root = Path(project_root).expanduser().resolve()
+            candidate = Path(raw).expanduser()
+            resolved = candidate.resolve() if candidate.is_absolute() else (root / candidate).resolve()
+            if resolved.is_relative_to(root):
+                rel = resolved.relative_to(root).as_posix()
+                return "" if rel == "." else rel
+        except OSError:
+            pass
+    return cleaned.lstrip("./")
+
+
+def _safe_tool_hint(
+    tool_name: str,
+    data: dict[str, Any],
+    stream_secrets: tuple[str, ...],
+    project_root: str = "",
+) -> str:
+    """Extract a compact, credential-screened hint for activity display."""
+    if tool_name not in _SAFE_HINT_TOOLS:
         return ""
     args = data.get("args")
     if not isinstance(args, dict):
         return ""
     hint = ""
-    if tool_name == "move_file":
-        src, dst = args.get("source"), args.get("destination")
-        if isinstance(src, str) and isinstance(dst, str) and src.strip() and dst.strip():
-            hint = f"{src.strip()} → {dst.strip()}"
-    elif tool_name == "list_files":
-        prefix = args.get("prefix")
-        if isinstance(prefix, str) and prefix.strip():
-            hint = prefix.strip()
-    elif tool_name == "search_files":
-        glob = args.get("glob")
-        if isinstance(glob, str) and glob.strip():
-            hint = glob.strip()
-    else:
-        path = args.get("path")
+    if tool_name in {"read", "edit", "write"}:
+        path = args.get("path") or args.get("file_path") or ""
         if isinstance(path, str) and path.strip():
-            hint = path.strip()
+            hint = _relative_tool_path(path, project_root)
+    elif tool_name in {"grep", "glob"}:
+        val = args.get("pattern") or args.get("glob") or args.get("path") or ""
+        if isinstance(val, str) and val.strip():
+            hint = val.strip()
+    elif tool_name == "bash":
+        cmd = args.get("command") or ""
+        if isinstance(cmd, str) and cmd.strip():
+            hint = " ".join(cmd.split())[:80]
+    elif tool_name in {"sample_table", "profile_table"}:
+        tbl = args.get("table") or ""
+        if isinstance(tbl, str) and tbl.strip():
+            hint = tbl.strip()
+    elif tool_name == "inspect_schema":
+        tables = args.get("tables")
+        if isinstance(tables, list) and tables:
+            hint = ", ".join(str(t) for t in tables[:3] if isinstance(t, str))
+        elif isinstance(args.get("table"), str) and args["table"].strip():
+            hint = args["table"].strip()
+        elif isinstance(args.get("filter"), str) and args["filter"].strip():
+            hint = args["filter"].strip()
+    elif tool_name == "create_sql_page":
+        title = args.get("title") or ""
+        if isinstance(title, str) and title.strip():
+            hint = title.strip()
+    elif tool_name in {"edit_function_draft", "save_local_function"}:
+        name = args.get("name") or ""
+        if isinstance(name, str) and name.strip():
+            hint = name.strip()
     if not hint:
         return ""
     hint = " ".join(hint.split())[:100]
@@ -211,7 +240,7 @@ class _TurnActivity:
         quiet = int(now - (self.last_event or self.started))
         parts = [f"{minutes}:{seconds:02}"]
         if quiet >= 5:
-            parts.append(f"{quiet}s quiet")  # Keep silence visible even when the phase is clipped.
+            parts.append(f"{quiet}s quiet")
         parts.append(self.phase)
         if chars := self.reply.tell():
             parts.append(f"{chars} char{'s' if chars != 1 else ''}")
@@ -328,7 +357,7 @@ class AIDiagnosticsScreen(ModalScreen):
 
 
 class RpcFormModal(ModalScreen[dict[str, Any] | None]):
-    """Native Textual renderer for OMP extension_ui_request HTML forms, multi-question ask, and editors."""
+    """Native Textual renderer for OMP extension_ui_request forms, multi-question ask, and editors."""
 
     BINDINGS = [Binding("escape", "cancel", "Cancel")]
     DEFAULT_CSS = """
@@ -514,7 +543,7 @@ class RpcFormModal(ModalScreen[dict[str, Any] | None]):
 
 @dataclass(frozen=True)
 class AITarget:
-    """A synchronous snapshot: identity isolates chats; all fields guard Apply."""
+    """Synchronous snapshot of the active editor/workspace target."""
 
     identity: tuple
     source_id: str
@@ -527,7 +556,7 @@ class AITarget:
     dbt_settings: DbtTargetSettings | None = None
     unavailable: str = ""
     page_title: str = ""
-    model_folder: str | None = None  # None: editor chat; empty: new model in the project's default model path.
+    model_folder: str | None = None
 
     @property
     def page_label(self) -> str:
@@ -550,27 +579,13 @@ class AITarget:
         return json.dumps(["workspace", self.identity[0]])
 
 
-@dataclass(frozen=True)
-class _PausedReview:
-    """Only the previous completed proposal, never the interrupted worker's overlay."""
-
-    target: AITarget
-    context: OverlayReviewContext
-    proposal: AIProposal
-    patches: dict[str | None, LinePatch] | None
-    warning: str | None
-    accepted: bool
-    provider_snapshot: tuple
-
-
 @dataclass
 class AIChat:
-    """Plain chat state. Requests never own a widget, editor or screen callback."""
+    """Durable chat metadata + live OMP turn state."""
 
     id: str
     target_key: str
     title: str = "New chat"
-    messages: list[dict] = field(default_factory=list)
     transcript: str = ""
     input: str = ""
     turns: int = 0
@@ -584,18 +599,12 @@ class AIChat:
     provider_override: str = ""
     model_override: str = ""
     omp_session_id: str = ""
-    review_digest: str = ""
     target: AITarget | None = None
-    context: OverlayReviewContext | None = None
-    proposal: AIProposal | None = None
-    validation_error: str | None = None
-    query_warning: str | None = None
     worker: Worker | None = None
     generation: int = 0
     provider_snapshot: tuple | None = field(default=None, repr=False)
     attachment: Attachment | None = field(default=None, repr=False)
     pending_prompt: str = ""
-    request_messages: list[dict] = field(default_factory=list)
     activity: _TurnActivity | None = None
     activity_hidden: bool = False
     diagnostics: AIDiagnostics = field(default_factory=AIDiagnostics)
@@ -604,40 +613,17 @@ class AIChat:
     ui_answer: asyncio.Future[dict[str, Any] | None] | None = None
     ui_choice: int = 0
     ui_other: str = ""
-    stage: str = ""
     settled: bool = True
-    execution_mode: ExecutionMode = "trusted_host"
+    advice_only: bool = False
     placeholder: bool = False
-    _patch_proposal: AIProposal | None = field(default=None, init=False, repr=False)
-    _patches: dict[str | None, LinePatch] = field(default_factory=dict, init=False, repr=False)
-    _accepted_generation: int | None = field(default=None, init=False, repr=False)
-    _paused_review: _PausedReview | None = field(default=None, init=False, repr=False)
+    last_turn_id: str = ""
+    last_turn_home: str = ""
+    last_turn_paths: tuple[str, ...] = ()
+    last_turn_status: str = ""
 
-    def file_patches(self) -> dict[str | None, LinePatch]:
-        """Pending source edits, indexed by project path (None is the request's page)."""
-        proposal = self.proposal
-        if self._patch_proposal is not proposal:
-            patches: dict[str | None, LinePatch] = {}
-            if proposal and self.target and not (proposal.function or proposal.queries or proposal.dbt_move):
-                document = proposal.body if proposal.kind == "document" else proposal.dbt_document
-                if document is not None and self.target.identity[-1]:
-                    document = editor_replacement(self.target.document, document)
-                    if document != self.target.document:
-                        patches[None] = LinePatch.between(self.target.document, document)
-                for draft in proposal.dbt_drafts:
-                    if draft.before.text != draft.text:
-                        patches[draft.path] = LinePatch.between(draft.before.text, draft.text)
-            self._patch_proposal, self._patches = proposal, patches
-        return self._patches
-
-    @property
-    def saves_function(self) -> bool:
-        return (
-            self.target is not None
-            and self.target.parameters is None
-            and self.proposal is not None
-            and self.proposal.function is not None
-        )
+    def __post_init__(self) -> None:
+        if not self.omp_session_id:
+            self.omp_session_id = self.id
 
     @property
     def label(self) -> str:
@@ -649,7 +635,7 @@ class AIChat:
             return "Error"
         if self.status == "cancelled":
             return "Cancelled"
-        return "Ready" if self.unread or not self.messages else "Seen"
+        return "Ready" if self.unread or not self.turns else "Seen"
 
     @cached_property
     def _scope(self) -> tuple[str, ...]:
@@ -689,11 +675,10 @@ class AIChat:
             return f"{mode} · {source} · {identity[:8]}"
         return "Saved target"
 
-    def saved(self) -> dict:
+    def saved(self) -> dict[str, Any]:
         record: dict[str, Any] = {
             "target_key": self.target_key,
             "title": self.title,
-            "messages": self.messages,
             "transcript": self.transcript,
             "input": self.input or self.pending_prompt,
             "turns": self.turns,
@@ -712,8 +697,6 @@ class AIChat:
             record["model_override"] = self.model_override
         if self.omp_session_id:
             record["omp_session_id"] = self.omp_session_id
-        if self.review_digest:
-            record["review_digest"] = self.review_digest
         return record
 
     @property
@@ -729,19 +712,20 @@ class AIChats:
         self.session = session
         self._page_current = page_current
         self.chats: dict[str, AIChat] = {}
-        self._reviews_to_restore: dict[tuple[str, bool], list[str]] = {}
+        allowed_fields = {
+            "target_key", "title", "transcript", "input", "turns", "visible",
+            "selected", "closed", "status", "status_text", "unread",
+            "effort", "provider_override", "model_override", "omp_session_id",
+        }
         for key, saved in session.load_chats().items():
-            chat = AIChat(id=key, **saved)
+            filtered = {k: v for k, v in saved.items() if k in allowed_fields}
+            chat = AIChat(id=key, **filtered)
             if chat.status == "working":
-                chat.review_digest = ""
                 chat.status = "cancelled"
-                chat.status_text = "Interrupted by shutdown; send again to retry. No request was resumed."
+                chat.status_text = "Interrupted by shutdown; send again to resume. No request was auto-resumed."
                 chat.unread = True
-            elif chat.source_key and (chat.review_digest or self._legacy_file_review(chat)):
-                scope = (chat.source_key, chat._scope[0] == "function")
-                self._reviews_to_restore.setdefault(scope, []).append(key)
-            elif chat.status == "idle":
-                chat.status_text = "Conversation restored. Send for a fresh proposal; nothing was applied or run."
+            elif chat.status == "idle" and chat.turns:
+                chat.status_text = "Conversation restored. Send to continue this OMP session."
             self.chats[key] = chat
         self.runtime = OmpSessionRuntime(
             session.storage_path.parent,
@@ -786,8 +770,6 @@ class AIChats:
         for panel in self.panels():
             if panel.chat_id == chat.id:
                 panel._draw_chat()
-            elif panel.review is not None:
-                panel.review.sync()
         self.refresh_conversations()
 
     def refresh_conversations(self) -> None:
@@ -815,138 +797,13 @@ class AIChats:
             overrides["effort"] = chat.effort
         return replace(base, **overrides) if overrides else base
 
-    @staticmethod
-    def _legacy_file_review(chat: AIChat) -> bool:
-        # Older chats had no checkpoint reference. Only an explicit outstanding file
-        # review is recoverable: raw SQL checkpoints lack their original page baseline.
-        return chat.status == "idle" and (
-            " dbt file staged for review." in chat.status_text or " dbt files staged for review." in chat.status_text
-            or chat.status_text.endswith("More changes await review.")
-        )
-
-    def _review_guard(self, chat: AIChat, target: AITarget, context: OverlayReviewContext, proposal: AIProposal) -> str:
-        # Registry IDs and permission counters are process-local. Bind the durable
-        # review to stable identities and public settings, never keys or headers.
-        config = self.effective_config(chat)
-        fn = proposal.function
-        baseline = context._function_baselines.get(proposal.original_name or fn.name) if fn else None
-        state = (
-            chat.id, chat.turns, chat.target_key, context.source.dialect, asdict(replace(target, source_id="")),
-            chat.provider_override or self.session.active_ai_provider, asdict(replace(config, api_key="", headers="")),
-            self.session.ai_execution_mode(context.source_key), self.session.ai_test_queries,
-            self.session.ai_allow_query_execution, self.session.ai_post_hooks, self.session.ai_dbt_hooks_authorized,
-            proposal.kind, proposal.dbt_move._stamp if proposal.dbt_move else None, asdict(baseline) if baseline else None,
-        )
-        return hashlib.sha256(json.dumps(state, ensure_ascii=False).encode()).hexdigest()
-
-    def _checkpoint_review(self, chat: AIChat) -> None:
-        target, context, proposal = chat.target, chat.context, chat.proposal
-        chat.review_digest = ""
-        if (not target or not context or not proposal or chat.validation_error or context.advice_only
-                or not self._provider_current(chat) or proposal.function and proposal.function.name in context.saved_functions):
-            return
-        chat.review_digest = context.overlay.save_checkpoint(review={
-            "page_id": target.identity[1], "run_fix": context.is_run_fix,
-            "accepted": chat._accepted_generation == chat.generation,
-            "guard": self._review_guard(chat, target, context, proposal),
-        })
-        if not chat.review_digest:
-            chat.status_text += " Pending edits could not be saved for restart."
-
-    def restore_reviews(self, panel: AIPanel, current: AITarget) -> bool:
-        """Wait for the source, editor and dbt dialect. Never resume a turn or auto-apply."""
-        if (not self._reviews_to_restore or current.unavailable or not getattr(self.app, "_workspace_ready", True)
-                or current.identity[0] != self.session.source_key()):
-            return False
-        ids = self._reviews_to_restore.pop((current.identity[0], current.parameters is not None), ())
-        for key in ids:
-            chat = self.chats.get(key)
-            if chat is None or chat.target is not None:
-                continue
-            try:
-                if self._restore_review(chat, panel._target_for(chat)):
-                    continue
-            except (DbtError, OSError, ValueError, TypeError, KeyError, RecursionError, client.CredentialEcho):
-                pass
-            chat.review_digest = ""
-            chat.status_text = "Saved edits no longer match this workspace or its settings. Send for a fresh proposal."
-        if ids and hasattr(self.app, "refresh_model_badges"):
-            self.app.refresh_model_badges()
-        return bool(ids)
-
-    def _restore_review(self, chat: AIChat, target: AITarget) -> bool:
-        source_key = chat.source_key
-        if (not source_key or not chat.matches_target(target) or target.unavailable
-                or Path(chat.id).name != chat.id or chat.id == ".."):
-            return False
-        home = target.dbt_home
-        overlay = WorkspaceOverlay(
-            project_root=Path(home) if home else None, dbt_enabled=bool(home),
-            checkpoint_path=self.runtime.overlay_checkpoint_path(source_key, chat.id),
-        )
-        if not overlay.load_checkpoint(expected_digest=chat.review_digest):
-            return False
-        review = overlay.checkpoint_review
-        if chat.review_digest:
-            if not review:
-                return False
-            page_id = review["page_id"]
-        else:
-            if (review is not None or not self._legacy_file_review(chat) or not home or not overlay.staged_files
-                    or overlay.staged_sql is not None or overlay.staged_queries or overlay.staged_function
-                    or any(f.deleted or f.moved_from for f in overlay.staged_files.values())):
-                return False
-            # File-only legacy changes have their own exact before images. Do not
-            # attach them to whichever query happens to be open after restart.
-            page_id = target.identity[1] if target.model_folder is not None else ""
-            if chat.status_text.endswith("More changes await review."):
-                project = DbtFiles(home)
-                for draft in overlay.to_dbt_drafts():
-                    disk = project.read(draft.path, missing=True)
-                    if disk.revision and disk.text == draft.text:
-                        del overlay.staged_files[draft.path]
-        if target.identity[1] != page_id:
-            if not chat.is_workspace_chat or not self._page_current:
-                return False
-            target = self.app._background_chat_target(page_id)
-            if target is None:
-                return False
-        overlay.current_sql, overlay.current_page_id = target.document, page_id
-        context = OverlayReviewContext(
-            session=self.session, source=self.session.source, source_key=source_key, overlay=overlay,
-            parameters=target.parameters, function_name=target.function_name, dbt_home=home, model_folder=target.model_folder,
-            is_run_fix=bool(review and review["run_fix"]),
-            review_files=(lambda: self.app._dbt_draft_reader(home, ai_only=True)) if home else None,
-        )
-        proposal = overlay_to_proposal(overlay, dbt_home=home, function_mode=target.parameters is not None,
-                                       original_function_name=target.function_name or None)
-        if not proposal or review and review["guard"] != self._review_guard(chat, target, context, proposal):
-            return False
-        config = self.effective_config(chat)
-        client.reject_credentials(proposal, client.credential_values(config))
-        if context.validate_replacement(proposal):
-            return False
-        accepted = review["accepted"] if review else chat.status_text.endswith("More changes await review.")
-        chat.target, chat.context, chat.proposal = target, context, proposal
-        chat.execution_mode = cast(ExecutionMode, self.session.ai_execution_mode(source_key))
-        chat.provider_snapshot = (self.session.ai_provider_revision, self.session.ai_execution_permission_revision, config)
-        if accepted:
-            chat._accepted_generation = chat.generation
-        chat.status_text = "Pending edits restored for review. Nothing was applied or run."
-        if not review:
-            self._checkpoint_review(chat)
-        return True
-
     def persist(self, chat: AIChat) -> None:
         if self.chats.get(chat.id) is not chat:
             return
-        if chat.target is not None and (chat.proposal is None or chat.validation_error or not self._provider_current(chat)):
-            chat.review_digest = ""
         if chat.placeholder:
             if (
                 not chat.input
                 and not chat.turns
-                and not chat.messages
                 and not chat.transcript
                 and chat.title == "New chat"
                 and chat.effort is None
@@ -967,7 +824,8 @@ class AIChats:
             chat.save_error = ""
 
     def create(self, target: AITarget, *, visible: bool = False, draft: str = "", placeholder: bool = False) -> AIChat:
-        chat = AIChat(str(uuid4()), target.key, visible=visible, input=draft, placeholder=placeholder)
+        chat_id = str(uuid4())
+        chat = AIChat(chat_id, target.key, visible=visible, input=draft, omp_session_id=chat_id, placeholder=placeholder)
         self.chats[chat.id] = chat
         self.select(chat)
         return chat
@@ -993,7 +851,7 @@ class AIChats:
         self.changed(chat)
 
     def close_tab(self, chat_id: str) -> None:
-        """Close a tab, retaining its history and independently running request."""
+        """Close a tab, retaining its history and pooling settled OMP workers."""
         chat = self.chats.get(chat_id)
         if self.closing or chat is None or chat.closed or chat.source_key != self.session.source_key():
             return
@@ -1004,6 +862,8 @@ class AIChats:
         chat.closed = True
         chat.visible = False
         chat.selected = False
+        if chat.worker is None:
+            self._spawn_bg(self.runtime.release_chat(chat.omp_session_id or chat_id))
         if chat.placeholder:
             del self.chats[chat_id]
         else:
@@ -1025,11 +885,9 @@ class AIChats:
             if chat.worker is not None:
                 chat.worker.cancel()
                 chat.worker = None
-            self._spawn_bg(self.runtime.cancel_chat(chat_id))
-            chat.request_messages = []
+            self._spawn_bg(self.runtime.cancel_chat(chat.omp_session_id or chat_id))
             chat.pending_prompt = ""
             chat.activity = None
-            chat.proposal = None
         for panel in self.panels():
             if panel.chat_id in removed:
                 panel.detach_chat()
@@ -1040,8 +898,9 @@ class AIChats:
         if chat is None:
             return
         source_key = chat.source_key or self.session.source_key()
+        session_key = chat.omp_session_id or chat_id
         self.discard([chat_id])
-        self._spawn_bg(self.runtime.delete_chat(source_key, chat_id))
+        self._spawn_bg(self.runtime.delete_chat(source_key, session_key))
         try:
             self.session.delete_chats([chat_id])
         except ValueError as exc:
@@ -1051,10 +910,6 @@ class AIChats:
                 severity="error",
                 timeout=15,
             )
-
-    def recreate_sandboxes(self) -> None:
-        """Invalidate running workers so the next turn binds freshly to the container backend."""
-        self.providers_changed()
 
     def _run_fix_is_ignored_only(self, request: RunFixRequest) -> bool:
         try:
@@ -1184,12 +1039,8 @@ class AIChats:
                     ),
                 },
             ]
-            self._pause_review(chat)
             chat.target = target
-            chat.context = None
-            chat.proposal = None
-            chat.validation_error = None
-            chat.query_warning = None
+            chat.advice_only = True
             chat.generation = generation
             chat.provider_snapshot = (
                 self.session.ai_provider_revision,
@@ -1206,7 +1057,6 @@ class AIChats:
             chat.status = "working"
             chat.settled = True
             chat.unread = False
-            chat.stage = ""
             chat.status_text = ""
             chat.worker = self.app.run_worker(
                 partial(
@@ -1233,48 +1083,33 @@ class AIChats:
 
         advice_only = (problem == "advice") or (run_fix is not None and self._run_fix_is_ignored_only(run_fix))
         dbt_home = target.dbt_home if (self.session.dbt_enabled and not advice_only) else ""
-        exec_mode = cast(ExecutionMode, self.session.ai_execution_mode(source_key))
-        live_drafts: dict[str, str] = {}
-        read_file = None
-        review_files = None
+        before_commit: str | None = None
+        dbt_cli_hint = ""
         if dbt_home:
-            try:
-                live_drafts = dict(self.app._dbt_project_drafts(dbt_home))
-                read_file, _ = self.app._dbt_draft_reader(dbt_home, ai_only=True)
-                review_files = lambda home=dbt_home: self.app._dbt_draft_reader(home, ai_only=True)
-            except Exception:
-                live_drafts = {}
-
-        current_function: dict[str, Any] | None = None
-        if target.parameters is not None:
-            current_function = {
-                "name": target.function_name,
-                "params": list(target.parameters),
-                "body": target.document,
-                "details": target.details,
-            }
-
-        extra_roots = tuple(Path(p) for p in self.session.ai_additional_roots(source_key))
-        overlay = WorkspaceOverlay(
-            project_root=Path(dbt_home) if dbt_home else None,
-            dbt_enabled=bool(dbt_home),
-            live_drafts=live_drafts,
-            current_sql=target.document if not advice_only else "",
-            current_page_id=str(target.identity[-1]) if len(target.identity) > 1 else "",
-            current_function=current_function,
-            additional_roots=extra_roots,
-            checkpoint_path=self.runtime.overlay_checkpoint_path(source_key, chat.id),
-        )
-        sandbox = SandboxRunner(
-            mode=exec_mode,
-            overlay=overlay,
-            limits=SandboxLimits(
-                cpus=self.session.ai_sandbox_cpus,
-                memory_mb=self.session.ai_sandbox_memory_mb,
-                command_timeout=self.session.ai_sandbox_command_timeout,
-                network_enabled=self.session.ai_sandbox_network(source_key),
-            ),
-        )
+            # Auto-save clean-revision dirty dbt tabs before OMP inspects/edits files on disk.
+            autosave: Callable[[str], list[str]] | None = getattr(self.app, "_autosave_dirty_dbt_files", None)
+            if callable(autosave):
+                try:
+                    saved_paths = autosave(dbt_home)
+                except DbtError as exc:
+                    chat.status_text = str(exc)
+                    self.changed(chat)
+                    return False
+                if saved_paths:
+                    chat.diagnostics.record("Autosaved open dbt tabs", ", ".join(saved_paths))
+                    if hasattr(self.app, "_ai_target") and target.model_folder is None and target.parameters is None:
+                        target = self.app._ai_target()
+            diff_ctrl = getattr(self.app, "diff_controller", None)
+            if diff_ctrl is not None:
+                try:
+                    before_commit = diff_ctrl.begin_omp_turn(dbt_home)
+                except DbtError as exc:
+                    chat.status_text = str(exc)
+                    self.changed(chat)
+                    return False
+            hint_fn: Callable[[str, DbtTargetSettings | None], str] | None = getattr(self.app, "_dbt_cli_hint", None)
+            if callable(hint_fn):
+                dbt_cli_hint = hint_fn(dbt_home, target.dbt_settings)
 
         # Select skill and task envelope cleanly from launcher context.
         if skill_override:
@@ -1299,20 +1134,6 @@ class AIChats:
             skill = "sql-authoring"
             action_id = "sql-chat"
 
-        naming_preamble = ""
-        if dbt_home and not advice_only and read_file is not None and self.session.ai_allow_schema_refreshes:
-            try:
-                ex = naming_examples(
-                    dbt_home,
-                    read_file,
-                    prompt,
-                    target.document,
-                    tuple(source.datasets.keys()) if source.datasets else None,
-                )
-                naming_preamble = json.dumps(ex, ensure_ascii=False)
-            except Exception:
-                naming_preamble = ""
-
         failure_ctx = self._build_failure_context(run_fix, advice_only=advice_only) if run_fix is not None else ""
         diagnostic_ctx = ""
         if problem is not None:
@@ -1326,6 +1147,13 @@ class AIChats:
                 ensure_ascii=False,
             )
 
+        if advice_only:
+            native_tools: tuple[str, ...] = ()
+        elif dbt_home:
+            native_tools = self.session.ai_allowed_native_tools
+        else:
+            native_tools = ("ask",) if "ask" in self.session.ai_allowed_native_tools else ()
+        approval_mode: Literal["yolo", "write"] = "yolo" if self.session.ai_auto_approve_tools else "write"
         envelope = TaskEnvelope(
             action_id=action_id,
             skill=skill,
@@ -1341,30 +1169,37 @@ class AIChats:
             file_path=target.dbt_file[1] if target.dbt_file else "",
             model_folder=target.model_folder or "",
             function_name=target.function_name,
-            execution_mode=exec_mode,
             dbt_preferences=self.session.dbt_preferences,
-            repo_style_note=self.session.repo_style_note(home=dbt_home, file_path=target.dbt_file[1] if target.dbt_file else ""),
-            naming_preamble=naming_preamble,
+            repo_style_note=self.session.repo_style_note(
+                home=dbt_home, file_path=target.dbt_file[1] if target.dbt_file else "",
+            ),
+            metadata_cache_info=self.session.schema_cache_info(source.id),
+            dbt_cli_hint=dbt_cli_hint,
             failure_context=failure_ctx,
             diagnostic_context=diagnostic_ctx,
             advice_only=advice_only,
             task_elapsed_seconds=self.session.ai_task_elapsed_seconds,
+            allowed_native_tools=native_tools,
+            approval_mode=approval_mode,
+            restricted_folders=self.session.ai_restricted_folders,
         )
 
-        context = OverlayReviewContext(
-            session=self.session,
-            source=source,
-            source_key=source_key,
-            overlay=overlay,
+        schema = self.session.schema_for(source.id) if self.session.ai_allow_schema_refreshes else None
+        turn_context = build_turn_context(
+            envelope,
+            document=target.document,
+            schema=schema,
+            allow_schema=self.session.ai_allow_schema_refreshes,
             parameters=target.parameters,
-            function_name=target.function_name,
-            dbt_home=dbt_home,
-            model_folder=target.model_folder,
-            is_run_fix=(run_fix is not None),
-            advice_only=advice_only,
-            read_file=read_file,
-            review_files=review_files,
+            function_details=target.details,
         )
+        turn_prompt = compose_turn_prompt(prompt, turn_context)
+        try:
+            client.reject_credentials(turn_prompt, secrets)
+        except client.CredentialEcho:
+            chat.status_text = "The open SQL draft or prompt contains a configured credential; nothing was sent."
+            self.changed(chat)
+            return False
 
         def gen_check() -> bool:
             return (
@@ -1377,86 +1212,118 @@ class AIChats:
         async def ask_ui_request(req: RpcUIRequest) -> dict[str, Any] | None:
             return await self._prompt_ui(chat, generation, req)
 
-        dbt_action = (
-            ChatDbtAction(
-                self, chat, target, generation,
-                ask_approval=ask_ui_request,
-                preapproved=(exec_mode == "trusted_host"),
-            )
-            if dbt_home and not advice_only
-            else None
-        )
+        def read_current_sql() -> dict[str, Any]:
+            reader: Callable[[AITarget], dict[str, Any]] | None = getattr(self.app, "_ai_read_current_sql", None)
+            if callable(reader):
+                return reader(target)
+            return {
+                "mode": "function" if target.parameters is not None else "sql_page",
+                "title": target.page_label,
+                "sql": target.document,
+                "dialect": source.dialect,
+            }
 
-        async def approve_save_function(draft: StagedFunctionDraft) -> tuple[bool, str]:
-            req = RpcUIRequest(
-                id=f"save-fn-{generation}-{draft.name}",
-                method="select",
-                title=f"Save local function '{draft.name}'",
-                message=(
-                    f"Save local function '{draft.name}' to this source's function library?\n"
-                    "Saving persists the local template without executing SQL."
-                ),
-                options=(
-                    FormOption(value="cancel", label="Cancel", description="Keep as draft only."),
-                    FormOption(value="save", label=f"Save function {draft.name}", description="Persist function definition."),
-                ),
-                approval=True,
+        async def edit_current_sql(sql: str, description: str) -> dict[str, Any]:
+            editor_fn: Callable[[AITarget, str, str], dict[str, Any]] | None = getattr(
+                self.app, "_ai_edit_current_sql", None
             )
-            reply = await ask_ui_request(req)
-            if (reply or {}).get("value") != "save":
-                return False, "Function save declined by user; retained as draft."
+            if not callable(editor_fn):
+                raise ValueError("Editing scratch SQL tabs is not supported in this view.")
+            return editor_fn(target, sql, description)
+
+        async def create_sql_page(title: str, sql: str, description: str) -> dict[str, Any]:
+            creator: Callable[[str, str, str], dict[str, Any]] | None = getattr(
+                self.app, "_ai_create_sql_page", None
+            )
+            if not callable(creator):
+                raise ValueError("Creating SQL tabs is not supported in this view.")
+            return creator(title, sql, description)
+
+        async def edit_function_draft(update: FunctionDraftUpdate) -> dict[str, Any]:
+            fn_editor: Callable[[FunctionDraftUpdate], dict[str, Any]] | None = getattr(
+                self.app, "_ai_edit_function_draft", None
+            )
+            if not callable(fn_editor):
+                raise ValueError("Editing function drafts is not supported in this view.")
+            return fn_editor(update)
+
+        async def save_local_function(fn: FnDef) -> tuple[bool, str]:
+            if not (self.session.ai_auto_approve_tools and self.session.ai_auto_accept):
+                req = RpcUIRequest(
+                    id=f"save-fn-{generation}-{fn.name}",
+                    method="select",
+                    title=f"Save local function '{fn.name}'",
+                    message=(
+                        f"Save local function '{fn.name}({format_parameters(fn)})' to this source's library?\n"
+                        "Saving persists the local template without executing SQL."
+                    ),
+                    options=(
+                        FormOption(value="cancel", label="Cancel", description="Do not save."),
+                        FormOption(
+                            value="save",
+                            label=f"Save function {fn.name}",
+                            description="Persist function definition (no SQL execution).",
+                        ),
+                    ),
+                    approval=True,
+                )
+                reply = await ask_ui_request(req)
+                if (reply or {}).get("value") != "save":
+                    return False, "Function save declined by user."
             if not gen_check():
                 return False, "Request cancelled or superseded before saving function."
             try:
-                fn = FnDef(
-                    name=draft.name,
-                    params=draft.params,
-                    body=draft.body,
-                    doc=draft.description,
-                    param_types=draft.param_types,
-                )
                 self.session.save_fn(fn.name, format_parameters(fn), fn.body, fn.doc)
-                context.saved_functions.append(fn.name)
                 if hasattr(self.app, "refresh_functions"):
                     self.app.refresh_functions()
                 chat.transcript += f'DataPug: Saved function "{fn.name}". Saving does not execute SQL.\n\n'
                 self.persist(chat)
                 self.changed(chat)
-                return True, f'Saved function "{fn.name}".'
+                return True, f'Saved function "{fn.name}" (no SQL executed).'
             except Exception as exc:
                 return False, f"Failed to save function: {exc}"
+
+        async def refresh_schema() -> str | None:
+            if not self.session.source_connected(source.id):
+                return "Source is disconnected; cannot refresh live schema."
+            try:
+                await asyncio.to_thread(self.session.reload_schema, source)
+                if hasattr(self.app, "_refresh_tree"):
+                    self.app._refresh_tree()
+                return None
+            except Exception as exc:
+                return f"Schema refresh failed: {exc}"
 
         def on_tool_receipt(receipt: ToolReceipt) -> None:
             if chat.generation == generation and chat.activity is not None:
                 label = _TOOL_LABELS.get(receipt.tool, "Tool")
                 chat.activity.note(f"{label} ended" if receipt.ok else f"{label} error")
-            chat.diagnostics.record(f"Tool receipt · {receipt.tool}", f"{'OK' if receipt.ok else 'ERR'}: {receipt.summary}")
+            chat.diagnostics.record(
+                f"Tool receipt · {receipt.tool}",
+                f"{'OK' if receipt.ok else 'ERR'}: {receipt.summary}",
+            )
 
         broker = HostToolBroker(
             session=self.session,
             source=source,
             source_key=source_key,
-            overlay=overlay,
-            sandbox=sandbox,
             generation_check=gen_check,
             credentials=secrets,
-            allow_file_tools=not advice_only,
+            allow_sql_tools=not advice_only,
             allow_db_tools=not advice_only,
-            allow_dbt_tools=bool(dbt_home) and not advice_only,
-            allow_shell_tool=(exec_mode in {"sandbox", "trusted_host"}) and not advice_only,
-            dbt_runner=dbt_action.execute if dbt_action is not None else None,
-            save_function_approver=approve_save_function if not advice_only else None,
+            allowed_tools=self.session.ai_allowed_host_tools,
+            read_current_sql_cb=read_current_sql,
+            edit_current_sql_cb=edit_current_sql,
+            create_sql_page_cb=create_sql_page,
+            edit_function_draft_cb=edit_function_draft,
+            save_function_cb=save_local_function if not advice_only else None,
+            refresh_schema_cb=refresh_schema if not advice_only else None,
             on_receipt=on_tool_receipt,
         )
 
-        self._pause_review(chat)
         chat.target = target
-        chat.context = context
-        chat.proposal = None
-        chat.validation_error = None
-        chat.query_warning = None
+        chat.advice_only = advice_only
         chat.generation = generation
-        chat.execution_mode = exec_mode
         chat.settled = False
         chat.provider_snapshot = (
             self.session.ai_provider_revision,
@@ -1476,24 +1343,26 @@ class AIChats:
         chat.activity = _TurnActivity("Steering" if steering else "Waiting for reply")
         chat.status = "working"
         chat.unread = False
-        chat.stage = ""
         chat.status_text = ""
         chat.diagnostics.record(
-            f"Turn {chat.turns} started (OMP)",
+            f"Turn {chat.turns} started (OMP native)",
             json.dumps(
                 {
                     "skill": skill,
-                    "execution_mode": exec_mode,
+                    "approval_mode": approval_mode,
+                    "auto_apply": self.session.ai_auto_accept,
                     "model": config.model,
                     "effort": config.effort or "provider default",
                     "connected": envelope.connected,
                     "dbt_enabled": envelope.dbt_enabled,
+                    "native_tools": list(native_tools),
                     "prompt": prompt,
                 },
                 ensure_ascii=False,
                 indent=2,
             ),
         )
+        turn_id = uuid4().hex
         usage_cb = self.session.ai_usage_recorder(source_key, "chat")
         chat.worker = self.app.run_worker(
             partial(
@@ -1502,9 +1371,12 @@ class AIChats:
                 config,
                 secrets + secret_forms(source_secrets),
                 envelope,
-                context,
                 broker,
                 prompt,
+                turn_prompt,
+                turn_id,
+                dbt_home,
+                before_commit,
                 generation,
                 steering,
                 usage_cb,
@@ -1518,32 +1390,9 @@ class AIChats:
         self.changed(chat)
         return True
 
-    def _pause_review(self, chat: AIChat) -> None:
-        if (chat.proposal and chat.target and chat.context and chat.provider_snapshot
-                and not chat.validation_error and self._provider_current(chat)):
-            chat._paused_review = _PausedReview(
-                chat.target, chat.context, chat.proposal,
-                chat._patches if chat._patch_proposal is chat.proposal else None,
-                chat.query_warning, chat._accepted_generation == chat.generation, chat.provider_snapshot,
-            )
-
-    def _resume_review(self, chat: AIChat) -> None:
-        previous, chat._paused_review = chat._paused_review, None
-        if (not previous or previous.provider_snapshot != chat.provider_snapshot
-                or not self._provider_current(chat)):
-            return
-        chat.target, chat.context = previous.target, previous.context
-        chat.proposal, chat.query_warning = previous.proposal, previous.warning
-        if previous.patches is not None:
-            chat._patch_proposal, chat._patches = previous.proposal, previous.patches
-        if previous.accepted:
-            chat._accepted_generation = chat.generation
-        chat.status_text += " Earlier edits still await review."
-        self._checkpoint_review(chat)
-
     def _supersede(self, chat: AIChat) -> None:
         if chat.activity and chat.activity.reply.tell():
-            chat.diagnostics.record("Interrupted assistant text (not applicable)", chat.activity.reply.getvalue())
+            chat.diagnostics.record("Interrupted assistant text", chat.activity.reply.getvalue())
         chat.transcript += "DataPug: Response interrupted by a follow-up.\n\n"
         chat.diagnostics.record("Turn steered", "Sending abort_and_prompt with new instruction.")
         self._clear_ui_request(chat)
@@ -1551,12 +1400,10 @@ class AIChats:
             chat.worker.cancel()
         chat.generation += 1
         chat.worker = None
-        chat.proposal = None
         chat.activity = None
         chat.pending_prompt = ""
         chat.status = "cancelled"
         chat.status_text = "Interrupted for follow-up."
-        self._resume_review(chat)
         self.persist(chat)
 
     def _provider_current(self, chat: AIChat) -> bool:
@@ -1572,7 +1419,7 @@ class AIChats:
                 self.cancel(chat)
 
     def providers_changed(self) -> None:
-        """Revoke active workers, forwarder nonces, and unapplied proposals on provider/mode changes."""
+        """Revoke active workers and forwarder nonces on provider/permission changes."""
         self.runtime.configured_omp_bin = self.session.omp_bin
         self._spawn_bg(self.runtime.providers_changed())
         for chat in self.chats.values():
@@ -1580,60 +1427,8 @@ class AIChats:
                 continue
             if chat.worker is not None:
                 self.cancel(chat)
-            if chat.proposal is not None or chat.review_digest:
-                chat.review_digest = ""
-                chat.proposal = None
-                chat.status_text = "AI settings or execution mode changed. Send a fresh request before applying."
-                self.persist(chat)
-                self.changed(chat)
         for panel in self.panels():
             panel.target_changed()
-
-    def _sync_reconnected_source(self, chat: AIChat) -> bool:
-        context = chat.context
-        if context is None:
-            return True
-        if not context._source_current():
-            return False
-        if (
-            chat.target is not None
-            and chat.target.source_id != context.source_id
-            and chat.target.identity[0] == context.source_key
-        ):
-            chat.target = replace(chat.target, source_id=context.source_id)
-        return True
-
-    def _run_fix_current(self, chat: AIChat, current: AITarget) -> bool:
-        target, context = chat.target, chat.context
-        return bool(
-            context is not None
-            and context.is_run_fix
-            and target is not None
-            and not current.unavailable
-            and (current.identity[0], current.source_id, current.dbt_home, current.dbt_settings)
-            == (target.identity[0], target.source_id, target.dbt_home, target.dbt_settings)
-            and context._workspace_error() is None
-        )
-
-    def _mutation_guard(self, chat: AIChat, generation: int, *, background: bool = False) -> str | None:
-        if (
-            self.closing
-            or self.chats.get(chat.id) is not chat
-            or chat.generation != generation
-            or chat.status != "working"
-        ):
-            return "The request was cancelled or replaced; nothing was changed."
-        if not self._provider_current(chat):
-            return "AI settings or execution mode changed; send a fresh request."
-        if not self._sync_reconnected_source(chat):
-            return "The source changed; send a fresh request."
-        if any((background or self._foreground(chat, panel)) and panel.snapshot() == chat.target for panel in self.panels()):
-            return None
-        if background and any(self._run_fix_current(chat, panel.snapshot()) for panel in self.panels()):
-            return None
-        if background and chat.target is not None and self._page_current and self._page_current(chat.target):
-            return None
-        return "The editor target changed; send a fresh request."
 
     def _clear_ui_request(self, chat: AIChat) -> None:
         fut = chat.ui_answer
@@ -1651,12 +1446,10 @@ class AIChats:
                 self._clear_ui_request(chat)
                 self.changed(chat)
             return None
-        # Non-blocking presentation notifications do not require a reply.
         if req.method in {"notify", "setStatus", "setWidget", "setTitle", "set_editor_text"}:
             if req.message:
                 chat.diagnostics.record(f"OMP UI ({req.method})", req.message[:500])
             return None
-        # Unsupported interactive form/method: auto-cancel immediately so OMP never hangs.
         if frame.get("approval") is True and not (req.method == "confirm" or req.method == "select" and req.options):
             chat.diagnostics.record("Unsupported approval cancelled", req.method)
             return {"cancelled": True}
@@ -1678,7 +1471,6 @@ class AIChats:
         loop = asyncio.get_running_loop()
         fut: asyncio.Future[dict[str, Any] | None] = loop.create_future()
 
-        # Multi-field forms, editors, and multi-question asks open a dedicated modal dialog.
         use_modal = req.method in {"form", "editor"} or (req.method == "ask" and len(req.questions) > 1)
         if use_modal:
             chat.ui_request = req
@@ -1705,7 +1497,6 @@ class AIChats:
                             chat.activity.note("Input received")
                     self.changed(chat)
 
-        # Inline rendering in #ai-question (select, approval:true, confirm, single input, single ask)
         normalized = req
         if req.method == "confirm":
             normalized = replace(
@@ -1843,11 +1634,57 @@ class AIChats:
         finally:
             if generation == chat.generation:
                 chat.worker = None
-                chat._paused_review = None
                 self._recover_prompt(chat)
                 chat.unread = not self.is_read(chat)
                 self.persist(chat)
                 self.changed(chat)
+
+    def _finalize_omp_turn(
+        self,
+        chat: AIChat,
+        *,
+        dbt_home: str,
+        before_commit: str | None,
+        turn_id: str,
+        prompt: str,
+    ) -> int:
+        """Record any workspace disk edits made by OMP into ShadowGit turn history and refresh IDE views."""
+        if not dbt_home or not before_commit:
+            return 0
+        diff_ctrl = getattr(self.app, "diff_controller", None)
+        if diff_ctrl is None:
+            return 0
+        auto_apply = self.session.ai_auto_accept
+        record = diff_ctrl.finish_omp_turn(
+            dbt_home,
+            before_commit,
+            turn_id=turn_id,
+            chat_id=chat.id,
+            chat_title=chat.title,
+            turn_number=chat.turns,
+            prompt=prompt,
+            auto_apply=auto_apply,
+        )
+        if record is None:
+            return 0
+        chat.last_turn_id = record.turn_id
+        chat.last_turn_home = dbt_home
+        chat.last_turn_paths = record.paths
+        chat.last_turn_status = record.status
+        if auto_apply:
+            source_key = chat.source_key or self.session.source_key()
+            self.session.record_ai_accept(source_key, "chat", automatic=True)
+        reconcile = getattr(self.app, "schedule_reconcile_workspace", None)
+        if callable(reconcile):
+            reconcile(
+                dbt_home,
+                paths=record.paths,
+                reload_clean_pages=True,
+                refresh_explorer=True,
+                invalidate_index=True,
+                delay=0.05,
+            )
+        return len(record.paths)
 
     async def _respond_omp(
         self,
@@ -1855,18 +1692,20 @@ class AIChats:
         config: client.AIConfig,
         stream_secrets: tuple[str, ...],
         envelope: TaskEnvelope,
-        context: OverlayReviewContext,
         broker: HostToolBroker,
-        prompt: str,
+        user_prompt: str,
+        turn_prompt: str,
+        turn_id: str,
+        dbt_home: str,
+        before_commit: str | None,
         generation: int,
         steering: bool,
         on_usage: client.UsageCallback,
     ) -> None:
-        secrets = client.credential_values(config)
-        # Keep incomplete credential prefixes out of the *live* reply and thinking stream, even across frames.
         credentials = client._CredentialStream(stream_secrets)
         thinking_credentials = client._CredentialStream(stream_secrets)
         withheld = False
+        session_key = chat.omp_session_id or chat.id
 
         def on_event(ev: RuntimeEvent) -> None:
             nonlocal withheld
@@ -1877,7 +1716,6 @@ class AIChats:
                 if chat.activity is None:
                     self.changed(chat)
                 return
-            # The runtime may retain this handler after yield. Don't capture the reply buffer.
             activity = chat.activity
             if activity is None:
                 return
@@ -1903,7 +1741,6 @@ class AIChats:
                         if safe_thought:
                             activity.append_thinking(safe_thought)
             elif ev.kind == "status":
-                # Host-generated preparation status, NOT extension UI messages or RPC payloads.
                 status = " ".join(ev.text[:96].split())
                 try:
                     client.reject_credentials((ev.text, status), stream_secrets)
@@ -1915,18 +1752,31 @@ class AIChats:
                     activity.add_step(f"▸ {status}", replace_prefix=prefix)
             elif ev.kind in {"tool_start", "tool_end"}:
                 label = _TOOL_LABELS.get(ev.text, "Tool")
-                hint = _safe_tool_hint(ev.text, ev.data, stream_secrets)
+                hint = _safe_tool_hint(ev.text, ev.data, stream_secrets, dbt_home)
                 detail = f"{label} · {hint}" if hint else label
                 if ev.kind == "tool_start":
                     activity.tools += 1
                     activity.note(label)
                     activity.add_step(f"▸ {detail}")
-                    chat.diagnostics.record("Tool start", label)
+                    chat.diagnostics.record("Tool start", detail)
                 else:
                     failed = ev.data.get("isError") is True
                     activity.note(f"{label} error" if failed else f"{label} ended")
                     activity.add_step(f"{'✗' if failed else '✓'} {detail}")
-                    chat.diagnostics.record("Tool end", label)
+                    chat.diagnostics.record("Tool end", detail)
+                    # Live viewport refresh as OMP modifies files or runs commands in the project.
+                    if not failed and dbt_home and ev.text in _MUTATING_NATIVE_TOOLS:
+                        reconcile = getattr(self.app, "schedule_reconcile_workspace", None)
+                        if callable(reconcile):
+                            rel = hint if ev.text in {"edit", "write"} and hint else ""
+                            reconcile(
+                                dbt_home,
+                                paths=(rel,) if rel else None,
+                                reload_clean_pages=True,
+                                refresh_explorer=True,
+                                invalidate_index=True,
+                                delay=0.08,
+                            )
             elif ev.kind == "retry":
                 if ev.text == "auto_retry_end":
                     activity.note("Retry ended")
@@ -1958,9 +1808,9 @@ class AIChats:
 
         try:
             outcome = await self.runtime.run_turn(
-                chat_id=chat.id,
+                chat_id=session_key,
                 envelope=envelope,
-                prompt=prompt,
+                prompt=turn_prompt,
                 config=config,
                 broker=broker,
                 on_event=on_event,
@@ -1982,92 +1832,79 @@ class AIChats:
             client.reject_credentials((answer, outcome.error_message), stream_secrets)
             if answer:
                 chat.transcript += f"Assistant: {answer}\n\n"
-                chat.messages.append({"role": "user", "content": prompt})
-                chat.messages.append({"role": "assistant", "content": answer})
             chat.pending_prompt = ""
             chat.settled = outcome.session_settled
 
+            changed_count = self._finalize_omp_turn(
+                chat,
+                dbt_home=dbt_home,
+                before_commit=before_commit,
+                turn_id=turn_id,
+                prompt=user_prompt,
+            )
+
             if outcome.status == "aborted":
                 chat.status = "cancelled"
-                chat.status_text = "Cancelled. Any staged overlay progress is preserved below."
+                chat.status_text = (
+                    f"Cancelled ({changed_count} file{'s' if changed_count != 1 else ''} updated on disk · Revert available)."
+                    if changed_count
+                    else "Cancelled."
+                )
             elif outcome.status == "error":
                 chat.status = "error"
                 chat.status_text = outcome.error_message or "Agent turn failed. Open Logs for diagnostics."
             else:
                 chat.status = "idle"
-
-            # Convert any staged overlay changes into an immutable IDE AIProposal (even on partial error!).
-            proposal = overlay_to_proposal(
-                context.overlay,
-                dbt_home=context.dbt_home,
-                function_mode=context.parameters is not None,
-                original_function_name=context.function_name or None,
-            )
-            if proposal is not None:
-                client.reject_credentials(proposal, secrets)
-                err = context.validate_replacement(proposal)
-                chat.proposal = proposal
-                chat.validation_error = err
-                if err:
-                    chat.status = "error"
-                    chat.status_text = "Needs a fix: " + err
-                elif outcome.status == "completed":
-                    if chat.saves_function:
-                        chat.status_text = "Saving a function does not run it."
-                    elif proposal.kind == "dbt":
-                        n_files = len(proposal.dbt_drafts)
-                        noun = "file" if n_files == 1 else "files"
-                        chat.status_text = (
-                            f"{n_files} dbt {noun} staged for review."
-                            if n_files
-                            else "dbt changes staged for review."
-                        )
+                if changed_count:
+                    noun = "file" if changed_count == 1 else "files"
+                    if self.session.ai_auto_accept:
+                        chat.status_text = f"Updated {changed_count} {noun} (Applied · Revert available in AI Edits)."
                     else:
-                        chat.status_text = "Apply updates drafts without running SQL."
-                    if not chat.settled:
-                        chat.status_text += " (Background work still settling…)"
-            elif outcome.status == "completed":
-                chat.status_text = (
-                    "Guidance only. Nothing was changed or run."
-                    if context.advice_only
-                    else _REPLY_COMPLETE
-                )
+                        chat.status_text = f"Updated {changed_count} {noun} · Pending review (Keep or Revert)."
+                elif envelope.advice_only:
+                    chat.status_text = "Guidance only. Nothing was changed or run."
+                else:
+                    chat.status_text = _REPLY_COMPLETE
                 if not chat.settled:
                     chat.status_text += " (Settling…)"
-            if outcome.status == "completed":
                 chat.diagnostics.record("Response completed", chat.status_text)
         except asyncio.CancelledError:
             if generation == chat.generation:
+                self._finalize_omp_turn(
+                    chat,
+                    dbt_home=dbt_home,
+                    before_commit=before_commit,
+                    turn_id=turn_id,
+                    prompt=user_prompt,
+                )
                 chat.status = "cancelled"
-                chat.status_text = "Cancelled. Incomplete response discarded."
+                chat.status_text = "Cancelled. Any files already written are tracked in AI Edits."
             raise
         except client.CredentialEcho as exc:
             if generation == chat.generation:
-                chat.proposal = None
-                chat.validation_error = None
                 chat.status = "error"
                 chat.status_text = str(exc)
         except (DbtError, client.AIError) as exc:
             if generation == chat.generation:
-                # Retain any valid overlay changes produced before a ceiling or late error!
-                try:
-                    proposal = overlay_to_proposal(
-                        context.overlay,
-                        dbt_home=context.dbt_home,
-                        function_mode=context.parameters is not None,
-                        original_function_name=context.function_name or None,
-                    )
-                    if proposal is not None:
-                        client.reject_credentials(proposal, secrets)
-                        chat.proposal = proposal
-                        chat.validation_error = context.validate_replacement(proposal)
-                except Exception:
-                    pass
+                self._finalize_omp_turn(
+                    chat,
+                    dbt_home=dbt_home,
+                    before_commit=before_commit,
+                    turn_id=turn_id,
+                    prompt=user_prompt,
+                )
                 chat.status = "error"
                 chat.status_text = str(exc) + " Open Logs for diagnostics."
                 chat.diagnostics.record("Turn failed", str(exc))
         except Exception as exc:
             if generation == chat.generation:
+                self._finalize_omp_turn(
+                    chat,
+                    dbt_home=dbt_home,
+                    before_commit=before_commit,
+                    turn_id=turn_id,
+                    prompt=user_prompt,
+                )
                 locations = "\n".join(
                     f"{frame.f_code.co_filename}:{line} in {frame.f_code.co_name}"
                     for frame, line in traceback.walk_tb(exc.__traceback__)
@@ -2081,34 +1918,10 @@ class AIChats:
         finally:
             if generation == chat.generation:
                 chat.worker = None
-                chat._paused_review = None
                 self._clear_ui_request(chat)
                 self._recover_prompt(chat)
-                if (
-                    chat.status == "idle"
-                    and chat.proposal is not None
-                    and chat.validation_error is None
-                    and self.session.ai_auto_accept
-                ):
-                    background_dbt_files = (
-                        chat.proposal.kind == "dbt"
-                        and chat.proposal.dbt_document is None
-                        and chat.source_key == self.session.source_key()
-                        and not self.closing
-                        and not self.app._closing
-                    )
-                    applied_auto = False
-                    for panel in self.panels():
-                        if self._foreground(chat, panel) and panel.snapshot() == chat.target:
-                            applied_auto = self.apply(chat, panel, automatic=True)
-                            break
-                    if not applied_auto and background_dbt_files:
-                        panel = self.app.ai_panel
-                        if panel is not None:
-                            self.apply(chat, panel, automatic=True)
-                self._checkpoint_review(chat)
-                if context.saved_functions:
-                    chat.status_text += "\nSaved functions: " + ", ".join(context.saved_functions)
+                if broker.saved_functions:
+                    chat.status_text = (chat.status_text + "\nSaved functions: " + ", ".join(broker.saved_functions)).strip()
                 chat.unread = not self.is_read(chat)
                 self.persist(chat)
                 self.changed(chat)
@@ -2125,354 +1938,20 @@ class AIChats:
         chat.pending_prompt = ""
         chat.activity = None
 
-    def target_applicable(self, chat: AIChat, current: AITarget, *, path: str | None = None) -> bool:
-        self._sync_reconnected_source(chat)
-        target = chat.target
-        if target is None or not self._provider_current(chat):
-            return False
-        if current == target:
-            return True
-        if path is not None and self._page_current is not None and self._page_current(target):
-            return True
-        proposal = chat.proposal
-        if proposal is None:
-            return False
-        if chat.saves_function:
-            return (
-                not current.unavailable
-                and current.parameters is None
-                and current.source_id == target.source_id
-                and current.identity[0] == target.identity[0]
-            )
-        if proposal.kind == "dbt" and proposal.dbt_document is None:
-            if self._run_fix_current(chat, current):
-                return True
-            return bool(not current.unavailable and self._page_current and self._page_current(target))
-        return False
-
-    def apply(
-        self,
-        chat: AIChat,
-        panel: AIPanel,
-        *,
-        automatic: bool = False,
-        path: str | None = None,
-        patch: LinePatch | None = None,
-        hunk: LineHunk | None = None,
-        lineage_key: str | None = None,
-        entry: EntryKey | None = None,
-    ) -> bool:
-        background_dbt_auto = (
-            automatic
-            and patch is None
-            and chat.proposal is not None
-            and chat.proposal.kind == "dbt"
-            and chat.proposal.dbt_document is None
-            and chat.source_key == self.session.source_key()
-        )
-        if (
-            self.closing
-            or self.chats.get(chat.id) is not chat
-            or (panel.chat is not chat and not background_dbt_auto)
-            or (chat.closed and not background_dbt_auto)
-            or chat.worker is not None
-            or chat.validation_error is not None
-            or chat.proposal is None
-            or chat.target is None
-            or chat.context is None
-        ):
-            return False
-        self._sync_reconnected_source(chat)
-        proposal, target, context = chat.proposal, chat.target, chat.context
-        if entry is not None and (lineage_key is None or not path or not path.lower().endswith(('.yaml', '.yml'))):
-            return False
-        if patch is None:
-            if hunk is not None or path is not None or lineage_key is not None:
-                return False
-        elif (
-            automatic
-            or chat.file_patches().get(path) is not patch
-            or not patch.hunks
-            or (lineage_key is not None and hunk is not None)
-            or (hunk is not None and not any(item is hunk for item in patch.hunks))
-        ):
-            return False
-        if not self._provider_current(chat):
-            chat.proposal = None
-            chat.status_text = "AI settings changed. Send a fresh request before applying a proposal."
-            self.persist(chat)
-            self.changed(chat)
-            return False
-        if automatic and (chat.saves_function or chat.query_warning):
-            return False
-        if patch is not None:
-            if (chat.source_key != self.session.source_key()
-                    or not panel.inline_review_current(chat, path, patch, lineage_key=lineage_key, entry=entry)):
-                return False
-        elif not background_dbt_auto and not self._foreground(chat, panel):
-            return False
-        live = panel.snapshot()
-        if not self.target_applicable(chat, live, path=path):
-            chat.status_text = "Target changed. History is preserved, but this proposal cannot be applied."
-            self.changed(chat)
-            return False
-        if self.session.busy:
-            chat.status_text = f"{self.session.busy}; wait for it to finish before applying."
-            self.changed(chat)
-            return False
-        try:
-            error = context.validate_replacement(proposal, draft_only=bool(chat.query_warning))
-        except Exception:
-            error = "Unable to validate this replacement. Send again."
-        chat.validation_error = error
-        if error is not None:
-            chat.status = "error"
-            chat.status_text = "Proposal cannot be applied: " + error
-            chat.diagnostics.record("Apply rejected", error)
-            self.changed(chat)
-            return False
-
-        saves_function = chat.saves_function
-        source_key = chat.source_key or self.session.source_key(chat.target.source_id)
-        dbt = proposal.kind == "dbt"
-        if entry is not None:
-            assert patch is not None
-            try:
-                selected = apply_entry(patch.before, patch.after, entry)
-            except DbtError as exc:
-                chat.status_text = str(exc)
-                return False
-            remaining = LinePatch.between(selected, patch.after)
-        else:
-            remaining = patch.accept(hunk) if patch is not None and hunk is not None else None
-        text = remaining.before if remaining is not None else patch.after if patch is not None else None
-        publication = proposal
-        if dbt and patch is not None:
-            if path is None:
-                publication = AIProposal("Current query", dbt_document=text)
-            else:
-                draft = next(d for d in proposal.dbt_drafts if d.path == path)
-                assert text is not None
-                publication = AIProposal(path, dbt_drafts=(replace(context.publication_draft(draft), text=text),))
-        elif dbt and proposal.dbt_move is None and chat._patch_proposal is proposal:
-            pending_map = chat.file_patches()
-            publication = replace(
-                proposal,
-                dbt_document=proposal.dbt_document if None in pending_map else None,
-                dbt_drafts=tuple(
-                    context.publication_draft(d) for d in proposal.dbt_drafts if d.path in pending_map
-                ),
-            )
-        elif patch is not None:
-            assert text is not None
-            publication = replace(proposal, body=text)
-
-        written = None
-        try:
-            if patch is not None:
-                if dbt:
-                    error = context.validate_selection(proposal, publication)
-                elif text != patch.after:
-                    error = context.validate_replacement(publication, draft_only=bool(chat.query_warning))
-                if error:
-                    raise DbtError(error)
-            if path is not None:
-                result, written = panel.apply_file(publication, target, enter_ai_review=automatic, chat=chat)
-                context.record_publication(path, written)
-                if target.dbt_file and target.dbt_file[1] == path:
-                    chat.target = replace(
-                        target,
-                        document=written.text,
-                        dbt_file=(*target.dbt_file[:2], written.revision),
-                    )
-            else:
-                if dbt:
-                    result = self.app._apply_dbt_drafts(
-                        publication,
-                        target=target if publication.dbt_document is None else None,
-                        enter_ai_review=automatic,
-                        chat=chat,
-                    )
-                else:
-                    result = panel.apply_document(publication)
-                chat.target = (
-                    replace(target, document=text)
-                    if (patch is not None and text is not None)
-                    else target
-                    if background_dbt_auto
-                    else panel.snapshot()
-                )
-        except DbtError as exc:
-            chat.status = "error"
-            chat.status_text = str(exc)
-            self.changed(chat)
-            return False
-        except Exception as exc:
-            chat.status = "error"
-            chat.status_text = ("Save function failed" if saves_function else "Apply failed") + (
-                ". The proposal is retained; resolve the issue and retry. Open Logs for diagnostics."
-            )
-            chat.diagnostics.record(
-                "Save function failed" if saves_function else "Apply failed",
-                type(exc).__name__ + ": exception text withheld to protect secrets; proposal retained.",
-            )
-            self.persist(chat)
-            self.changed(chat)
-            return False
-
-        if patch is not None:
-            if remaining is not None and remaining.hunks:
-                chat._patches[path] = remaining
-            else:
-                del chat._patches[path]
-        pending = patch is not None and bool(chat._patches)
-        lost_baseline = pending and (
-            panel._target_for(chat) != chat.target if path is None else written is None or written.text != text
-        )
-        if lost_baseline:
-            pending = False
-        if not pending:
-            chat.proposal = None
-            chat.file_patches()
-        if chat._accepted_generation != chat.generation:
-            self.session.record_ai_accept(source_key, "chat", automatic=automatic)
-            chat._accepted_generation = chat.generation
-        chat.status = "idle"
-        if (dbt and result and not pending and not lost_baseline and target.dbt_home
-                and self.session.ai_dbt_hooks_authorized and self.session.ai_post_hooks):
-            result = result.replace(" · nothing executed", "") + " · Authorized dbt hooks follow."
-        chat.diagnostics.record(
-            "Saved function" if saves_function else "Auto-applied" if automatic else "Applied",
-            "Function definition saved; saving does not execute it."
-            if saves_function
-            else result
-            if dbt and result
-            else "Drafts updated; applying does not execute queries or save functions.",
-        )
-        chat.status_text = (
-            "Function saved. Saving does not execute it."
-            if saves_function
-            else ("Auto-applied. " if automatic else "Applied. ") + (result or "dbt changes saved.")
-            if dbt
-            else "Function draft updated. Nothing was saved or run."
-            if chat.target.parameters is not None
-            else "Applied despite the failed check. Query not executed."
-            if chat.query_warning
-            else "Query drafts applied. Applying does not execute them."
-        )
-        if pending:
-            chat.status_text += " More changes await review."
-            # The original overlay still contains the full turn. Advance only the
-            # reviewed file's baseline, or drop it once its last hunk is applied.
-            overlay = context.overlay
-            overlay.staged_queries.clear()
-            if path is None:
-                overlay.staged_sql = remaining.after if remaining and remaining.hunks else None
-            elif remaining and remaining.hunks:
-                assert written is not None
-                overlay.staged_files[path] = replace(
-                    overlay.staged_files[path], before_text=written.text, before_revision=written.revision,
-                    before_bom=written.bom, after_text=remaining.after,
-                )
-            else:
-                overlay.staged_files.pop(path)
-            self._checkpoint_review(chat)
-        else:
-            chat.query_warning = None
-            if lost_baseline:
-                chat.status_text += " The editor normalized the text; request a fresh review for remaining changes."
-        chat.transcript += f"DataPug: {chat.status_text}\n\n"
-
-        # Post-AI dbt hooks (decoupled from workflow mode & native SQL booleans; require ai_dbt_hooks_authorized).
-        if dbt and not pending and not lost_baseline and self.session.ai_post_hooks and target.dbt_home:
-            hooks = self.session.ai_post_hooks
-            if not self.session.ai_dbt_hooks_authorized:
-                note = (
-                    "Post AI dbt hooks ("
-                    + " → ".join(hooks)
-                    + ") skipped: authorize them in Settings → AI · Data & Execution. Files saved only."
-                )
-                chat.status_text += "\n" + note
-                chat.transcript += f"DataPug: {note}\n\n"
-            else:
-                gen = chat.generation
-                chat.stage = "post_hooks"
-                chat.worker = self.app.run_worker(
-                    partial(self._run_post_hooks, chat, target, hooks, gen),
-                    name=f"Post AI hooks: {chat.title}",
-                    group=f"ai-{chat.id}",
-                    exclusive=False,
-                    exit_on_error=False,
-                )
-
-        self.persist(chat)
-        self.changed(chat)
-        return True
-
-    async def _run_post_hooks(
-        self, chat: AIChat, target: AITarget, hooks: tuple[str, ...], generation: int
-    ) -> None:
-        chat.status = "working"
-        chat.status_text = f"Running configured Post AI dbt hooks: {' → '.join(hooks)}"
-        self.changed(chat)
-        try:
-            action = ChatDbtAction(
-                self,
-                chat,
-                target,
-                generation,
-                ask_approval=lambda req: self._prompt_ui(chat, generation, req),
-                allow_task_reuse=False,
-                preapproved=True,
-            )
-            results: list[str] = []
-            for hook in hooks:
-                if self.closing or chat.generation != generation or not self.session.ai_dbt_hooks_authorized:
-                    raise asyncio.CancelledError
-                receipt = await action.execute(hook, selection="", scope="project")
-                if not receipt.get("ok"):
-                    err = receipt.get("error") or f"dbt {hook} finished with status {receipt.get('status', 'failed')}"
-                    results.append(f"dbt {hook}: {err}")
-                    chat.status = "error"
-                    chat.status_text = "Post AI hooks stopped: " + "; ".join(results)
-                    chat.transcript += f"DataPug: {chat.status_text}\n\n"
-                    return
-                results.append(f"dbt {hook}: passed")
-            chat.status = "idle"
-            chat.status_text = "Post AI hooks completed: " + " → ".join(results)
-            chat.transcript += f"DataPug: {chat.status_text}\n\n"
-        except asyncio.CancelledError:
-            if chat.generation == generation:
-                chat.status = "cancelled"
-                chat.status_text = "Post AI hooks cancelled. Saved files remain."
-            raise
-        finally:
-            if chat.generation == generation:
-                chat.worker = None
-                self._clear_ui_request(chat)
-                self.persist(chat)
-                self.changed(chat)
-
     def cancel(self, chat: AIChat) -> None:
         if chat.worker is None:
             return
         if chat.activity and chat.activity.reply.tell():
-            chat.diagnostics.record("Incomplete assistant text (not applicable)", chat.activity.reply.getvalue())
-        chat.diagnostics.record("Turn cancelled", "Incomplete response discarded. Prior actions are not undone.")
+            chat.diagnostics.record("Incomplete assistant text", chat.activity.reply.getvalue())
+        chat.diagnostics.record("Turn cancelled", "Cancelling active OMP turn.")
         chat.generation += 1
         self._clear_ui_request(chat)
         chat.worker.cancel()
-        self._spawn_bg(self.runtime.cancel_chat(chat.id))
+        self._spawn_bg(self.runtime.cancel_chat(chat.omp_session_id or chat.id))
         chat.worker = None
-        chat.request_messages = []
         chat.status = "cancelled"
         chat.settled = True
-        chat.status_text = (
-            "Post AI hooks cancelled. Saved files remain." if chat.stage == "post_hooks"
-            else "Cancelled. Prior actions are not undone." if chat.execution_mode == "trusted_host"
-            else "Cancelled. Incomplete response discarded."
-        )
-        self._resume_review(chat)
+        chat.status_text = "Cancelled. Any files already written are tracked in AI Edits."
         self._recover_prompt(chat)
         self.persist(chat)
         self.changed(chat)
@@ -2579,12 +2058,13 @@ class ConversationTabs(Horizontal, can_focus=True):
 
     @property
     def has_choices(self) -> bool:
-        """The header already identifies a lone active chat. Keep other targets reachable."""
         manager = self.app.ai_chats
         source = manager.session.source_key()
         active = {panel.chat_id for panel in manager.panels() if panel.display}
-        return any(chat.id not in active and chat.source_key == source and not chat.closed
-                   for chat in manager.chats.values())
+        return any(
+            chat.id not in active and chat.source_key == source and not chat.closed
+            for chat in manager.chats.values()
+        )
 
     def on_mount(self) -> None:
         self.refresh_chats()
@@ -2604,8 +2084,6 @@ class ConversationTabs(Horizontal, can_focus=True):
         chats = [chat for chat in manager.chats.values() if chat.source_key == source_key and not chat.closed]
         active = {panel.chat_id for panel in manager.panels() if panel.display}
         strip = self.query_one("#conversation-strip", HorizontalScroll)
-        # The sidebar owns display (Conversations vs Runs, Git, etc.). Collapse
-        # only our own height so a background completion can't reopen the strip.
         show = any(chat.id not in active for chat in chats)
         if not show and self.has_focus_within:
             for panel in manager.panels():
@@ -2964,26 +2442,6 @@ class ChatMore(ModalScreen[str | None]):
         self.dismiss(None if event.button.id == "ai-more-back" else event.button.id)
 
 
-@dataclass(frozen=True)
-class _ApplyScope:
-    proposal: AIProposal
-    files: tuple[tuple[str | None, LinePatch], ...]
-
-
-class ApplyProposalButton(ReviewButton[_ApplyScope]):
-    """Bind both pointer-down and queued Apply to the exact remaining edits."""
-
-    class Requested(Message):
-        def __init__(self, scope: _ApplyScope) -> None:
-            super().__init__()
-            self.scope = scope
-
-    def press(self) -> Self:
-        if self.patch is not None and not self.disabled and self.is_on_screen:
-            self.post_message(self.Requested(self.patch))
-        return self
-
-
 class AnswerButton(ReviewButton[RpcUIRequest]):
     """A deferred click or Enter may answer only the prompt and choice the user saw."""
 
@@ -3011,8 +2469,9 @@ class AIPanel(Vertical):
     #ai-more { max-width: 6; }
     #ai-model-pick { text-wrap: nowrap; text-overflow: ellipsis; }
     #ai-tier, #ai-review-heading { height: auto; text-style: bold; color: $text-accent; }
-    #ai-tier.caution, #ai-hooks { height: auto; text-style: bold; color: $warning; }
-    #ai-tier.uncontained { color: $error; background: $error 12%; }
+    #ai-tier.caution { height: auto; text-style: bold; color: $warning; }
+    #ai-turn-actions { height: 1; margin-bottom: 1; }
+    #ai-turn-actions Button { min-width: 0; width: auto; padding: 0 1; margin-right: 1; }
     """
 
     if TYPE_CHECKING:
@@ -3035,21 +2494,17 @@ class AIPanel(Vertical):
         self,
         session,
         snapshot: Callable[[], AITarget],
-        apply: Callable[[AIProposal], str | None],
         return_focus: Callable[[], None],
         *,
         reveal: Callable[[], None] | None = None,
-        review: PendingEdits | None = None,
         **kwargs,
     ) -> None:
         super().__init__(**kwargs)
         self.session = session
         self._editor_target = snapshot
-        self.apply_document = apply
         self.return_focus = return_focus
         self.reveal = reveal
-        self.review = review
-        self._review_files: tuple[tuple[str | None, LinePatch], ...] = ()
+        self._turn_files: tuple[str, ...] = ()
         self.chat_id: str | None = None
         self._target_key: str | None = None
         self._composer: ComposerArea | None = None
@@ -3087,10 +2542,6 @@ class AIPanel(Vertical):
     def busy(self) -> bool:
         return self.chat is not None and self.chat.worker is not None
 
-    @property
-    def messages(self) -> list[dict]:
-        return self.chat.messages if self.chat is not None else []
-
     def compose(self) -> ComposeResult:
         from .settings import binding_tooltip
 
@@ -3101,7 +2552,6 @@ class AIPanel(Vertical):
                 yield Button("+", id="conversation-new", compact=True, tooltip="New chat for this target (Ctrl+N)")
                 yield Button("More", id="ai-more", compact=True, tooltip="Chat settings, effort, usage, logs and history")
         yield Static("", id="ai-tier", markup=False)
-        yield Static("", id="ai-hooks", markup=False)
         with VerticalScroll(id="ai-review"):
             with VerticalScroll(id="ai-conversation"):
                 yield Static("", id="ai-transcript", markup=False)
@@ -3114,15 +2564,17 @@ class AIPanel(Vertical):
                 yield Static("↑/↓ choose · Enter submit", id="ai-question-hint", markup=False)
                 yield AnswerButton("Answer", id="ai-question-submit", variant="primary", compact=True)
             yield Static("", id="ai-review-heading", markup=False)
-            yield Static("", id="ai-function-details", markup=False)
             yield OptionList(id="ai-review-files", markup=False, compact=True)
-            yield TextArea("", read_only=True, show_line_numbers=True, id="ai-proposal")
+            with Horizontal(id="ai-turn-actions"):
+                yield Button("Keep all", id="ai-keep-turn", variant="success", compact=True,
+                             tooltip="Keep all pending AI edits without staging")
+                yield Button("Revert turn", id="ai-revert-turn", variant="error", compact=True,
+                             tooltip="Restore all files touched in this turn to its pre-turn ShadowGit baseline")
         yield Static("", id="ai-activity", markup=False)
         stream_box = VerticalScroll(id="ai-stream-box")
         stream_box.can_focus = False
         with stream_box:
             yield Static("", id="ai-stream", markup=False)
-        yield ApplyProposalButton("Apply", id="ai-apply", disabled=True, variant="success", compact=True)
         composer = ComposerArea(
             placeholder="Ask a question…",
             soft_wrap=True,
@@ -3219,18 +2671,7 @@ class AIPanel(Vertical):
         if not self._ready:
             return
         current = self.snapshot()
-        if self.manager.restore_reviews(self, current):
-            self._draft_target = None  # Repaint even if only the pending changes changed.
         if current.key == self._target_key and self._draft_target is not None and current != self._draft_target:
-            chat = self.chat
-            was_stale = chat is not None and chat.target is not None and chat.target != self._draft_target
-            is_stale = chat is not None and chat.target is not None and chat.target != current
-            was_applicable = (
-                chat is not None and chat.proposal is not None and self.manager.target_applicable(chat, self._draft_target)
-            )
-            is_applicable = (
-                chat is not None and chat.proposal is not None and self.manager.target_applicable(chat, current)
-            )
             context_changed = (
                 (current.identity, current.dbt_file, current.dbt_home, current.page_title, current.unavailable)
                 != (
@@ -3242,7 +2683,7 @@ class AIPanel(Vertical):
                 )
             )
             self._draft_target = current
-            if was_stale != is_stale or was_applicable != is_applicable or context_changed:
+            if context_changed:
                 self._draw_chat()
             return
         if current.key != self._target_key:
@@ -3417,107 +2858,94 @@ class AIPanel(Vertical):
         if status.content != text:
             status.update(text)
 
-    def _draw_review_files(self, chat: AIChat | None) -> bool:
-        proposal = chat.proposal if chat else None
-        has_page = bool(chat and chat.target and chat.target.identity[-1])
-        inline = self.review is not None and proposal is not None and (
-            (proposal.kind == "document" and has_page)
-            or (proposal.kind == "dbt" and proposal.dbt_move is None and (bool(proposal.dbt_drafts) or has_page))
-        )
-        files = tuple(chat.file_patches().items()) if inline and chat and not chat.worker else ()
-        listing = self.query_one("#ai-review-files", OptionList)
-        if len(files) != len(self._review_files) or any(
-            a != b or old is not new for (a, old), (b, new) in zip(self._review_files, files)
-        ):
-            self._review_files = files
-            listing.clear_options().add_options(Option(Text(path or "Query draft"), id=path) for path, _ in files)
-            listing.styles.height = "auto"
-        listing.display = bool(files)
-        if self.review is not None:
-            self.review.sync()
-        return inline
-
-    @on(OptionList.OptionSelected, "#ai-review-files")
-    def _open_review_file(self, event: OptionList.OptionSelected) -> None:
-        event.stop()
-        if (self.chat is not None and self.review is not None
-                and any(option is event.option for option in event.option_list.options)):
-            self.review.open(self.chat, event.option.id)
-
-    def inline_review_current(self, chat: AIChat, path: str | None, patch: LinePatch, *,
-                              lineage_key: str | None = None, entry: EntryKey | None = None) -> bool:
-        if lineage_key is not None:
-            return bool(path and self.review and self.app.lineage.can_apply_direct(lineage_key, path, patch, entry))
-        return self.review is not None and self.review.displayed(chat, path, patch)
-
-    def apply_file(self, proposal: AIProposal, target: AITarget, *, enter_ai_review: bool = False, chat: AIChat | None = None):
-        return self.app._apply_ai_file(proposal, target, enter_ai_review=enter_ai_review, chat=chat)
-
-    def _draw_proposal(self, chat: AIChat | None, inline: bool, *, enabled: bool) -> None:
-        proposal = chat.proposal if chat and not chat.worker else None
+    def _draw_turn_changes(self, chat: AIChat | None) -> None:
         heading = self.query_one("#ai-review-heading", Static)
-        apply = self.query_one(ApplyProposalButton)
-        editor = self.query_one("#ai-proposal", TextArea)
-        details = self.query_one("#ai-function-details", Static)
-        if proposal is None:
-            apply.patch = None
-        elif apply.patch is None or apply.patch.proposal is not proposal or apply.patch.files is not self._review_files:
-            apply.patch = _ApplyScope(proposal, self._review_files)
-        apply.disabled = not enabled
-        apply.display = heading.display = proposal is not None
-        editor.display = proposal is not None and not inline
-        details.display = proposal is not None and proposal.function is not None
-        if proposal is None or chat is None:
-            if editor.text:
-                editor.load_text("")
+        listing = self.query_one("#ai-review-files", OptionList)
+        actions = self.query_one("#ai-turn-actions", Horizontal)
+        keep_btn = self.query_one("#ai-keep-turn", Button)
+        revert_btn = self.query_one("#ai-revert-turn", Button)
+
+        show = bool(
+            chat is not None
+            and not chat.worker
+            and chat.last_turn_id
+            and chat.last_turn_paths
+            and chat.last_turn_home == self.app._dbt_home
+        )
+        if not show or chat is None:
+            heading.display = listing.display = actions.display = False
+            if self._turn_files:
+                self._turn_files = ()
+                listing.clear_options()
             return
 
-        body = ""
-        if not inline:
-            body = proposal.dbt_document if proposal.dbt_document is not None else proposal.body
-        if fn := proposal.function:
-            details.update(f"{fn.name}({format_parameters(fn)})\n{fn.doc}\nExample call: {proposal.arguments}")
-            saved = chat.context is not None and fn.name in chat.context.saved_functions
-            caption = "Function saved" if saved else "Review proposed function · Not saved"
-            action = "Save function" if chat.saves_function else "Apply function draft"
-        elif proposal.queries:
-            count = len(proposal.queries)
-            scope = "1 query" if count == 1 else f"{count} queries"
-            caption, action = f"Review {scope} · Not applied", f"Apply {scope}"
-            body = "\n\n".join(f"{query.title}\n{query.body}" for query in proposal.queries)
-        elif move := proposal.dbt_move:
-            caption, action = "Review 1 proposed move · Not written", "Apply file move"
-            body = f"{move.source}\n→ {move.destination}"
-        else:
-            # A None patch is a query page, never a file. A partial Apply changes
-            # the patch map, not the immutable proposal's original draft tuple.
-            count = sum(path is not None for path, _ in self._review_files) if inline else len(proposal.dbt_drafts)
-            query = any(path is None for path, _ in self._review_files) if inline else proposal.dbt_document is not None
-            if count:
-                noun = "file" if count == 1 else "files"
-                extra = " + query" if query else ""
-                caption = f"Review {count} proposed {noun}{extra} · Not written"
-                action = f"Apply {count} {noun}{extra}" if query or count == 1 else f"Apply remaining {count} files"
-            elif inline and not self._review_files:
-                caption, action = "No pending edits", "Apply"
-                apply.disabled = True
-                apply.display = False
-            else:
-                caption, action = "Review query draft · Not applied", "Apply query draft"
-        if chat.query_warning:
-            caption += "\nSQL check failed"
-            action += " anyway"
-        heading.update(caption)
-        apply.label = action
-        if editor.text != body:
-            editor.load_text(body)
-        if editor.display:
-            editor.styles.height = min(12, max(5, len(body.splitlines()) + 2))
+        # Sync status from live ShadowGit history in case the user kept/reverted via AI Edits or diff bar.
+        status = chat.last_turn_status or "applied"
+        mgr = self.app.diff_controller.cached_manager(chat.last_turn_home)
+        if mgr is not None:
+            live_turn = mgr.shadow.get_turn(chat.last_turn_id)
+            if live_turn is not None:
+                status = live_turn.status
+                chat.last_turn_status = status
+
+        count = len(chat.last_turn_paths)
+        noun = "file" if count == 1 else "files"
+        label_map = {
+            "pending": f"Last turn · {count} {noun} · Pending review",
+            "applied": f"Last turn · {count} {noun} · Applied",
+            "reverted": f"Last turn · {count} {noun} · Reverted",
+        }
+        heading.update(label_map.get(status, f"Last turn · {count} {noun}"))
+        heading.display = True
+
+        if chat.last_turn_paths != self._turn_files:
+            self._turn_files = chat.last_turn_paths
+            listing.clear_options().add_options(Option(Text(p), id=p) for p in chat.last_turn_paths)
+            listing.styles.height = "auto"
+        listing.display = True
+
+        has_pending_review = bool(mgr is not None and mgr.mode == DiffMode.AI_REVIEW and mgr.locked_ai_paths())
+        keep_btn.display = status == "pending" and has_pending_review
+        keep_btn.disabled = not keep_btn.display
+        revert_btn.display = status != "reverted"
+        revert_btn.disabled = status == "reverted"
+        actions.display = keep_btn.display or revert_btn.display
+
+    @on(OptionList.OptionSelected, "#ai-review-files")
+    def _open_turn_file(self, event: OptionList.OptionSelected) -> None:
+        event.stop()
+        chat = self.chat
+        if (
+            chat is None
+            or not chat.last_turn_home
+            or not event.option.id
+            or not any(option is event.option for option in event.option_list.options)
+        ):
+            return
+        self.app.open_dbt_file(chat.last_turn_home, event.option.id)
+
+    @on(Button.Pressed, "#ai-keep-turn")
+    def _keep_turn_pressed(self, event: Button.Pressed) -> None:
+        event.stop()
+        self.app.diff_controller.handle_bar_action("accept-all")
+        self._draw_chat()
+
+    @on(Button.Pressed, "#ai-revert-turn")
+    def _revert_turn_pressed(self, event: Button.Pressed) -> None:
+        event.stop()
+        chat = self.chat
+        if chat is None or not chat.last_turn_id or not chat.last_turn_home:
+            return
+        if self.app.diff_controller.revert_omp_turn(chat.last_turn_home, chat.last_turn_id):
+            chat.last_turn_status = "reverted"
+            chat.status_text = "Reverted last AI turn to its pre-turn ShadowGit baseline."
+            self.manager.persist(chat)
+            self._draw_chat()
 
     def _draw_controls(self, chat: AIChat | None, current: AITarget, *, matching: bool) -> None:
         busy = self.busy
         attached = chat.attachment if chat else None
-        waiting = bool(chat and (chat.ui_request or (busy and chat.stage == "post_hooks")))
+        waiting = bool(chat and chat.ui_request)
         composer = self.query_one("#ai-input", TextArea)
         send = self.query_one("#ai-send", Button)
         cancel = self.query_one("#ai-cancel", Button)
@@ -3575,7 +3003,6 @@ class AIPanel(Vertical):
             self._sync_activity(chat)
 
     def _sync_activity(self, chat: AIChat | None) -> None:
-        # One timer per visible view, never one per chat, token or tool call.
         activity = chat.activity if chat and not chat.ui_request else None
         toggle = self.query_one(ActivityToggle)
         toggle.display = activity is not None
@@ -3668,12 +3095,11 @@ class AIPanel(Vertical):
         chat = self.chat
         current = self.snapshot()
         self._draw_target(chat, current)
-        inline = self._draw_review_files(chat)
+        self._draw_turn_changes(chat)
         matching = chat is None or chat.matches_target(current)
         self._draw_controls(chat, current, matching=matching)
         self._sync_activity(chat)
         if chat is None:
-            self._draw_proposal(None, inline, enabled=False)
             self.query_one("#ai-transcript", Static).update("")
             self._draw_status(current.unavailable)
             self.query_one("#ai-question").display = False
@@ -3682,22 +3108,9 @@ class AIPanel(Vertical):
             self.query_one(AnswerButton).patch = None
             return
 
-        stale = chat.target is not None and (chat.target != current or not self.manager._provider_current(chat))
-        proposal_applicable = chat.proposal is not None and self.manager.target_applicable(chat, current)
-        guard_error = (
-            chat.context.replacement_guard(chat.proposal)
-            if proposal_applicable and chat.context is not None and chat.proposal is not None
-            else None
-        )
-        self._draw_proposal(chat, inline, enabled=(
-            matching and proposal_applicable and not self.busy and chat.validation_error is None and guard_error is None
-        ))
+        stale = chat.target is not None and not self.manager._provider_current(chat)
         self._draw_transcript(chat)
         status = chat.status_text
-        # Keep the persisted legacy review marker, but show only the live count
-        # from the remaining patches, not the original bundle size.
-        if chat.proposal and status.endswith(" staged for review."):
-            status = ""
         if chat.ui_request and status in (_WAITING_FOR_APPROVAL, _WAITING_FOR_ANSWER):
             status = ""
         if status == _REPLY_COMPLETE or (status and chat.transcript.endswith(f"DataPug: {status}\n\n")):
@@ -3705,13 +3118,9 @@ class AIPanel(Vertical):
         if not matching:
             status += "\nSaved chat for another target · history only. New chat uses the current editor."
         elif chat.ui_request is not None and stale:
-            status += "\nContext changed. Return to the original draft or cancel this turn."
-        elif chat.proposal is not None and not proposal_applicable:
-            status += "\nTarget changed. History is preserved; Apply is unavailable."
+            status += "\nAI settings changed. Cancel this turn and send again."
         if current.unavailable and current.unavailable != status:
             status += "\n" + current.unavailable
-        if guard_error:
-            status += "\n" + guard_error
         if chat.save_error:
             status += "\n" + chat.save_error
         self._draw_status(status.strip())
@@ -3724,9 +3133,8 @@ class AIPanel(Vertical):
             self._sync_activity(self.chat)
 
     def _fit_header(self) -> None:
-        """Keep the whole model and context when they fit. Wrap controls before clipping either."""
         picker = self.query_one("#ai-model-pick", Button)
-        controls = max(6, Content.from_text(picker.label).cell_length) + 3 + 6  # Model, +, More
+        controls = max(6, Content.from_text(picker.label).cell_length) + 3 + 6
         context = self.query_one("#ai-target", Static)
         stacked = Content(str(context.content)).cell_length + 1 + controls > self.size.width
         self.query_one("#ai-header").set_class(stacked, "stacked")
@@ -3757,8 +3165,10 @@ class AIPanel(Vertical):
             self._model_summary = model
             picker = self.query_one("#ai-model-pick", Button)
             picker.label = Content(model + " ▾" if configured else "Set up AI…")
-            picker.tooltip = Content(f"{model}\nChoose the provider and model for this chat" if configured else
-                                     "Choose a provider URL and model. Setup does not send your draft.")
+            picker.tooltip = Content(
+                f"{model}\nChoose the provider and model for this chat" if configured
+                else "Choose a provider URL and model. Setup does not send your draft."
+            )
 
         if chat and chat.attachment:
             summary = f"Attached: {chat.attachment.label}"
@@ -3783,35 +3193,25 @@ class AIPanel(Vertical):
             header.tooltip = Content(summary)
             self._fit_header()
 
-        mode = chat.execution_mode if chat and running else self.session.ai_execution_mode(chat.source_key if chat else None)
         tier = self.query_one("#ai-tier", Static)
-        auto = self.session.ai_auto_accept
-        restricted = bool(chat and (chat.attachment or running and chat.context and chat.context.advice_only))
+        auto_approve = self.session.ai_auto_approve_tools
+        auto_apply = self.session.ai_auto_accept
+        restricted = bool(chat and (chat.attachment or (running and chat.advice_only)))
         if restricted:
             badge = "Evidence only · No page, history or tools" if chat and chat.attachment else "Advice only · No tools"
+        elif target and target.dbt_home:
+            parts = [
+                "OMP native",
+                "Auto-approve" if auto_approve else "Ask before writes",
+                "Auto-apply" if auto_apply else "Review diffs",
+            ]
+            badge = " · ".join(parts)
         else:
-            badge = _EXECUTION_BADGE.get(mode, mode)
-            if auto:
-                badge += " · Auto-apply on"
-            elif mode != "trusted_host":
-                badge += " · Review before writing"
-        tier.set_class(auto and not restricted, "caution")
-        tier.set_class(False, "uncontained")
+            badge = "SQL / DB tools only · No host shell"
+        tier.set_class(not auto_approve and not restricted and bool(target and target.dbt_home), "caution")
         if tier.content != badge:
             tier.update(badge)
 
-        hooks = self.query_one("#ai-hooks", Static)
-        pending = chat.proposal if chat else None
-        hook_target = chat.target if chat and pending else target
-        hooks.display = bool(
-            self.session.ai_dbt_hooks_authorized and self.session.ai_post_hooks and hook_target and hook_target.dbt_home
-            and (pending.kind == "dbt" if pending else not restricted)
-        )
-        if hooks.display:
-            notice = "Authorized dbt hooks · " + " → ".join(self.session.ai_post_hooks)
-            notice += " (running)" if running and chat and chat.stage == "post_hooks" else " after final Apply"
-            if hooks.content != notice:
-                hooks.update(notice)
         self.query_one("#ai-input", TextArea).placeholder = (
             "Draft here · Set up AI above to send" if not configured else
             "Ask about this evidence…" if chat and chat.attachment else
@@ -3841,7 +3241,6 @@ class AIPanel(Vertical):
         other = self.query_one("#ai-question-other", Input)
         heading = self.query_one("#ai-question-heading", Static)
         hint = self.query_one("#ai-question-hint", Static)
-        # The same command can ask twice within one generation, reusing its RPC id.
         fresh = submit.patch is not req
         if fresh:
             submit.patch = req
@@ -3853,7 +3252,7 @@ class AIPanel(Vertical):
             other.placeholder = req.placeholder or ("Enter secret value…" if req.secret else "Type your own answer…")
             if req.method == "select":
                 prompts = []
-                for idx, choice in enumerate(req.options):
+                for choice in req.options:
                     prompt = Text(choice.label, style="bold")
                     if choice.description:
                         prompt.append("\n" + choice.description, style="dim")
@@ -3888,8 +3287,11 @@ class AIPanel(Vertical):
             submit.display = req.approval or custom
             if submit.approval_choice != options.highlighted or not can_answer:
                 submit.approval_choice = None
-            submit.disabled = (not can_answer or (custom and not chat.ui_other.strip())
-                               or (req.approval and submit.approval_choice is None))
+            submit.disabled = (
+                not can_answer
+                or (custom and not chat.ui_other.strip())
+                or (req.approval and submit.approval_choice is None)
+            )
             if fresh and can_answer and self.display and self.screen is self.app.screen:
                 (other if custom else options).focus()
         else:
@@ -3904,16 +3306,23 @@ class AIPanel(Vertical):
     @on(OptionList.OptionHighlighted, "#ai-question-options")
     def _question_highlighted(self, event: OptionList.OptionHighlighted) -> None:
         event.stop()
-        if (self.chat is not None and self.chat.ui_request is not None
-                and event.option_list.highlighted_option is event.option):
+        if (
+            self.chat is not None
+            and self.chat.ui_request is not None
+            and event.option_list.highlighted_option is event.option
+        ):
             self.chat.ui_choice = event.option_index
             self._draw_chat()
 
     @on(OptionList.OptionSelected, "#ai-question-options")
     def _question_selected(self, event: OptionList.OptionSelected) -> None:
         event.stop()
-        if (self.chat is None or self.chat.ui_request is None or event.option_list.disabled
-                or event.option_list.highlighted_option is not event.option):
+        if (
+            self.chat is None
+            or self.chat.ui_request is None
+            or event.option_list.disabled
+            or event.option_list.highlighted_option is not event.option
+        ):
             return
         req = self.chat.ui_request
         self.chat.ui_choice = event.option_index
@@ -3955,8 +3364,11 @@ class AIPanel(Vertical):
         if chat is None or chat.ui_request is None:
             return
         req = chat.ui_request
-        if (self.query_one(AnswerButton).patch is not req or not self.manager._foreground(chat, self)
-                or chat.target != self.snapshot() or not self.manager._provider_current(chat)):
+        if (
+            self.query_one(AnswerButton).patch is not req
+            or not self.manager._foreground(chat, self)
+            or not self.manager._provider_current(chat)
+        ):
             self._draw_chat()
             return
         other = self.query_one("#ai-question-other", Input)
@@ -3983,8 +3395,11 @@ class AIPanel(Vertical):
 
     def _focus_control(self, direction: int) -> None:
         names = ("question-options", "question-other", "question-submit") if self.query_one("#ai-question").display else ()
-        names += ("review-files", "proposal", "apply", "input", "send", "cancel", "activity-toggle", "evidence",
-                  "more", "model-pick", "conversation")
+        names += (
+            "review-files", "keep-turn", "revert-turn",
+            "input", "send", "cancel", "activity-toggle", "evidence",
+            "more", "model-pick", "conversation",
+        )
         controls = [self.query_one(f"#ai-{name}") for name in names]
         controls.append(self.query_one("#conversation-new"))
         controls = [widget for widget in controls if widget.display and not widget.disabled]
@@ -4097,7 +3512,7 @@ class AIPanel(Vertical):
         summary = f"{self._model_summary}\n{self._context_summary}"
         if chat and chat.attachment:
             summary += "\nOnly the reviewed evidence and question."
-        elif not (chat and chat.worker and chat.context and chat.context.advice_only):
+        elif not (chat and chat.worker and chat.advice_only):
             grants = [name for name, enabled in (
                 ("schema", self.session.ai_allow_schema_refreshes),
                 ("sample rows", self.session.ai_allow_sample_data),
@@ -4106,8 +3521,13 @@ class AIPanel(Vertical):
             summary += "\nOptional sharing: " + (", ".join(grants) or "off")
 
         def selected(choice: str | None) -> None:
-            if (not choice or not self.is_mounted or self.manager.closing
-                    or self.chat is not chat or self.snapshot() != target):
+            if (
+                not choice
+                or not self.is_mounted
+                or self.manager.closing
+                or self.chat is not chat
+                or self.snapshot() != target
+            ):
                 return
             if choice == "ai-close-tab" and chat is not None:
                 self.manager.close_tab(chat.id)
@@ -4219,18 +3639,6 @@ class AIPanel(Vertical):
         if self.manager.start(self.chat, target, prompt):
             self._set_input("")
 
-    @on(ApplyProposalButton.Requested)
-    def _apply_reviewed(self, event: ApplyProposalButton.Requested) -> None:
-        event.stop()
-        button = self.query_one(ApplyProposalButton)
-        if (not button.disabled and button.patch is event.scope and self.chat is not None
-                and event.scope.proposal is self.chat.proposal):
-            self.action_apply()
-
-    def action_apply(self) -> None:
-        if self.chat is not None:
-            self.manager.apply(self.chat, self)
-
     def action_cancel(self) -> None:
         if self.chat is not None:
             self.manager.cancel(self.chat)
@@ -4243,7 +3651,6 @@ class AIPanel(Vertical):
         if self.manager.closing or not self._set_visible(True, persist=True):
             return
         self._flush_chat()
-        # Fix C04: new empty chats remain placeholders until typed/sent.
         self._show_chat(self.manager.create(target, visible=True, draft=draft, placeholder=not draft), target)
 
     def start_new_prompt(self, prompt: str) -> None:

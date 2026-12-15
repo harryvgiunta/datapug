@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 from bisect import bisect_right
-from collections.abc import Mapping
+from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 from heapq import nsmallest
 from itertools import islice
@@ -29,7 +29,11 @@ from textual.widget import Widget
 from textual.widgets import Button, Input, OptionList, Static
 from textual.widgets.option_list import Option
 
-from datapug.dbt_lineage import ColumnTrace, GraphSelectionScope, LineageGraph, compact_type, layer_badge
+from datapug.dbt_lineage import (
+    ColumnTrace, GraphSelectionScope, LineageGraph, compact_type, layer_badge,
+    parse_selector_expression, selector_excludes_node, selector_with_exclusions,
+    selector_without_exclusion, selector_without_exclusions,
+)
 from datapug.keybindings import key_label
 from datapug.line_patch import LinePatch
 from datapug.lineage_diff import LineageImpactReport, NodeDiffStatus
@@ -41,8 +45,8 @@ from .lineage_details import GraphInspector
 from .lineage_explore import (
     FILTERS, Neighborhood, TraceReview, matching_nodes, operation_label, port_label, transformation_detail,
 )
-from .model_badges import EMPTY_BADGES, WorkspaceModelBadges, staged_yaml_entries
-from .pending_edits import ReviewButton
+from .model_badges import EMPTY_BADGES, WorkspaceModelBadges
+from .review_controls import ReviewButton
 from .query_toolbar import QueryActions
 
 
@@ -365,6 +369,7 @@ class DagView(ScrollView, can_focus=True):
         Binding('u', "branch('upstream')", 'Toggle upstream', id='lineage_upstream'),
         Binding('d', "branch('downstream')", 'Toggle downstream', id='lineage_downstream'),
         Binding('space', 'toggle_select', 'Multi-select', id='lineage_toggle_select'),
+        Binding('x', 'exclude_node', 'Exclude from selector', id='lineage_exclude_node'),
         Binding('escape', 'clear_trace', 'Clear trace / close lineage', id='lineage_escape'),
         Binding('slash', 'search', 'Search', id='lineage_search'),
         Binding('w', 'view_menu', 'Graph view', id='lineage_view'),
@@ -671,6 +676,10 @@ class DagView(ScrollView, can_focus=True):
     def action_toggle_select(self) -> None:
         if self.canvas.graph and self.canvas.focused_key:
             self.canvas.toggle_multi_select(self.canvas.focused_key)
+
+    def action_exclude_node(self) -> None:
+        if self.canvas.graph and self.canvas.focused_key:
+            self.canvas.exclude_from_selector(self.canvas.focused_key)
 
     def action_close(self) -> None:
         self.canvas.action_close()
@@ -1473,15 +1482,15 @@ class LineageCanvas(Vertical):
     DEFAULT_CSS = """
     LineageCanvas { height: 1fr; min-width: 0; }
     #lineage-toolbar { height: 1; background: $panel; }
-    #lineage-selector { width: 19; min-width: 5; margin-right: 1; }
-    #lineage-toolbar-space { width: 1fr; height: 1; }
+    #lineage-selector { width: 3fr; min-width: 19; max-width: 64; margin-right: 1; }
+    #lineage-toolbar-space { width: 1fr; min-width: 0; height: 1; }
     #lineage-apply-ai { display: none; }
     #lineage-toolbar Button, #lineage-trace-bar Button, #lineage-foot Button {
         width: auto; min-width: 0; height: 1; padding: 0 1; margin: 0 1 0 0; line-pad: initial;
     }
     #lineage-toolbar #lineage-close { width: 3; min-width: 3; padding: 0; margin: 0; }
     #lineage-toolbar Button.active { background: $primary; color: auto; text-style: bold; }
-    LineageCanvas.narrow #lineage-selector { width: 1fr; }
+    LineageCanvas.narrow #lineage-selector { width: 1fr; min-width: 5; max-width: 100%; }
     LineageCanvas.narrow #lineage-toolbar-space { display: none; }
     LineageCanvas.narrow #lineage-toolbar Button { margin-right: 0; }
     LineageCanvas.small #lineage-find, LineageCanvas.small #lineage-inspect-node,
@@ -1607,7 +1616,7 @@ class LineageCanvas(Vertical):
     def compose(self) -> ComposeResult:
         with Horizontal(id='lineage-toolbar'):
             yield _SelectorInput('All', placeholder='+model+', compact=True, id='lineage-selector',
-                                 tooltip='Filter the graph by resource and depth, e.g. +orders+ or All')
+                                 tooltip='Filter the graph by resource and depth, e.g. +orders+ --exclude stg_noisy or All')
             yield Button('Find', id='lineage-find', compact=True)
             yield Button('View ▾', id='lineage-view', compact=True)
             yield Button('Actions', id='lineage-actions', compact=True)
@@ -1685,6 +1694,10 @@ class LineageCanvas(Vertical):
             self.query_one('#lineage-' + name, Button).label = f'{self._shortcut(binding, default)} {label}'
         self.query_one('#lineage-view').tooltip = Content('Filters, branches and camera · ' + self._shortcut('view', 'w'))
         self.query_one('#lineage-close').tooltip = Content('Close Lineage · ' + self._shortcut('close', 'ctrl+w'))
+        self.query_one('#lineage-selector').tooltip = Content(
+            f'Selector: {self.selector}\n'
+            'Filter the graph by resource and depth, e.g. +orders+ --exclude stg_noisy or All'
+        )
         for control in self.query('#lineage-toolbar Button, #lineage-selector'):
             if control.id in {'lineage-close', 'lineage-apply-ai', 'lineage-view'}:
                 control.disabled = False
@@ -1693,8 +1706,14 @@ class LineageCanvas(Vertical):
         active = []
         if self.neighborhood:
             active.append('Focus · ' + self._shortcut('isolate', 'z') + ' back')
-        elif self.filters:
-            active.append('Filter: ' + ' or '.join(label for k, (label, _) in FILTERS.items() if k in self.filters))
+        else:
+            if excluded_tokens := self.selector_exclude_tokens():
+                shown = ', '.join(excluded_tokens[:3])
+                if len(excluded_tokens) > 3:
+                    shown += f' +{len(excluded_tokens) - 3}'
+                active.append(f'Excluding {len(excluded_tokens)}: {shown}')
+            if self.filters:
+                active.append('Filter: ' + ' or '.join(label for k, (label, _) in FILTERS.items() if k in self.filters))
         if self.tests:
             active.append('Tests')
         if not self.sources:
@@ -1795,13 +1814,7 @@ class LineageCanvas(Vertical):
             self.apply_ai.patch = files
             self.apply_ai.display = bool(files)
             self._fit_toolbar(self.size.width)
-            self.yaml_entries = {p: staged_yaml_entries(patch) for p, patch in files.items()
-                                 if p.lower().endswith(('.yml', '.yaml'))}
-            single = next(iter(files)) if len(files) == 1 else ''
-            entries = self.yaml_entries.get(single)
-            self.apply_ai.label = 'Apply File' if single and not entries else 'Apply AI…'
-            self.apply_ai.tooltip = (f'Apply the entire file: {single}' if single and not entries else
-                                     'Apply a proposed dbt file or a single YAML entry')
+            self.yaml_entries = {}
             self._statuses_changed()
 
     def set_impact_report(self, report: LineageImpactReport | None) -> None:
@@ -1905,7 +1918,11 @@ class LineageCanvas(Vertical):
             elif self.review or self.multi_selected:
                 parts.append('No scope resolved')
             if not self.visible_keys:
-                parts.append('No matches · View to adjust filters')
+                parts.append(
+                    'No matches · edit selector or filters'
+                    if self.selector_exclude_tokens()
+                    else 'No matches · View to adjust filters'
+                )
             if self.graph.limited and not self.review:
                 parts.append('Partial column evidence')
             if self.review:
@@ -2294,6 +2311,50 @@ class LineageCanvas(Vertical):
         self.neighborhood.branches.symmetric_difference_update(((key, direction),))
         self._change_view()
 
+    def selector_exclude_tokens(self) -> tuple[str, ...]:
+        if not self.graph:
+            return ()
+        try:
+            return parse_selector_expression(self.selector, known_keys=self.graph._node_keys).exclude_tokens
+        except ValueError:
+            return ()
+
+    def is_excluded_in_selector(self, key: str) -> bool:
+        return bool(self.graph and selector_excludes_node(self.graph, self.selector, key))
+
+    def exclude_from_selector(self, key: str, *, upstream: bool = False, downstream: bool = False) -> bool:
+        return self.exclude_nodes_from_selector(((key, upstream, downstream),))
+
+    def exclude_nodes_from_selector(self, exclusions: Iterable[tuple[str, bool, bool]]) -> bool:
+        if not self.graph:
+            return False
+        try:
+            updated = selector_with_exclusions(self.graph, self.selector, exclusions)
+        except ValueError as error:
+            self.update_status(str(error))
+            return False
+        return self.apply_selector(updated)
+
+    def remove_from_selector_exclusions(self, key: str) -> bool:
+        if not self.graph:
+            return False
+        try:
+            updated = selector_without_exclusion(self.graph, self.selector, key)
+        except ValueError as error:
+            self.update_status(str(error))
+            return False
+        return self.apply_selector(updated)
+
+    def clear_selector_exclusions(self) -> bool:
+        if not self.graph:
+            return False
+        try:
+            updated = selector_without_exclusions(self.graph, self.selector)
+        except ValueError as error:
+            self.update_status(str(error))
+            return False
+        return self.apply_selector(updated)
+
     def apply_selector(self, selector: str) -> bool:
         if not self.graph:
             return False
@@ -2304,16 +2365,35 @@ class LineageCanvas(Vertical):
             return False
         self.selector = selector.strip()
         self.neighborhood = None
+        if self.is_mounted:
+            selector_input = self.query_one('#lineage-selector', Input)
+            with selector_input.prevent(Input.Changed):
+                selector_input.value = self.selector
+                selector_input.cursor_position = len(self.selector)
         self._change_view(selected)
         return True
 
-    def _selector_split(self, value: str) -> tuple[str, str, str]:
-        match = _SELECTOR_PARTS.match(value)
+    def _selector_token_span(self, value: str, cursor: int | None = None) -> tuple[str, str, str, str, str, bool]:
+        pos = len(value) if cursor is None else max(0, min(cursor, len(value)))
+        start = pos
+        while start > 0 and not value[start - 1].isspace():
+            start -= 1
+        end = pos
+        while end < len(value) and not value[end].isspace():
+            end += 1
+        before, token, after = value[:start], value[start:end], value[end:]
+        in_exclude = False
+        for prior in before.split():
+            if prior == '--exclude':
+                in_exclude = True
+            elif prior in {'--select', '-s'}:
+                in_exclude = False
+        match = _SELECTOR_PARTS.match(token)
         if not match:
-            return '', value.strip(), ''
-        return match.group(1), match.group(2).strip(), match.group(3)
+            return before, '', token.strip(), '', after, in_exclude
+        return before, match.group(1), match.group(2).strip(), match.group(3), after, in_exclude
 
-    def _project_matches(self, query: str) -> list[_ProjectMatch]:
+    def _project_matches(self, query: str, *, selector_only: bool = False) -> list[_ProjectMatch]:
         if not self.graph:
             return []
         folded = query.casefold().strip()
@@ -2348,14 +2428,18 @@ class LineageCanvas(Vertical):
                     'analysis': 'ANA', 'test': 'TST', 'unit_test': 'UTST', 'column': 'COL'}
         scored: list[tuple[tuple, _ProjectMatch]] = []
         for node in self.graph.nodes.values():
-            rank = fuzzy(node.display_name, node.full_name)
-            if rank is not None:
-                tag = kind_tag.get(node.kind, node.kind.upper()[:4])
-                scored.append((
-                    (rank[0], kind_order.get(node.kind, 2), rank[1], rank[2], rank[3], node.key),
-                    _ProjectMatch(node.kind, node.key, '', node.display_name,
-                                  f'[{tag}] {node.display_name} · {node.full_name}'),
-                ))
+            token = self.graph.selector_token(node.key)
+            if not selector_only or token is not None:
+                rank = fuzzy(node.display_name, node.full_name)
+                if rank is not None:
+                    tag = kind_tag.get(node.kind, node.kind.upper()[:4])
+                    scored.append((
+                        (rank[0], kind_order.get(node.kind, 2), rank[1], rank[2], rank[3], node.key),
+                        _ProjectMatch(node.kind, node.key, '', token or node.display_name,
+                                      f'[{tag}] {node.display_name} · {node.full_name}'),
+                    ))
+            if selector_only:
+                continue
             for column in node.columns:
                 qualified = f'{node.display_name}.{column.name}'
                 col_rank = fuzzy(column.name, f'{qualified} {node.full_name}')
@@ -2374,27 +2458,31 @@ class LineageCanvas(Vertical):
         seen_tests: set[str] = set()
         for node in self.graph.test_nodes.values():
             seen_tests.add(node.key)
+            token = self.graph.selector_token(node.key)
+            if selector_only and token is None:
+                continue
             rank = fuzzy(node.display_name, node.full_name)
             if rank is not None:
                 tag = kind_tag.get(node.kind, 'TST')
                 scored.append((
                     (rank[0], kind_order['test'], rank[1], rank[2], rank[3], node.key),
-                    _ProjectMatch('test', node.key, '', node.display_name,
+                    _ProjectMatch('test', node.key, '', token or node.display_name,
                                   f'[{tag}] {node.display_name} · {node.full_name}'),
                 ))
-        for node in self.graph.nodes.values():
-            for test in node.tests:
-                if test.key in seen_tests:
-                    continue
-                seen_tests.add(test.key)
-                test_name = f'{test.type}({test.column})' if test.column else test.type
-                rank = fuzzy(test_name, f'{node.display_name} {test.key}')
-                if rank is not None:
-                    scored.append((
-                        (rank[0], kind_order['test'], rank[1], rank[2], rank[3], node.key, test.key),
-                        _ProjectMatch('test', node.key, test.column or '', node.display_name,
-                                      f'[TST] {test_name} · on {node.display_name}'),
-                    ))
+        if not selector_only:
+            for node in self.graph.nodes.values():
+                for test in node.tests:
+                    if test.key in seen_tests:
+                        continue
+                    seen_tests.add(test.key)
+                    test_name = f'{test.type}({test.column})' if test.column else test.type
+                    rank = fuzzy(test_name, f'{node.display_name} {test.key}')
+                    if rank is not None:
+                        scored.append((
+                            (rank[0], kind_order['test'], rank[1], rank[2], rank[3], node.key, test.key),
+                            _ProjectMatch('test', node.key, test.column or '', node.display_name,
+                                          f'[TST] {test_name} · on {node.display_name}'),
+                        ))
         return [match for _, match in nsmallest(12, scored, key=lambda pair: pair[0])]
 
     def _activate_match(self, match: _ProjectMatch) -> None:
@@ -2415,14 +2503,16 @@ class LineageCanvas(Vertical):
         if not self.graph or not self.is_mounted:
             return
         options = self.query_one('#lineage-selector-results', OptionList)
-        _, core, _ = self._selector_split(value)
-        if not core or core.casefold() == 'all':
+        selector_input = self.query_one('#lineage-selector', Input)
+        before, _, core, _, _, in_exclude = self._selector_token_span(value, selector_input.cursor_position)
+        if not core or core.casefold() == 'all' or core.startswith('-'):
             self._selector_matches = []
             options.clear_options()
             options.display = False
             self._selector_navigated = False
             return
-        matches = self._project_matches(core)
+        multi_term = in_exclude or bool(before.strip())
+        matches = self._project_matches(core, selector_only=multi_term)
         self._selector_matches = matches
         self._selector_navigated = False
         options.clear_options()
@@ -2439,17 +2529,24 @@ class LineageCanvas(Vertical):
         match = self._selector_matches[position]
         selector_input = self.query_one('#lineage-selector', Input)
         self._hide_selector_results()
-        if match.kind == 'column' or (match.kind == 'test' and match.key in (self.graph.test_nodes if self.graph else {})):
+        before, prefix, _, suffix, after, in_exclude = self._selector_token_span(
+            selector_input.value, selector_input.cursor_position,
+        )
+        multi_term = in_exclude or bool(before.strip())
+        if not multi_term and (
+            match.kind == 'column'
+            or (match.kind == 'test' and match.key in (self.graph.test_nodes if self.graph else {}))
+        ):
             with selector_input.prevent(Input.Changed):
                 selector_input.value = self.selector
             self._activate_match(match)
             self.focus_view()
             return True
-        prefix, _, suffix = self._selector_split(selector_input.value)
-        completed = f'{prefix}{match.insert}{suffix}'
+        completed = f'{before}{prefix}{match.insert}{suffix}{after}'
+        cursor_pos = len(before) + len(prefix) + len(match.insert) + len(suffix)
         with selector_input.prevent(Input.Changed):
             selector_input.value = completed
-            selector_input.cursor_position = len(completed)
+            selector_input.cursor_position = cursor_pos
         if apply:
             if self.apply_selector(completed):
                 self.focus_view()
@@ -2495,6 +2592,12 @@ class LineageCanvas(Vertical):
         for name, (label, _) in FILTERS.items():
             item('filter-' + name, label, checked=name in self.filters)
         item('filter-clear', 'Clear filters', enabled=bool(self.filters))
+        excluded_tokens = self.selector_exclude_tokens()
+        item(
+            'exclude-clear',
+            f'Clear exclusions ({len(excluded_tokens)})' if excluded_tokens else 'Clear exclusions',
+            enabled=bool(excluded_tokens),
+        )
         for name in ('tests', 'sources', 'exposures', 'columns'):
             item(name, 'All columns' if name == 'columns' else name.title(), checked=getattr(self, name))
         item('influence', 'Influence · rows, not values', checked=self.influence_mode)
@@ -2561,6 +2664,8 @@ class LineageCanvas(Vertical):
             self.toggle_branch(name)
         elif name.startswith('filter-'):
             self.toggle_filter(name.removeprefix('filter-'))
+        elif name == 'exclude-clear':
+            self.clear_selector_exclusions()
         elif name == 'clear-selection':
             self.clear_multi_select()
         elif name == 'reset-layout':

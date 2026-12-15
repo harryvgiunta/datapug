@@ -113,53 +113,49 @@ async def test_provider_form_saves_every_option_and_remember_choice(remember, cr
 
 
 @async_test
-async def test_post_hooks_keyboard_order_deselect_clear_and_cancel(no_provider_calls):
+async def test_allowed_tools_and_restricted_folders_settings_save_and_cancel(no_provider_calls):
     session = Session()
     app = DataPugApp(session)
     async with app.run_test(size=(100, 36)) as pilot:
-        settings = SettingsScreen(app, menu="ai_permissions")
+        settings = SettingsScreen(app, menu="ai_runtime")
         app.push_screen(settings)
         await pilot.pause()
-        index = next(i for i, row in enumerate(settings.rows) if row.action == "ai-post-hooks")
+        tools_idx = next(i for i, row in enumerate(settings.rows) if row.action == "ai-tool-allowlist")
         menu = settings.query_one("#settings-menu", OptionList)
+        menu.focus()
+        menu.highlighted = tools_idx
+        await pilot.press("enter")
+        await pilot.pause()
+        bash_chk = app.screen.query_one("#tool-chk-bash", Checkbox)
+        assert bash_chk.value is True
+        bash_chk.value = False
+        await pilot.click("#tool-allow-save")
+        await pilot.pause()
+        assert "bash" not in session.ai_allowed_tools
+        assert "bash" not in Session().ai_allowed_tools
 
-        async def open_hooks():
-            menu.focus()
-            menu.highlighted = index
-            await pilot.press("enter")
-            choices = app.screen.query_one("#post-hooks-list", OptionList)
-            assert choices.has_focus
-            return choices
+        # Restricted folders cancel does not persist, save does
+        folders_idx = next(i for i, row in enumerate(settings.rows) if row.action == "ai-restricted-folders")
+        menu.focus()
+        menu.highlighted = folders_idx
+        await pilot.press("enter")
+        await pilot.pause()
+        area = app.screen.query_one("#restricted-folders-input", TextArea)
+        area.load_text("ignored/\n")
+        await pilot.click("#restricted-folders-cancel")
+        await pilot.pause()
+        assert session.ai_restricted_folders == ()
 
-        async def button(name):
-            app.screen.query_one(f"#post-hooks-{name}", Button).focus()
-            await pilot.press("enter")
-            await pilot.pause()
-
-        assert settings.rows[index].detail == "Save files only"
-        choices = await open_hooks()
-        assert [choices.get_option_at_index(i).id for i in range(choices.option_count)] == [
-            "list", "compile", "run", "build", "test"]
-        for hook in ("build", "test", "list", "run"):
-            choices.highlighted = choices.get_option_index(hook)
-            await pilot.press("enter")
-        await pilot.press("enter")  # Deselect run, keeping the other hooks in order.
-        choices.highlighted = choices.get_option_index("test")
-        await pilot.press("shift+up")
-        assert session.ai_post_hooks == ()
-        await button("save")
-        assert settings.rows[index].detail.startswith("test → build → list")
-        assert Session().ai_post_hooks == ("test", "build", "list")
-
-        await open_hooks()
-        before = session.settings_path.read_bytes()
-        await button("clear")
-        await pilot.press("escape")
-        assert settings.rows[index].detail.startswith("test → build → list") and session.settings_path.read_bytes() == before
-        await open_hooks()
-        await button("clear")
-        await button("save")
-        assert settings.rows[index].detail == "Save files only" and Session().ai_post_hooks == ()
+        menu.focus()
+        menu.highlighted = folders_idx
+        await pilot.press("enter")
+        await pilot.pause()
+        area = app.screen.query_one("#restricted-folders-input", TextArea)
+        area.load_text("secrets/\nprivate/\n")
+        await pilot.click("#restricted-folders-save")
+        await pilot.pause()
+        assert session.ai_restricted_folders == ("secrets/", "private/")
+        assert Session().ai_restricted_folders == ("secrets/", "private/")
 
 
 @async_test

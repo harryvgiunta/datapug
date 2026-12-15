@@ -75,19 +75,21 @@ async def test_d1_prompt_and_host_broker_enforce_sqlite_explain_write_guard(d1_s
 
 
 @run_async
-async def test_d1_chat_stages_sqlite_query_and_never_leaks_d1_token(d1_source, tmp_path):
+async def test_d1_chat_updates_sqlite_query_live_and_never_leaks_d1_token(d1_source, tmp_path):
     sess = Session({d1_source.id: d1_source}, data_dir=tmp_path / "d1-chat")
     sess.update_settings(ai_auto_accept=False)
     transports = install_omp(
         sess,
-        script_steps([("stage_sql_page", {"sql": "SELECT id, label FROM records ORDER BY id LIMIT 2"})], reply="Staged D1 query."),
+        script_steps(
+            [("edit_current_sql", {"sql": "SELECT id, label FROM records ORDER BY id LIMIT 2"})],
+            reply="Updated D1 scratch query.",
+        ),
     )
     app = DataPugApp(sess)
     async with app.run_test(size=(140, 50)) as pilot:
         await send_chat(app, pilot, "List first two records")
-        chat = app.ai_panel.chat
-        assert chat is not None and chat.proposal is not None
-        assert "records" in chat.proposal.body
+        assert app.editor.text == "SELECT id, label FROM records ORDER BY id LIMIT 2"
+        assert not sess.history  # Live edit never executes SQL
         # Verify D1 token never entered OMP child env or sent RPC frames
         assert all(API_TOKEN not in json.dumps(t.env) for t in transports)
         assert all(API_TOKEN not in json.dumps(t.sent) for t in transports)

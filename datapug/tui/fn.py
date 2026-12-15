@@ -28,7 +28,7 @@ from textual.screen import ModalScreen
 from textual.widgets import Button, DataTable, Input, OptionList, Select, Static, TextArea
 from textual.widgets.option_list import Option
 
-from datapug.ai.context import AIProposal
+from datapug.ai.host_tools import FunctionDraftUpdate
 from datapug.sql import FnDef, format_parameters, is_identifier
 
 from .ai import AIPanel, AITarget
@@ -525,17 +525,18 @@ class FnEditor(Vertical):
             function_name=self.selected,
         )
 
-    def _apply_ai_draft(self, proposal: AIProposal) -> None:
-        fn = proposal.function
-        assert fn is not None
-        self.query_one("#fn-name", Input).value = fn.name.strip()
-        self.query_one("#fn-doc", Input).value = fn.doc.strip()
+    def _apply_ai_draft(self, update: FunctionDraftUpdate) -> None:
+        fn = FnDef(update.name.strip(), update.params, update.body, update.description.strip(), update.param_types)
+        self.query_one("#fn-name", Input).value = fn.name
+        self.query_one("#fn-doc", Input).value = fn.doc
         self.query_one("#fn-params", Input).value = format_parameters(fn)
-        self.query_one("#fn-args", Input).value = proposal.arguments
-        self.query_one("#fn-body", TextArea).load_text(proposal.body)
+        self.query_one("#fn-args", Input).value = update.arguments
+        body_editor = self.query_one("#fn-body", TextArea)
+        body_editor.history.checkpoint()
+        body_editor.replace(update.body, (0, 0), body_editor.document.end)
         self.query_one(CommandPalette).close()
         self.preview_grid.clear(columns=True)
-        self._status("AI draft applied · review, then Save or Run preview")
+        self._status("AI draft updated · review, then Save or Run preview (Ctrl+Z to undo body)")
 
 
     @on(Input.Changed, "#fn-name")

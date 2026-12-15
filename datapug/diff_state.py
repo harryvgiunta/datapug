@@ -13,6 +13,7 @@ from threading import RLock
 
 from datapug.dbt_git import InlineChanges
 from datapug.shadow_git import (
+    AITurnRecord,
     DiffHunk,
     FileDiff,
     OrphanedReview,
@@ -129,36 +130,21 @@ class DiffStateManager:
             return self._ai_locked_paths
 
     def is_locked(self, path: str) -> bool:
+        """Only read-only Branch Compare locks editors; AI edits stay unlocked."""
+        del path
         with self._lock:
-            if self.mode == DiffMode.BRANCH_COMPARE:
-                return True
-            if not path:
-                return False
-            try:
-                norm = _normalize_rel_path(path)
-            except ShadowGitError:
-                return False
-            locked = (
-                self._ai_locked_paths | frozenset(self._diffs.keys())
-                if self.mode == DiffMode.AI_REVIEW
-                else self._ai_locked_paths
-            )
-            return norm in locked
+            return self.mode == DiffMode.BRANCH_COMPARE
 
     def is_editable(self, path: str) -> bool:
         return not self.is_locked(path)
 
     def lock_reason(self, path: str) -> str:
+        del path
         with self._lock:
             if self.mode == DiffMode.BRANCH_COMPARE and self.comparison is not None:
                 return (
                     f"Read-only Branch Compare ({self.comparison.label}) — "
                     "switch back to Local mode before editing."
-                )
-            if self.is_locked(path):
-                return (
-                    "File locked in AI Review — Accept or Revert pending AI changes "
-                    "(or send Follow Up) before editing."
                 )
             return ""
 
@@ -253,7 +239,7 @@ class DiffStateManager:
         with self._lock:
             if self.mode == DiffMode.AI_REVIEW:
                 count = len(self._ai_locked_paths | frozenset(self._diffs.keys()))
-                return f"AI REVIEW · refs/ide/ai-base → working tree · {count} file{'s' if count != 1 else ''} locked"
+                return f"AI REVIEW · refs/ide/ai-base → working tree · {count} pending file{'s' if count != 1 else ''}"
             if self.mode == DiffMode.BRANCH_COMPARE and self.comparison is not None:
                 return f"BRANCH COMPARE · {self.comparison.label} · Read-only"
         if self.shadow.is_real_git:
@@ -409,6 +395,89 @@ class DiffStateManager:
         """Snapshot pre-AI state for target paths into ``refs/ide/ai-base``."""
         return self.shadow.snapshot_before_ai(paths, prompt=prompt, turn_id=turn_id)
 
+    def begin_omp_turn(self) -> str:
+        """Snapshot the whole workspace working tree before an OMP-native turn starts."""
+        with self._op_lock:
+            return self.shadow.capture_workspace_snapshot()
+
+    def finish_omp_turn(
+        self,
+        before_commit: str,
+        *,
+        turn_id: str,
+        chat_id: str,
+        chat_title: str,
+        turn_number: int,
+        prompt: str,
+        auto_apply: bool,
+    ) -> tuple[AITurnRecord | None, dict[str, FileDiff]]:
+        """Record an OMP-native turn in ShadowGit turn history and sync single-step diff state."""
+        with self._op_lock:
+            record = self.shadow.finish_omp_turn(
+                before_commit,
+                turn_id=turn_id,
+                chat_id=chat_id,
+                chat_title=chat_title,
+                turn_number=turn_number,
+                prompt=prompt,
+                auto_apply=auto_apply,
+            )
+            if record is None:
+                return None, self.all_diffs()
+            if auto_apply:
+                has_active = self.shadow.has_active_ai_review()
+                if not has_active:
+                    self._publish_git_diff_ownership()
+                _, diffs, _, _ = self._load_and_publish_post_ai_overlay(transitioned=not has_active)
+                return record, diffs
+            tracked = self._read_tracked_ai_paths_best_effort(record.paths)
+            self._publish_ai_review_ownership(tracked)
+            items = self.shadow.diff_ai_review()
+            if not items:
+                self.shadow.accept_all()
+                self.shadow.set_turn_status(turn_id, "applied")
+                self._publish_git_diff_ownership()
+                _, git_diffs, _, _ = self._load_and_publish_post_ai_overlay(transitioned=True)
+                return record, git_diffs
+            new_diffs = {item.path: item for item in items}
+            new_warnings = self._build_external_warnings(items)
+            with self._lock:
+                self.comparison = None
+                self.mode = DiffMode.AI_REVIEW
+                self._diffs = new_diffs
+                self._external_warnings = new_warnings
+                self._ai_locked_paths = frozenset(new_diffs.keys())
+                self._mode_epoch += 1
+                self._path_epochs.clear()
+                return record, dict(self._diffs)
+
+    def turn_history(self) -> tuple[AITurnRecord, ...]:
+        return self.shadow.list_turn_history()
+
+    def diff_turn(self, turn_id: str) -> list[FileDiff]:
+        return self.shadow.diff_turn(turn_id)
+
+    def revert_turn(self, turn_id: str) -> DiffTransition:
+        with self._op_lock:
+            reverted = self.shadow.revert_turn(turn_id)
+            if not self.shadow.has_active_ai_review():
+                self._publish_git_diff_ownership()
+                new_mode, _, transitioned, overlay_error = self._load_and_publish_post_ai_overlay(transitioned=True)
+            else:
+                new_mode, _, transitioned, overlay_error = self._load_and_publish_post_ai_overlay(transitioned=False)
+            noun = "file" if len(reverted) == 1 else "files"
+            base_msg = f"Reverted AI turn ({len(reverted)} {noun} restored to pre-turn ShadowGit baseline)."
+            return DiffTransition(
+                mode=new_mode,
+                path="",
+                unlocked=True,
+                transitioned_to_git_diff=transitioned,
+                file_diff=None,
+                reloaded_paths=reverted,
+                message=self._with_overlay_note(base_msg, overlay_error),
+                overlay_error=overlay_error,
+            )
+
     def finish_ai_turn(self, written_paths: list[str] | tuple[str, ...]) -> dict[str, FileDiff]:
         """Record post-AI disk fingerprints and enter ``AI_REVIEW``."""
         with self._op_lock:
@@ -543,6 +612,7 @@ class DiffStateManager:
                 self._publish_ai_partial_unlock(norm)
             transitioned = not self.shadow.has_active_ai_review()
             if transitioned:
+                self.shadow.mark_pending_turns_status("applied")
                 self._publish_git_diff_ownership()
             new_mode, diffs, transitioned, overlay_error = self._load_and_publish_post_ai_overlay(
                 transitioned=transitioned
@@ -584,6 +654,7 @@ class DiffStateManager:
                 self._publish_ai_partial_unlock(norm)
             transitioned = not self.shadow.has_active_ai_review()
             if transitioned:
+                self.shadow.mark_pending_turns_status("applied")
                 self._publish_git_diff_ownership()
             new_mode, diffs, transitioned, overlay_error = self._load_and_publish_post_ai_overlay(
                 transitioned=transitioned
@@ -609,6 +680,7 @@ class DiffStateManager:
     def accept_all(self) -> DiffTransition:
         with self._op_lock:
             self.shadow.accept_all()
+            self.shadow.mark_pending_turns_status("applied")
             self._publish_git_diff_ownership()
             _, _, _, overlay_error = self._load_and_publish_post_ai_overlay(transitioned=True)
             return DiffTransition(
@@ -635,6 +707,7 @@ class DiffStateManager:
                 self._publish_ai_partial_unlock(norm)
             transitioned = not self.shadow.has_active_ai_review()
             if transitioned:
+                self.shadow.mark_pending_turns_status("applied")
                 self._publish_git_diff_ownership()
             new_mode, diffs, transitioned, overlay_error = self._load_and_publish_post_ai_overlay(
                 transitioned=transitioned
@@ -668,6 +741,7 @@ class DiffStateManager:
             self._publish_ai_partial_unlock(norm)
             transitioned = not self.shadow.has_active_ai_review()
             if transitioned:
+                self.shadow.mark_pending_turns_status("applied")
                 self._publish_git_diff_ownership()
             new_mode, diffs, transitioned, overlay_error = self._load_and_publish_post_ai_overlay(
                 transitioned=transitioned
@@ -690,6 +764,7 @@ class DiffStateManager:
                 if self.mode != DiffMode.AI_REVIEW:
                     raise ShadowGitError('Revert All is only available during AI Review.')
             reverted = self.shadow.revert_all(confirmation=confirmation)
+            self.shadow.mark_pending_turns_status("reverted")
             self._publish_git_diff_ownership()
             _, _, _, overlay_error = self._load_and_publish_post_ai_overlay(transitioned=True)
             base_msg = f"Reverted all {len(reverted)} AI-modified file{'s' if len(reverted) != 1 else ''}."

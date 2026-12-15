@@ -905,28 +905,24 @@ def test_assistant_applies_ten_tests_that_real_dbt_documents(tmp_path, monkeypat
     metadata = put(root, "models/properties.yml", "# an authored comment\nversion: 2\nmodels:\n  - name: orders\n    config: {tags: [keep]}\n")
     names = [f"orders_col_{i}_required" for i in range(10)]
     edited = "-- Reviewed projection\n" + original + "\n"
-    steps = [
-        ("write_file", {"path": "models/orders.sql", "content": edited}),
-        ("edit_file", {
-            "path": "models/properties.yml",
-            "old_text": "models:\n  - name: orders",
-            "new_text": "models:\n  - name: orders\n    description: Synthetic order fields",
-        }),
-        *[
-            ("write_file", {
-                "path": f"checks/{name}.sql",
-                "content": f"select * from {{{{ ref('orders') }}}} where col_{i} is null\n",
-                "create_only": True,
-            })
+    updated_metadata = metadata.read_text().replace(
+        "models:\n  - name: orders",
+        "models:\n  - name: orders\n    description: Synthetic order fields",
+    )
+    disk_writes = {
+        "models/orders.sql": edited,
+        "models/properties.yml": updated_metadata,
+        **{
+            f"checks/{name}.sql": f"select * from {{{{ ref('orders') }}}} where col_{i} is null\n"
             for i, name in enumerate(names)
-        ],
-    ]
+        },
+    }
 
     async def scenario():
         session = workspace(tmp_path)
         session.update_settings(ai=AIConfig(base_url="http://127.0.0.1:9999/v1", model="synthetic"),
                                 remember_ai_key=False, ai_auto_accept=False)
-        install_omp(session, script_steps(steps, reply="Staged 10 tests, model comment, and description."), config=None)
+        install_omp(session, script_steps(disk_writes=disk_writes, reply="Wrote 10 tests, model comment, and description."), config=None)
         app = DataPugApp(session)
         async with app.run_test(size=(155, 60)) as pilot:
             tree = await open_home(app, pilot, root)
@@ -956,13 +952,10 @@ def test_assistant_applies_ten_tests_that_real_dbt_documents(tmp_path, monkeypat
             app.query_one("#ai-input", TextArea).load_text("Make me 10 tests for this model, describe it, and add a review comment")
             await pilot.click("#ai-send")
             await finish_chat(app, pilot)
-            assert sorted(path.stem for path in (root / "checks").glob("*.sql")) == [manual_test.stem]
-            assert "Synthetic order fields" not in metadata.read_text()
-            assert model.read_text() == original
-            assert not app.query_one("#ai-apply", Button).disabled
-            await pilot.click("#ai-apply")
             assert app.editor.text == edited
             assert sorted(path.stem for path in (root / "checks").glob("*.sql")) == sorted([*names, manual_test.stem])
+            await pilot.click("#ai-keep-turn")
+            await pilot.pause(0.2)
             tabs = app.query_one("#explorer-tabs", TabbedContent)
             await pilot.click(tabs.get_tab("tab-dbt"))
             await app.workers.wait_for_complete()

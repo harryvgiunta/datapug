@@ -1,7 +1,7 @@
-"""Section 14 OMP migration acceptance tests: Tier 1 20-test overlay, partial failure retention,
-non-Git PublicationJournal rollback, busy-decoupled inline completion, strict v4 storage & PGTUI
-import, 5-section AI Settings + Setup Guide routing, background page-doc Cancel, Dreams utility
-usage accounting, and dbt-disabled isolation.
+"""OMP-native acceptance tests: live disk edits + ShadowGit multi-turn history/revert,
+autosave of dirty dbt tabs, busy-decoupled inline completion, strict v4 storage & PGTUI import,
+5-section AI Settings + Setup Guide routing, background page-doc Cancel, Dreams utility usage,
+and dbt-disabled host-tool isolation.
 """
 from __future__ import annotations
 
@@ -12,12 +12,10 @@ from pathlib import Path
 from typing import Any
 
 import httpx
-import pytest
-from textual.widgets import Button, Input, OptionList, Static, TextArea
+from textual.widgets import Button, Input, OptionList, Static
 
 from datapug.ai import client
-from datapug.ai.client import AIConfig
-from datapug.ai.overlay import OverlayError, PublicationJournal, WorkspaceOverlay
+from datapug.diff_state import DiffMode
 from datapug.migration import migrate_from_pgtui
 from datapug.storage import SettingsStore
 from datapug.tui.app import DataPugApp
@@ -27,7 +25,6 @@ from datapug.tui.setup_guide import SetupGuide
 from tests.omp_test_support import (
     DEFAULT_TEST_AI,
     ScriptedOmpTransport,
-    finish_chat,
     install_omp,
     script_steps,
     send_chat,
@@ -46,112 +43,104 @@ def run_async(fn):
 
 
 @run_async
-async def test_tier1_zero_docker_authors_20_tests_incrementally_in_overlay(tmp_path):
-    """Tier 1 (Confined overlay, zero Docker): create 20 tests incrementally, zero host writes before Apply."""
+async def test_omp_native_live_edits_record_shadow_git_turn_history_and_revert(tmp_path):
+    """Auto-apply ON writes directly to disk, records ShadowGit history, and supports clean one-click Revert."""
     home = project(tmp_path)
-    put(home, "models/orders.sql", "select 1 as id, 100 as amount\n")
-    steps = [("list_files", {"prefix": "models"})] + [
-        (
-            "write_file",
-            {
-                "path": f"tests/orders_check_{i:02d}.sql",
-                "content": f"select * from {{{{ ref('orders') }}}} where id = {i} and amount < 0\n",
-                "create_only": True,
-            },
-        )
-        for i in range(20)
-    ]
+    orig_sql = "select 1 as id, 100 as amount\n"
+    put(home, "models/orders.sql", orig_sql)
+    writes = {
+        f"tests/orders_check_{i:02d}.sql": f"select * from {{{{ ref('orders') }}}} where id = {i} and amount < 0\n"
+        for i in range(5)
+    }
+    writes["models/orders.sql"] = "select 1 as id, 200 as amount\n"
 
-    sess = Session(data_dir=tmp_path / "tier1-20", dbt_root=home)
-    sess.update_settings(ai=DEFAULT_TEST_AI, remember_ai_key=False, ai_auto_accept=False)
-    assert sess.ai_execution_mode() == "trusted_host"
-    sess.set_ai_execution_mode("overlay")
-    assert sess.ai_execution_mode() == "overlay"
-    install_omp(sess, script_steps(steps, reply="Created 20 singular tests in overlay."), config=None)
+    sess = Session(data_dir=tmp_path / "omp-live", dbt_root=home)
+    sess.update_settings(ai=DEFAULT_TEST_AI, remember_ai_key=False, ai_auto_accept=True)
+    install_omp(sess, script_steps(disk_writes=writes, reply="Updated model and created 5 tests."), config=None)
     app = DataPugApp(sess)
     async with app.run_test(size=(150, 56)) as pilot:
-        await send_chat(app, pilot, "Create 20 data tests for orders")
+        app.open_dbt_file(str(home), "models/orders.sql")
+        await send_chat(app, pilot, "Update orders and create 5 tests")
         chat = app.ai_panel.chat
-        assert chat is not None and chat.proposal is not None
-        assert len(chat.proposal.dbt_drafts) == 20
-        # Zero host files created prior to Apply!
+        assert chat is not None and chat.last_turn_id
+        assert len(chat.last_turn_paths) == 6
+        assert (home / "models/orders.sql").read_text(encoding="utf-8") == "select 1 as id, 200 as amount\n"
+        assert app.editor.text == "select 1 as id, 200 as amount\n"
+        mgr = app.diff_controller.active_manager()
+        assert mgr is not None and mgr.mode == DiffMode.GIT_DIFF
+        history = mgr.turn_history()
+        assert len(history) == 1 and history[0].status == "applied" and history[0].chat_id == chat.id
+
+        # One-click Revert Turn restores pre-turn disk state & deletes AI-created tests!
+        assert app.diff_controller.revert_omp_turn(str(home), chat.last_turn_id)
+        await pilot.pause()
+        assert (home / "models/orders.sql").read_text(encoding="utf-8") == orig_sql
+        assert app.editor.text == orig_sql
         assert not list((home / "tests").glob("orders_check_*.sql"))
-        assert await pilot.click("#ai-apply")
-        await finish_chat(app, pilot)
-        created = sorted(p.name for p in (home / "tests").glob("orders_check_*.sql"))
-        assert len(created) == 20
+        assert mgr.turn_history()[0].status == "reverted"
 
 
 @run_async
-async def test_partial_error_retains_valid_staged_overlay_artifacts(tmp_path):
-    """When a later step fails or hits a ceiling, earlier valid overlay files stay reviewable."""
+async def test_auto_apply_off_leaves_edits_unlocked_in_single_step_ai_review(tmp_path):
+    """Auto-apply OFF flags written files pending in unlocked AI_REVIEW with single-step Keep/Revert."""
     home = project(tmp_path)
     put(home, "models/orders.sql", "select 1 as id\n")
-
-    async def failing_late_turn(transport: ScriptedOmpTransport, frame: dict[str, Any]) -> None:
-        pid = str(frame.get("id") or "")
-        await transport.call_host_tool(
-            "write_file",
-            {"path": "tests/good_1.sql", "content": "select * from {{ ref('orders') }} where id < 0\n", "create_only": True},
-        )
-        await transport.call_host_tool(
-            "write_file",
-            {"path": "tests/good_2.sql", "content": "select * from {{ ref('orders') }} where id is null\n", "create_only": True},
-        )
-        await transport.finish_turn(pid, status="error", settled=True, error="Simulated transient provider error")
-
-    sess = Session(data_dir=tmp_path / "partial-retain", dbt_root=home)
+    sess = Session(data_dir=tmp_path / "omp-review", dbt_root=home)
     sess.update_settings(ai=DEFAULT_TEST_AI, remember_ai_key=False, ai_auto_accept=False)
-    install_omp(sess, failing_late_turn, config=None)
-    app = DataPugApp(sess)
-    async with app.run_test(size=(145, 54)) as pilot:
-        await send_chat(app, pilot, "Create tests")
-        chat = app.ai_panel.chat
-        assert chat is not None
-        assert chat.status == "error"
-        # Both valid staged files are preserved for inspection/Apply!
-        assert chat.proposal is not None
-        assert sorted(d.path for d in chat.proposal.dbt_drafts) == ["tests/good_1.sql", "tests/good_2.sql"]
-
-
-def test_non_git_publication_journal_rolls_back_ai_changes_preserving_later_user_edits_and_refuses_on_failure(tmp_path):
-    """When Git is absent, PublicationJournal guarantees atomic rollback and refuses publish if capture fails."""
-    root = tmp_path / "nogit-project"
-    root.mkdir()
-    (root / "models").mkdir()
-    orig = root / "models" / "orders.sql"
-    orig.write_text("select 1 as id\n", encoding="utf-8")
-    edited_later = root / "models" / "keep_user_edit.sql"
-    edited_later.write_text("select 'v1'\n", encoding="utf-8")
-
-    journal_dir = tmp_path / "journals"
-    journal = PublicationJournal.capture(
-        root,
-        ["models/orders.sql", "models/keep_user_edit.sql", "models/new_ai_model.sql"],
-        journal_dir=journal_dir,
+    install_omp(
+        sess,
+        script_steps(disk_writes={"models/orders.sql": "select 2 as id\n"}, reply="Updated orders."),
+        config=None,
     )
-    # Simulate AI Apply writing all 3 files
-    orig.write_text("select 2 as id\n", encoding="utf-8")
-    edited_later.write_text("select 'ai_v2'\n", encoding="utf-8")
-    new_file = root / "models" / "new_ai_model.sql"
-    new_file.write_text("select 99\n", encoding="utf-8")
-    journal.record_post_write(["models/orders.sql", "models/keep_user_edit.sql", "models/new_ai_model.sql"])
+    app = DataPugApp(sess)
+    async with app.run_test(size=(150, 56)) as pilot:
+        app.open_dbt_file(str(home), "models/orders.sql")
+        await send_chat(app, pilot, "Change id to 2")
+        mgr = app.diff_controller.active_manager()
+        assert mgr is not None and mgr.mode == DiffMode.AI_REVIEW
+        # Never locks editor during AI review!
+        assert not mgr.is_locked("models/orders.sql")
+        assert not app.editor.diff_lock_reason
+        assert mgr.turn_history()[0].status == "pending"
 
-    # User manually edits keep_user_edit.sql AFTER Apply!
-    edited_later.write_text("select 'user_v3'\n", encoding="utf-8")
+        # Keeping all marks turn applied and drops cleanly to GIT_DIFF
+        app.diff_controller.handle_bar_action("accept-all")
+        await pilot.pause()
+        assert mgr.mode == DiffMode.GIT_DIFF
+        assert mgr.turn_history()[0].status == "applied"
+        assert (home / "models/orders.sql").read_text(encoding="utf-8") == "select 2 as id\n"
 
-    report = journal.rollback()
-    assert orig.read_text(encoding="utf-8") == "select 1 as id\n"
-    assert not new_file.exists()
-    # User's later manual edit was NOT clobbered!
-    assert edited_later.read_text(encoding="utf-8") == "select 'user_v3'\n"
-    assert "models/keep_user_edit.sql" in report.skipped_modified
 
-    # If journal directory cannot be written (e.g. points to a file), capture MUST raise OverlayError (never swallow!)
-    bad_dir = tmp_path / "not_a_dir"
-    bad_dir.write_text("blocker", encoding="utf-8")
-    with pytest.raises(OverlayError):
-        PublicationJournal.capture(root, ["models/orders.sql"], journal_dir=bad_dir)
+@run_async
+async def test_dirty_dbt_tab_autosaves_before_turn_and_blocks_on_external_conflict(tmp_path):
+    """Clean-revision dirty dbt tabs auto-save right before OMP runs; genuine disk conflicts block safely."""
+    home = project(tmp_path)
+    target = put(home, "models/orders.sql", "select 1 as id\n")
+    seen_disk: list[str] = []
+
+    async def inspect_disk(transport: ScriptedOmpTransport, frame: dict[str, Any]) -> None:
+        seen_disk.append((Path(transport.cwd) / "models/orders.sql").read_text(encoding="utf-8"))
+        await transport.emit_text("Saw latest draft.")
+        await transport.finish_turn(str(frame.get("id") or ""), status="completed", settled=True)
+
+    sess = Session(data_dir=tmp_path / "autosave-pre", dbt_root=home)
+    sess.update_settings(ai=DEFAULT_TEST_AI, remember_ai_key=False)
+    install_omp(sess, inspect_disk, config=None)
+    app = DataPugApp(sess)
+    async with app.run_test(size=(145, 50)) as pilot:
+        app.open_dbt_file(str(home), "models/orders.sql")
+        await pilot.pause()
+        app.editor.load_text("select 99 as id -- unsaved edit\n")
+        await send_chat(app, pilot, "Inspect orders")
+        assert seen_disk == ["select 99 as id -- unsaved edit\n"]
+
+        # External disk edit while editor also has unsaved edits -> conflict blocks turn cleanly!
+        app.editor.load_text("select 100 as id -- local edit\n")
+        target.write_text("select 777 as id -- external edit\n", encoding="utf-8")
+        await send_chat(app, pilot, "Inspect again")
+        assert len(seen_disk) == 1
+        assert app.ai_panel.chat is not None
+        assert "changed externally" in app.ai_panel.chat.status_text.lower()
 
 
 @run_async
@@ -170,7 +159,6 @@ async def test_inline_ai_completion_stays_unblocked_while_session_is_busy(parque
         app.editor.load_text("SELECT la FROM data")
         app.editor.move_cursor((0, 9))
         app.editor.focus()
-        # Simulate an active long-running SQL query making session.busy truthy!
         sess.busy = "Running SQL query"
         try:
             await pilot.press("f4")
@@ -182,10 +170,7 @@ async def test_inline_ai_completion_stays_unblocked_while_session_is_busy(parque
         assert "tools" not in requests[0]
 
 
-def test_storage_v4_strict_schema_and_pgtui_import_never_auto_authorizes_dbt_hooks(
-    tmp_path, credential_backend, monkeypatch
-):
-    # 1) Older v3 settings.json is strictly rejected by v4 DataPug storage without rewriting
+def test_storage_v4_strict_schema_and_pgtui_import(tmp_path, credential_backend, monkeypatch):
     data_dir = tmp_path / "datapug-v3"
     data_dir.mkdir()
     v3 = {
@@ -218,15 +203,14 @@ def test_storage_v4_strict_schema_and_pgtui_import_never_auto_authorizes_dbt_hoo
     assert rejected.error
     assert (data_dir / "settings.json").read_bytes() == raw
 
-    # Fresh v4 store defaults safely: dbt hooks unauthorized, query execution off
     v4_dir = tmp_path / "datapug-v4"
     store = SettingsStore(v4_dir)
     assert not store.error
     assert store.document["version"] == 4
-    assert store.document["ai_dbt_hooks_authorized"] is False
+    assert store.document["ai_auto_accept"] is True
+    assert store.document["ai_auto_approve_tools"] is True
     assert store.document["ai_allow_query_execution"] is False
 
-    # 2) --migrate-from-pgtui cleanly imports a PGTUI v3 settings.json into v4 DataPug storage
     legacy_pgtui = tmp_path / "pgtui-home"
     legacy_pgtui.mkdir()
     (legacy_pgtui / "settings.json").write_bytes(raw)
@@ -237,7 +221,6 @@ def test_storage_v4_strict_schema_and_pgtui_import_never_auto_authorizes_dbt_hoo
     migrated_store = SettingsStore(target_home)
     assert migrated_store.document["version"] == 4
     assert migrated_store.document["ai_providers"][0]["name"] == "Team"
-    assert migrated_store.document["ai_dbt_hooks_authorized"] is False
 
 
 @run_async
@@ -254,15 +237,13 @@ async def test_5_section_ai_settings_and_setup_guide_routing(tmp_path):
             assert expected in ids
         app.pop_screen()
 
-        # Setup Guide "Review AI permissions" routes straight to ai_permissions!
         app.push_screen(SetupGuide(app))
         await pilot.pause()
         guide = app.screen
         assert isinstance(guide, SetupGuide)
         state = guide._ai_state()
-        assert "trusted host" in state.lower()
-        sess.set_ai_execution_mode("overlay")
-        assert "confined" in guide._ai_state().lower() or "overlay" in guide._ai_state().lower()
+        assert "auto-approve" in state.lower()
+        assert "auto-apply" in state.lower()
         guide.open_step_action("ai-permissions")
         await pilot.pause()
         assert isinstance(app.screen, SettingsScreen)
@@ -289,7 +270,6 @@ async def test_background_page_details_cancel_button_cancels_inflight_worker(tmp
     async with app.run_test(size=(150, 48)) as pilot:
         app.editor.load_text("SELECT 1 AS a")
         await choose_action(app, pilot, "page-details-toggle")
-        # Launch via the background helper path (e.g. from toolbar/background trigger)
         from datapug.tui.page_details import PageDetails
         app.query_one(PageDetails).generate_background(app._document_identity)
         await asyncio.wait_for(started.wait(), 3)
@@ -337,7 +317,7 @@ async def test_dreams_ai_explanation_records_utility_usage_in_workspace(parquet_
 
 
 @run_async
-async def test_dbt_disabled_workspace_exposes_no_project_file_tools(tmp_path):
+async def test_dbt_disabled_workspace_exposes_only_sql_and_db_tools(tmp_path):
     home = project(tmp_path)
     put(home, "models/secret_model.sql", "select 'hidden'\n")
     sess = Session(data_dir=tmp_path / "dbt-off")
@@ -345,10 +325,12 @@ async def test_dbt_disabled_workspace_exposes_no_project_file_tools(tmp_path):
     assert sess.dbt_enabled is False
 
     seen_tools: list[str] = []
+    seen_cmds: list[list[str]] = []
 
     async def inspect_tools(transport: ScriptedOmpTransport, frame: dict[str, Any]) -> None:
         pid = str(frame.get("id") or "")
         seen_tools.extend(t.get("name", "") for t in transport.host_tools)
+        seen_cmds.append(list(transport.cmd))
         await transport.emit_text("Native SQL only.")
         await transport.finish_turn(pid, status="completed", settled=True)
 
@@ -356,7 +338,11 @@ async def test_dbt_disabled_workspace_exposes_no_project_file_tools(tmp_path):
     app = DataPugApp(sess)
     async with app.run_test(size=(140, 48)) as pilot:
         await send_chat(app, pilot, "What tools are available?")
-        assert "stage_sql_page" in seen_tools
+        assert "edit_current_sql" in seen_tools
+        assert "inspect_schema" in seen_tools
         assert "list_files" not in seen_tools
         assert "read_file" not in seen_tools
         assert "run_dbt" not in seen_tools
+        # OMP command itself only allows ask and disables project context files
+        assert seen_cmds[0][seen_cmds[0].index("--tools") + 1] == "ask"
+        assert "--no-context-files" in seen_cmds[0]

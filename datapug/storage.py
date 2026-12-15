@@ -21,7 +21,7 @@ from uuid import UUID, uuid4
 
 from datapug.ai.client import AIConfig, EFFORT_LEVELS
 from datapug.credentials import CredentialError, CredentialVault
-from datapug.dbt_preferences import DbtPreferences, POST_AI_HOOKS
+from datapug.dbt_preferences import DbtPreferences
 from datapug.formatting import normalize_formatting_profiles
 from datapug.keybindings import completion_keymap, normalize_keybindings
 from datapug.repo_formatting import REPO_FORMATTER_MODE_KEYS
@@ -36,8 +36,17 @@ _DBT_PREFERENCE_FIELDS = {field.name for field in fields(DbtPreferences)}
 
 DEFAULT_QUERY_TIMEOUT = 30
 MAX_QUERY_TIMEOUT = 3600
-AI_EXECUTION_MODES = ("overlay", "sandbox", "trusted_host")
-DEFAULT_AI_EXECUTION_MODE = "trusted_host"
+DEFAULT_AI_NATIVE_TOOLS: tuple[str, ...] = (
+    "read", "edit", "write", "bash", "grep", "glob", "todo", "ask", "task",
+)
+DEFAULT_AI_HOST_TOOLS: tuple[str, ...] = (
+    "read_current_sql", "edit_current_sql", "create_sql_page",
+    "list_local_functions", "edit_function_draft", "save_local_function",
+    "inspect_schema", "refresh_schema", "validate_sql", "explain_query",
+    "test_query", "sample_table", "profile_table", "read_query_history",
+)
+DEFAULT_AI_ALLOWED_TOOLS: tuple[str, ...] = DEFAULT_AI_NATIVE_TOOLS + DEFAULT_AI_HOST_TOOLS
+_AI_ALLOWED_TOOL_SET: frozenset[str] = frozenset(DEFAULT_AI_ALLOWED_TOOLS)
 
 
 def validate_query_timeout(value: object) -> int:
@@ -203,22 +212,20 @@ def _settings(value: object) -> dict:
         "value_cache_enabled": True,
         "value_cache_limit": 1000,
         "formatting": {},
-        "ai_auto_accept": False,
+        "ai_auto_accept": True,
+        "ai_auto_approve_tools": True,
+        "ai_allowed_tools": list(DEFAULT_AI_ALLOWED_TOOLS),
+        "ai_restricted_folders": [],
         "ai_allow_sample_data": False,
         "ai_allow_schema_refreshes": True,
         "ai_test_queries": True,
         "ai_allow_query_execution": False,
-        "ai_dbt_hooks_authorized": False,
-        "ai_post_hooks": [],
         "ai_completion": False,
         "ai_auto_document_pages": False,
         "ai_providers": [],
         "ai_active_provider": "",
         "omp_bin": "",
         "ai_task_elapsed_seconds": 14_400,
-        "ai_sandbox_cpus": 4,
-        "ai_sandbox_memory_mb": 4096,
-        "ai_sandbox_command_timeout": 600,
     }
     if not isinstance(value, dict) or not value.keys() <= defaults.keys():
         raise ValueError("invalid settings fields")
@@ -241,31 +248,31 @@ def _settings(value: object) -> dict:
         raise ValueError("Choose a supported theme from Settings → Theme.")
     if type(document["ai_auto_accept"]) is not bool:
         raise ValueError("ai_auto_accept must be a boolean")
+    if type(document["ai_auto_approve_tools"]) is not bool:
+        raise ValueError("ai_auto_approve_tools must be a boolean")
     for field in ("ai_allow_sample_data", "ai_allow_schema_refreshes", "ai_test_queries",
-                  "ai_allow_query_execution", "ai_dbt_hooks_authorized", "ai_completion",
-                  "ai_auto_document_pages"):
+                  "ai_allow_query_execution", "ai_completion", "ai_auto_document_pages"):
         if type(document[field]) is not bool:
             raise ValueError(f"{field} must be a boolean")
+    allowed_tools = document["ai_allowed_tools"]
+    if (type(allowed_tools) not in (list, tuple)
+            or any(type(t) is not str or t not in _AI_ALLOWED_TOOL_SET for t in allowed_tools)
+            or len(set(allowed_tools)) != len(allowed_tools)):
+        raise ValueError("ai_allowed_tools must be a list of distinct valid AI tool names.")
+    document["ai_allowed_tools"] = list(allowed_tools)
+    restricted = document["ai_restricted_folders"]
+    if (type(restricted) not in (list, tuple) or len(restricted) > 64
+            or any(type(item) is not str or not item.strip() or len(item) > 512
+                   or any(ord(c) < 32 or ord(c) == 127 for c in item) for item in restricted)
+            or len(set(restricted)) != len(restricted)):
+        raise ValueError("ai_restricted_folders must be at most 64 distinct printable folder paths.")
+    document["ai_restricted_folders"] = list(restricted)
     _text(document["omp_bin"], "omp_bin")
     if len(document["omp_bin"]) > 4096 or any(ord(c) < 32 or ord(c) == 127 for c in document["omp_bin"]):
         raise ValueError("OMP binary path must be at most 4096 printable characters.")
     task_elapsed = document["ai_task_elapsed_seconds"]
     if type(task_elapsed) is not int or (task_elapsed != 0 and not 60 <= task_elapsed <= 86400):
         raise ValueError("AI task elapsed ceiling (seconds) must be 0 (unlimited) or an integer between 60 and 86400.")
-    for field, minimum, maximum, label in (
-        ("ai_sandbox_cpus", 1, 64, "AI sandbox CPUs"),
-        ("ai_sandbox_memory_mb", 256, 65536, "AI sandbox memory (MiB)"),
-        ("ai_sandbox_command_timeout", 5, 3600, "AI sandbox command timeout (seconds)"),
-    ):
-        val = document[field]
-        if type(val) is not int or not minimum <= val <= maximum:
-            raise ValueError(f"{label} must be an integer between {minimum} and {maximum}.")
-    hooks = document["ai_post_hooks"]
-    if (type(hooks) not in (list, tuple) or len(hooks) > len(POST_AI_HOOKS)
-            or any(type(hook) is not str or hook not in POST_AI_HOOKS for hook in hooks)
-            or len(set(hooks)) != len(hooks)):
-        raise ValueError(f"ai_post_hooks must be an ordered list of distinct commands from: {', '.join(POST_AI_HOOKS)}.")
-    document["ai_post_hooks"] = list(hooks)
     if type(document["value_cache_enabled"]) is not bool:
         raise ValueError("Cache column values must be a boolean.")
     if type(document["value_cache_limit"]) is not int or not 1 <= document["value_cache_limit"] <= 10_000:
@@ -794,57 +801,6 @@ def _cursor(value: object) -> None:
         raise ValueError("invalid workspace cursor")
 
 
-def _chat_messages(messages: object) -> None:
-    """Only complete exchanges may be replayed; loading never executes tools."""
-    if not isinstance(messages, list):
-        raise ValueError("chat messages must be a list")
-    next_role = "user"
-    pending: set[str] = set()
-    for message in messages:
-        if not isinstance(message, dict):
-            raise ValueError("invalid chat message")
-        role = message.get("role")
-        if role != next_role:
-            raise ValueError("incomplete chat exchange")
-        if role == "user":
-            _record(message, {"role", "content"}, "user message")
-            _text(message["content"], "user message")
-            next_role = "assistant"
-        elif role == "assistant":
-            calls = message.get("tool_calls")
-            if calls is None:
-                _record(message, {"role", "content"}, "assistant message")
-                _text(message["content"], "assistant message", nonempty=True)
-                next_role = "user"
-            else:
-                _record(message, {"role", "content", "tool_calls"}, "assistant tool message")
-                if message["content"] is not None:
-                    _text(message["content"], "assistant message")
-                if not isinstance(calls, list) or not calls:
-                    raise ValueError("invalid saved tool calls")
-                for call in calls:
-                    _record(call, {"id", "type", "function"}, "tool call")
-                    _text(call["id"], "tool call id", nonempty=True)
-                    if call["type"] != "function" or call["id"] in pending:
-                        raise ValueError("invalid saved tool call")
-                    function = _record(call["function"], {"name", "arguments"}, "tool function")
-                    _text(function["name"], "tool function name", nonempty=True)
-                    _text(function["arguments"], "tool arguments")
-                    pending.add(call["id"])
-                next_role = "tool"
-        else:
-            _record(message, {"role", "tool_call_id", "content"}, "tool result")
-            _text(message["tool_call_id"], "tool result id", nonempty=True)
-            _text(message["content"], "tool result")
-            if message["tool_call_id"] not in pending:
-                raise ValueError("unmatched saved tool result")
-            pending.remove(message["tool_call_id"])
-            if not pending:
-                next_role = "assistant"
-    if next_role != "user":
-        raise ValueError("incomplete saved conversation")
-
-
 def _function_draft(draft: object) -> None:
     if draft is None:
         return
@@ -1070,38 +1026,6 @@ def _workspace_document(value: object) -> dict:
                         or any(not isinstance(item, str) or not re.fullmatch(r"[0-9a-f]{64}", item) for item in trusted_fmt)
                         or len(trusted_fmt) != len(set(trusted_fmt))):
                     raise ValueError("invalid workspace trusted formatters")
-            if "ai_execution_mode" in workspace:
-                workspace_fields.add("ai_execution_mode")
-                if workspace["ai_execution_mode"] not in AI_EXECUTION_MODES:
-                    raise ValueError("invalid workspace AI execution mode")
-            if "ai_sandbox_network" in workspace:
-                workspace_fields.add("ai_sandbox_network")
-                if type(workspace["ai_sandbox_network"]) is not bool:
-                    raise ValueError("invalid workspace AI sandbox network setting")
-            if "ai_additional_roots" in workspace:
-                workspace_fields.add("ai_additional_roots")
-                roots = workspace["ai_additional_roots"]
-                if (not isinstance(roots, list) or len(roots) > 32
-                        or any(not isinstance(item, str) or not item.strip() or len(item) > 4096
-                               or any(ord(c) < 32 or ord(c) == 127 for c in item) for item in roots)
-                        or len(roots) != len(set(roots))):
-                    raise ValueError("invalid workspace AI additional file roots")
-            if "ai_isolated_target" in workspace:
-                workspace_fields.add("ai_isolated_target")
-                iso = workspace["ai_isolated_target"]
-                if not isinstance(iso, str) or len(iso) > 128 or any(ord(c) < 32 or ord(c) == 127 for c in iso):
-                    raise ValueError("invalid workspace AI isolated validation target")
-            if "ai_dbt_target_grants" in workspace:
-                workspace_fields.add("ai_dbt_target_grants")
-                grants = workspace["ai_dbt_target_grants"]
-                if not isinstance(grants, dict) or len(grants) > 64:
-                    raise ValueError("invalid workspace AI dbt target grants")
-                for tkey, cmds in grants.items():
-                    _text(tkey, "dbt target grant key", nonempty=True)
-                    if (not isinstance(cmds, list) or len(cmds) > len(POST_AI_HOOKS)
-                            or any(not isinstance(cmd, str) or cmd not in POST_AI_HOOKS for cmd in cmds)
-                            or len(set(cmds)) != len(cmds)):
-                        raise ValueError("invalid workspace AI dbt target grant commands")
         _record(workspace, workspace_fields, "source workspace")
         _text(workspace["dbt_project_dir"], "dbt project directory")
         _text(workspace["dbt_profiles_path"], "dbt profiles path")
@@ -1121,16 +1045,11 @@ def _workspace_document(value: object) -> dict:
     for key, chat in document["chats"].items():
         _text(key, "chat key", nonempty=True)
         chat_fields = {
-            "messages", "transcript", "input", "turns", "visible",
+            "transcript", "input", "turns", "visible",
             "target_key", "title", "status", "status_text", "unread", "selected", "closed",
         }
         if isinstance(chat, dict):
             chat.setdefault("closed", False)
-            if "review_digest" in chat:
-                chat_fields.add("review_digest")
-                _text(chat["review_digest"], "chat review digest")
-                if not re.fullmatch(r"[0-9a-f]{64}", chat["review_digest"]):
-                    raise ValueError("invalid saved chat review digest")
             for opt_text, limit in (("omp_session_id", 128), ("provider_override", 128), ("model_override", 256)):
                 if opt_text in chat:
                     chat_fields.add(opt_text)
@@ -1143,7 +1062,6 @@ def _workspace_document(value: object) -> dict:
                 if eff is not None and (not isinstance(eff, str) or eff not in EFFORT_LEVELS):
                     raise ValueError("invalid saved chat effort option")
         _record(chat, chat_fields, "chat")
-        _chat_messages(chat["messages"])
         for field in ("transcript", "input", "target_key", "title", "status_text"):
             _text(chat[field], f"chat {field}")
         if (type(chat["turns"]) is not int or chat["turns"] < 0

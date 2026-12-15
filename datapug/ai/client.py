@@ -6,6 +6,8 @@ import asyncio
 import json
 import math
 import re
+import ssl
+import threading
 from collections.abc import AsyncIterator, Callable
 from dataclasses import dataclass, field, fields, is_dataclass
 from typing import TypeGuard
@@ -240,9 +242,27 @@ class AIUsage:
 UsageCallback = Callable[[str, AIUsage | None], None]
 
 
+_SSL_LOCK = threading.Lock()
+_DEFAULT_SSL_CONTEXT: ssl.SSLContext | None = None
+
+
+def _default_ssl_context() -> ssl.SSLContext:
+    """Cache the default OS trust store once so httpx doesn't reload it per request."""
+    global _DEFAULT_SSL_CONTEXT
+    if _DEFAULT_SSL_CONTEXT is None:
+        with _SSL_LOCK:
+            if _DEFAULT_SSL_CONTEXT is None:
+                _DEFAULT_SSL_CONTEXT = ssl.create_default_context()
+    return _DEFAULT_SSL_CONTEXT
+
+
 def create_client(config: AIConfig) -> httpx.AsyncClient:
     """The injection point for offline transports; redirects never receive keys."""
-    return httpx.AsyncClient(timeout=config.timeout, follow_redirects=False)
+    return httpx.AsyncClient(
+        timeout=config.timeout,
+        follow_redirects=False,
+        verify=_default_ssl_context(),
+    )
 
 
 def _request_headers(config: AIConfig, accept: str) -> dict[str, str]:
@@ -374,17 +394,29 @@ async def _sse(response: httpx.Response, max_bytes: int) -> AsyncIterator[tuple[
         total += len(chunk)
         if total > max_bytes:
             raise AIError(f"The AI stream exceeded DataPug's response size limit ({max_bytes:,} bytes); no proposal is available.")
-        for byte in chunk:
+        pos = 0
+        end = len(chunk)
+        while pos < end:
             if skip_lf:
                 skip_lf = False
-                if byte == 10:
+                if chunk[pos] == 10:
+                    pos += 1
                     continue
-            if byte not in {10, 13}:
-                line.append(byte)
-                if len(line) + event_size > MAX_EVENT_BYTES:
+            lf = chunk.find(10, pos)
+            cr = chunk.find(13, pos)
+            if lf == -1 and cr == -1:
+                segment = chunk[pos:]
+                if len(line) + len(segment) + event_size > MAX_EVENT_BYTES:
                     raise AIError("An AI stream event exceeded DataPug's event size limit; no proposal is available.")
-                continue
-            skip_lf = byte == 13
+                line.extend(segment)
+                break
+            sep = lf if cr == -1 else (cr if lf == -1 else min(lf, cr))
+            segment = chunk[pos:sep]
+            if len(line) + len(segment) + event_size > MAX_EVENT_BYTES:
+                raise AIError("An AI stream event exceeded DataPug's event size limit; no proposal is available.")
+            line.extend(segment)
+            skip_lf = chunk[sep] == 13
+            pos = sep + 1
             try:
                 text = line.decode("utf-8")
             except UnicodeError:

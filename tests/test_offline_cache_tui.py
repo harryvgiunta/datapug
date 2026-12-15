@@ -13,7 +13,7 @@ from textual.widgets import Static, Tree
 
 from datapug.ai import sql_completion
 from datapug.ai.client import AIConfig
-from datapug.ai.tasks import TaskEnvelope, build_system_prompt
+from datapug.ai.tasks import TaskEnvelope, build_system_prompt, build_turn_context
 from tests.omp_test_support import broker_call
 from datapug.engine import close_source, execute_sql, refresh_source_schema
 from datapug.schema_cache import SchemaCacheStore
@@ -80,8 +80,13 @@ async def test_restart_restores_metadata_without_sql_or_provider_requests(d1_sou
         connected=session.source_connected(), metadata_cache_info=cache_info,
     )
     prompt_text = build_system_prompt(envelope)
-    assert cache_info in prompt_text
-    assert "connected=False" in prompt_text or "disconnected" in prompt_text.lower()
+    assert "disconnected" in prompt_text.lower()
+    turn_context = build_turn_context(envelope)
+    context_payload = json.loads(
+        turn_context.split("<datapug-context>\n", 1)[1].split("\n</datapug-context>", 1)[0]
+    )
+    assert context_payload["metadata_cache_info"] == cache_info
+    assert context_payload["connected"] is False
     schema = await broker_call(session, "inspect_schema", {})
     assert schema["metadata_cache_info"] == cache_info
     assert schema["connected"] is False

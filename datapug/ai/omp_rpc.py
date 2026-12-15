@@ -18,8 +18,10 @@ import shutil
 import signal
 import subprocess
 import sys
+import tempfile
+import threading
 from typing import Any, Protocol
-from uuid import uuid4
+from uuid import NAMESPACE_URL, UUID, uuid4, uuid5
 
 import yaml
 
@@ -29,6 +31,12 @@ from datapug.omp_bundle import OMP_VERSION, OMP_VERSION_TUPLE, OmpBundleError, i
 MIN_OMP_VERSION = (19, 0, 0)
 DEFAULT_MAX_FRAME_BYTES = 4_194_304
 DEFAULT_MAX_REASSEMBLED_BYTES = 268_435_456
+NATIVE_OMP_TOOLS: tuple[str, ...] = (
+    "read", "edit", "write", "bash", "grep", "glob", "todo", "ask", "task",
+)
+VALID_APPROVAL_MODES: frozenset[str] = frozenset({"yolo", "write", "always-ask-cached", "always-ask"})
+_RUNTIME_CHECK_LOCK = threading.Lock()
+_RUNTIME_CHECK_CACHE: dict[tuple[str, int, int, int, int, bool, str], OmpRuntimeInfo] = {}
 _VERSION_RE = re.compile(r"\b(?:omp/|omp\s+v?)(\d+)\.(\d+)\.(\d+)(?:[-+][^\s]+)?", re.IGNORECASE)
 _SENSITIVE_ENV_PREFIXES = (
     "PI_", "OMP_", "DATAPUG_", "ANTHROPIC_", "OPENAI_", "GEMINI_", "AZURE_OPENAI_",
@@ -219,6 +227,7 @@ def check_omp_runtime(
     download: bool = False,
     progress: Callable[[int], None] | None = None,
     timeout: float = 15.0,
+    force: bool = False,
 ) -> OmpRuntimeInfo:
     """Verify explicit OMP override or DataPug's pinned bundled/managed OMP; never contacts a model provider."""
     binary, managed, source, err = _resolve_omp_binary(
@@ -234,6 +243,17 @@ def check_omp_runtime(
             source=source,
             error=err or f"Managed OMP {OMP_VERSION} is unavailable. Run Check OMP runtime online or configure an override in Settings.",
         )
+    cache_key: tuple[str, int, int, int, int, bool, str] | None = None
+    try:
+        st = Path(binary).stat()
+        cache_key = (binary, st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, managed, source)
+    except OSError:
+        cache_key = None
+    if not force and cache_key is not None:
+        with _RUNTIME_CHECK_LOCK:
+            cached = _RUNTIME_CHECK_CACHE.get(cache_key)
+            if cached is not None:
+                return cached
     try:
         env = {k: v for k, v in os.environ.items() if not _is_sensitive_env(k)}
         env["NO_COLOR"] = "1"
@@ -277,7 +297,7 @@ def check_omp_runtime(
         compatible = parsed >= MIN_OMP_VERSION
         min_str = ".".join(map(str, MIN_OMP_VERSION))
         mismatch_error = f"OMP {version} is older than DataPug's required minimum ({min_str})."
-    return OmpRuntimeInfo(
+    result = OmpRuntimeInfo(
         available=True,
         path=binary,
         version=version,
@@ -287,6 +307,10 @@ def check_omp_runtime(
         source=source,
         error="" if compatible else mismatch_error,
     )
+    if cache_key is not None and result.available and result.compatible:
+        with _RUNTIME_CHECK_LOCK:
+            _RUNTIME_CHECK_CACHE[cache_key] = result
+    return result
 
 
 def _is_sensitive_env(name: str) -> bool:
@@ -305,6 +329,26 @@ def build_omp_env(agent_dir: Path) -> dict[str, str]:
     return env
 
 
+def _atomic_write_text(path: Path, text: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    data = text.encode("utf-8")
+    tmp_name: str | None = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="wb", dir=path.parent, prefix=f".{path.name}-", suffix=".tmp", delete=False,
+        ) as handle:
+            tmp_name = handle.name
+            handle.write(data)
+        os.replace(tmp_name, path)
+        tmp_name = None
+    finally:
+        if tmp_name is not None:
+            try:
+                Path(tmp_name).unlink(missing_ok=True)
+            except OSError:
+                pass
+
+
 def write_isolated_agent_config(
     agent_dir: Path,
     *,
@@ -314,15 +358,26 @@ def write_isolated_agent_config(
     provider_name: str = "datapug-proxy",
     max_tokens: int | None = None,
     context_window: int = 1_000_000,
-    reasoning: bool = False,
+    reasoning: bool = True,
     supports_usage: bool = False,
     available_models: tuple[str, ...] = (),
+    restricted_folders: tuple[str, ...] = (),
 ) -> None:
-    """Write isolated OMP models.yml and config.yml containing ZERO real credentials."""
+    """Write isolated OMP models.yml and config.yml containing ZERO real credentials.
+
+    Declares compat.thinkingFormat='openai' and supportsReasoningEffort=True so OMP
+    never blocks Turn 1 firing 6-14 live thinking_capability probe completions.
+    """
     agent_dir.mkdir(parents=True, exist_ok=True)
     model_ids = list(dict.fromkeys([model_id, *available_models]))
     model_entries = []
     for mid in model_ids:
+        compat: dict[str, Any] = {
+            "thinkingFormat": "openai",
+            "supportsReasoningEffort": True,
+        }
+        if supports_usage:
+            compat["supportsUsageInStreaming"] = True
         entry: dict[str, Any] = {
             "id": mid,
             "name": mid,
@@ -330,9 +385,8 @@ def write_isolated_agent_config(
             "input": ["text"],
             "contextWindow": int(context_window),
             "maxTokens": int(max_tokens) if max_tokens and max_tokens > 0 else 1_000_000,
+            "compat": compat,
         }
-        if supports_usage:
-            entry["compat"] = {"supportsUsageInStreaming": True}
         model_entries.append(entry)
     models_doc = {
         "providers": {
@@ -345,34 +399,49 @@ def write_isolated_agent_config(
             }
         }
     }
+    tools_cfg: dict[str, Any] = {"commands": False}
+    if restricted_folders:
+        tools_cfg["restrictedFolders"] = [str(f) for f in restricted_folders if str(f).strip()]
     config_doc = {
         "bash": {"direnv": "off"},
-        "tools": {"commands": False},
+        "tools": tools_cfg,
         "providers": {"cacheWarming": "off"},
         "memory": {"enabled": False},
         "advisor": {"enabled": False},
     }
-    (agent_dir / "models.yml").write_text(
-        yaml.safe_dump(models_doc, sort_keys=False), encoding="utf-8"
-    )
-    (agent_dir / "config.yml").write_text(
-        yaml.safe_dump(config_doc, sort_keys=False), encoding="utf-8"
-    )
+    _atomic_write_text(agent_dir / "models.yml", yaml.safe_dump(models_doc, sort_keys=False))
+    _atomic_write_text(agent_dir / "config.yml", yaml.safe_dump(config_doc, sort_keys=False))
+
+
+def canonical_omp_session_id(session_id: str) -> str:
+    """Return a canonical lowercase UUID required by OMP --session-id / open_session."""
+    raw = str(session_id or "").strip()
+    if not raw:
+        return ""
+    try:
+        return str(UUID(raw))
+    except ValueError:
+        return str(uuid5(NAMESPACE_URL, f"datapug:omp-session:{raw}"))
 
 
 def build_omp_command(
     binary: str,
     *,
-    scratch_cwd: Path,
+    cwd: Path,
     session_dir: Path,
     model_id: str,
     provider_name: str = "datapug-proxy",
+    append_system_prompt: str = "",
     system_prompt: str = "",
     session_id: str = "",
+    resume: bool = False,
     thinking: str = "",
-    allow_ask: bool = True,
+    allowed_tools: tuple[str, ...] = (),
+    approval_mode: str = "yolo",
+    load_context_files: bool = False,
 ) -> list[str]:
-    """Build strictly isolated omp --mode rpc-ui argv (built-in task/bash/fs disabled)."""
+    """Build isolated omp --mode rpc-ui argv with explicit native tool allowlist & approval mode."""
+    mode = approval_mode if approval_mode in VALID_APPROVAL_MODES else "yolo"
     cmd = [
         binary,
         "--mode", "rpc-ui",
@@ -380,21 +449,30 @@ def build_omp_command(
         "--no-extensions",
         "--no-skills",
         "--no-rules",
-        "--no-context-files",
         "--no-lsp",
         "--no-pty",
         "--no-title",
         "--offline",
-        "--cwd", str(scratch_cwd.resolve()),
+        "--cwd", str(cwd.resolve()),
         "--session-dir", str(session_dir.resolve()),
         "--model", f"{provider_name}/{model_id}",
+        "--approval-mode", mode,
     ]
-    if allow_ask:
-        cmd.extend(["--tools", "ask"])
-    if system_prompt:
+    if not load_context_files:
+        cmd.append("--no-context-files")
+    if allowed_tools:
+        filtered = [t for t in allowed_tools if t in NATIVE_OMP_TOOLS]
+        if filtered:
+            cmd.extend(["--tools", ",".join(filtered)])
+    if append_system_prompt:
+        cmd.extend(["--append-system-prompt", append_system_prompt])
+    elif system_prompt:
         cmd.extend(["--system-prompt", system_prompt])
-    if session_id:
-        cmd.extend(["--session-id", session_id])
+    canonical_sid = canonical_omp_session_id(session_id) if session_id else ""
+    if resume and canonical_sid:
+        cmd.extend(["--resume", canonical_sid])
+    elif canonical_sid:
+        cmd.extend(["--session-id", canonical_sid])
     if thinking:
         cmd.extend(["--thinking", thinking])
     return cmd
@@ -837,7 +915,7 @@ class OmpRpcClient:
         if session_dir:
             params["sessionDir"] = session_dir
         if session_id:
-            params["sessionId"] = session_id
+            params["sessionId"] = canonical_omp_session_id(session_id)
         if provider and model_id:
             params["provider"] = provider
             params["modelId"] = model_id

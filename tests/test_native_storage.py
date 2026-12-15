@@ -294,27 +294,26 @@ def test_auto_complete_settings_default_and_round_trip(tmp_path):
         assert path.read_bytes() == saved
 
 
-def test_post_hooks_restore_order_without_rewriting_minimal_settings(tmp_path):
+def test_allowed_tools_and_restricted_folders_persist_without_rewriting_minimal_settings(tmp_path):
     from datapug.tui.session import Session
 
     path = tmp_path / "settings.json"
     original = b'{"version":4,"ai_providers":[],"ai_test_queries":true}'
     path.write_bytes(original)
     session = Session(data_dir=tmp_path)
-    assert session.ai_post_hooks == () and path.read_bytes() == original
-    hooks = ["test", "list", "compile"]
-    session.update_settings(ai_post_hooks=hooks)
-    hooks.reverse()
+    assert session.ai_auto_approve_tools is True and session.ai_auto_accept is True
+    assert session.ai_restricted_folders == () and path.read_bytes() == original
+    session.update_settings(ai_allowed_tools=["read", "edit", "inspect_schema"], ai_restricted_folders=["secrets/"])
     saved = path.read_bytes()
-    assert json.loads(saved)["ai_post_hooks"] == ["test", "list", "compile"]
-    assert session.ai_post_hooks == Session(data_dir=tmp_path).ai_post_hooks == ("test", "list", "compile")
-    for invalid in (None, False, "list", {"test"}, {"compile": True}, ["run", "run"], ["build --full-refresh"],
-                    ["run; echo hello"], ["seed"], ["COMPILE"], [1], [["run"]]):
-        with pytest.raises(ValueError, match="ai_post_hooks"):
-            session.update_settings(ai_post_hooks=invalid)
-        assert path.read_bytes() == saved and session.ai_post_hooks == ("test", "list", "compile")
-    session.update_settings(ai_post_hooks=())
-    assert Session(data_dir=tmp_path).ai_post_hooks == ()
+    assert json.loads(saved)["ai_allowed_tools"] == ["read", "edit", "inspect_schema"]
+    assert json.loads(saved)["ai_restricted_folders"] == ["secrets/"]
+    restored = Session(data_dir=tmp_path)
+    assert restored.ai_allowed_tools == ("read", "edit", "inspect_schema")
+    assert restored.ai_restricted_folders == ("secrets/",)
+    for invalid in (None, False, "read", ["nonexistent_tool"], ["read", "read"]):
+        with pytest.raises(ValueError, match="ai_allowed_tools"):
+            session.update_settings(ai_allowed_tools=invalid)
+        assert path.read_bytes() == saved
 
 
 def test_formatting_profiles_accept_minimal_settings_and_reject_invalid_or_stale_saves(tmp_path):
@@ -410,8 +409,7 @@ def workspace(store):
         "ms": 1.25, "doc": "SELECT * FROM data", "target": "parquet:local",
     }]
     document["chats"] = {"chat1": {
-        "messages": [{"role": "user", "content": "Show data"}, {"role": "assistant", "content": "SELECT * FROM data"}],
-        "transcript": "SQL discussion", "input": "", "turns": 1, "visible": True,
+        "transcript": "SQL discussion", "input": "", "turns": 1, "visible": True, "closed": False,
         "target_key": "parquet:local", "title": "Data", "status": "idle", "status_text": "",
         "unread": False, "selected": True,
     }}
@@ -449,11 +447,11 @@ def test_non_native_dialect_metadata_rejected(tmp_path, location):
     assert not store.path.exists()
 
 
-def test_incomplete_chat_exchange_never_persists(tmp_path):
+def test_retired_chat_messages_field_is_rejected(tmp_path):
     store = WorkspaceStore(tmp_path)
     document = workspace(store)
-    document["chats"]["chat1"]["messages"].pop()
-    with pytest.raises(ValueError, match="incomplete saved conversation"):
+    document["chats"]["chat1"]["messages"] = [{"role": "user", "content": "old"}]
+    with pytest.raises(ValueError, match="chat"):
         store.save(document)
     assert not store.path.exists()
 
@@ -496,18 +494,10 @@ def test_vault_cleanup_failure_does_not_undo_committed_metadata(tmp_path, monkey
     assert "unused credential could not be removed" in store.credential_warning
 
 
-def test_complete_tool_exchange_roundtrips_without_execution(tmp_path):
+def test_omp_session_id_roundtrips_without_execution(tmp_path):
     store = WorkspaceStore(tmp_path)
     document = workspace(store)
-    document["chats"]["chat1"]["messages"] = [
-        {"role": "user", "content": "Check SQL"},
-        {"role": "assistant", "content": None, "tool_calls": [{
-            "id": "call1", "type": "function",
-            "function": {"name": "validate_sql", "arguments": '{"sql":"SELECT 1"}'},
-        }]},
-        {"role": "tool", "tool_call_id": "call1", "content": "Lexically valid"},
-        {"role": "assistant", "content": "Ready"},
-    ]
+    document["chats"]["chat1"]["omp_session_id"] = "11111111-2222-3333-4444-555555555555"
     store.save(document)
     assert WorkspaceStore(tmp_path).document == document
 

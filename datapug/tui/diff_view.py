@@ -2,7 +2,7 @@
 
 One GitHub-style diff surface powers all three modes without overlapping diff
 layers:
-  - AI_REVIEW: refs/ide/ai-base -> working tree (strict read-only lock)
+  - AI_REVIEW: refs/ide/ai-base -> working tree (unlocked single-step review)
   - GIT_DIFF: HEAD -> working tree (editable + optional Revert Git Hunk)
   - BRANCH_COMPARE: <base>...<target> or <base>..<target> (read-only PR audit)
 """
@@ -23,7 +23,6 @@ from textual.message import Message
 from textual.screen import ModalScreen
 from textual.widgets import Button, Checkbox, DataTable, Input, Select, Static, TabbedContent, TabPane
 
-from datapug.ai.overlay import OverlayError, PublicationJournal, RollbackReport
 from datapug.dbt import DbtError
 from datapug.dbt_files import DbtFiles, file_revision
 from datapug.dbt_index import DbtIndex
@@ -41,6 +40,7 @@ from datapug.lineage_diff import (
     analyze_lineage_diff,
 )
 from datapug.shadow_git import (
+    AITurnRecord,
     DiffHunk,
     ExternalEditConflict,
     FileDiff,
@@ -53,7 +53,7 @@ from datapug.shadow_git import (
 from datapug.yaml_review import EntryKey
 
 from .dbt import DbtDialog
-from .pending_edits import ReviewButton
+from .review_controls import ReviewButton
 
 if TYPE_CHECKING:
     from .app import DataPugApp
@@ -81,7 +81,7 @@ def render_file_diff_text(
     }
     badge = f"[{file_diff.status.upper()}]"
     if mode == DiffMode.AI_REVIEW:
-        out.append("ON DISK · REVIEW LOCK  ", style="bold yellow")
+        out.append("ON DISK · AI REVIEW  ", style="bold yellow")
     out.append(badge + " ", style=status_styles.get(file_diff.status, "bold"))
     if file_diff.status == "renamed" and file_diff.old_path != file_diff.path:
         out.append(f"{file_diff.old_path} → {file_diff.path}", style="bold")
@@ -230,6 +230,13 @@ class _ReviewAction:
 
 
 class _DiffButton(ReviewButton[_Comparison]):
+    def _matches_patch(self, pressed: _Comparison, current: _Comparison | None) -> bool:
+        if pressed is current:
+            return True
+        if current is None or not self.id:
+            return False
+        return _ReviewAction(self.id.removeprefix("diff-"), pressed).matches(current)
+
     def press(self) -> Self:
         if self.id and self.patch is not None and self.is_on_screen and not self.disabled:
             action = _ReviewAction(self.id.removeprefix("diff-"), self.patch)
@@ -343,7 +350,7 @@ class UnifiedDiffBar(Vertical):
             yield _DiffButton("Keep & Stage", id="diff-accept-stage-all", variant="success", compact=True,
                               tooltip="Resolve every on-disk review and stage all kept files in Git")
             yield _DiffButton("Revert", id="diff-revert-all", variant="error", compact=True,
-                              tooltip="Restore every locked file to its pre-AI baseline, deleting additions")
+                              tooltip="Restore every reviewed file to its pre-AI baseline, deleting additions")
             yield Button("Back", id="diff-bulk-back", compact=True)
         yield Static("", id="diff-external-warning", markup=False)
 
@@ -388,8 +395,14 @@ class UnifiedDiffBar(Vertical):
             return
         self._last_state = state_key
         if comparison != self.comparison:
+            previous = self.comparison
             self.comparison = comparison
-            self.close_group()
+            if not (
+                previous is not None
+                and comparison is not None
+                and _ReviewAction("revert-all", previous).matches(comparison)
+            ):
+                self.close_group()
             for button in (self._diff_buttons or self.query(_DiffButton)):
                 button.patch = comparison
         self.display = want_display
@@ -401,7 +414,7 @@ class UnifiedDiffBar(Vertical):
         self.set_class(is_ai, "mode-ai")
         self.set_class(mode == DiffMode.GIT_DIFF, "mode-git")
         self.set_class(mode == DiffMode.BRANCH_COMPARE, "mode-branch")
-        badge = "ON DISK · REVIEW LOCK · Before AI → working tree" if is_ai else comparison.badge
+        badge = "ON DISK · AI REVIEW · Before AI → working tree" if is_ai else comparison.badge
         (w["mode_badge"] if w else self.query_one("#diff-mode-badge", Static)).update(badge)
         hunks = file_diff.hunks if file_diff else ()
         has_hunks = bool(hunks)
@@ -835,7 +848,7 @@ class RevertReviewScreen(DbtDialog):
             else:
                 effect = f"Discard edit {shown.hunk + 1} on disk and restore its pre-AI text?"
         with Vertical(classes="dbt-dialog"):
-            yield Static("ON DISK · REVIEW LOCK", id="dbt-message")
+            yield Static("ON DISK · AI REVIEW", id="dbt-message")
             yield Static(effect)
             with VerticalScroll():
                 yield Static("\n".join(paths), id="revert-paths", markup=False)
@@ -910,7 +923,7 @@ class OrphanedReviewScreen(ModalScreen[str]):
         if len(self._orphan.paths) > 15:
             paths += f"\n  … and {len(self._orphan.paths) - 15} more"
         body = (
-            "ON DISK · REVIEW LOCK\nResume compares the pre-AI baseline with the working tree. "
+            "ON DISK · AI REVIEW\nResume compares the pre-AI baseline with the working tree. "
             "Discarding the baseline keeps the written files and ends review without staging.\n\n"
             f"Files under review ({len(self._orphan.paths)}):\n{paths}"
         )
@@ -1111,7 +1124,7 @@ class LineageDiffPopup(Vertical, can_focus=True):
         if impact and impact.status == NodeDiffStatus.UNCHANGED and impact.file_diff:
             title_text = f"File diff · {impact.path}"
         self.query_one("#lineage-diff-title", Static).update(title_text)
-        mode_text = ("ON DISK · REVIEW LOCK · Before AI → working tree" if report.mode == DiffMode.AI_REVIEW
+        mode_text = ("ON DISK · AI REVIEW · Before AI → working tree" if report.mode == DiffMode.AI_REVIEW
                      else f"{report.mode.value}: {report.label}")
         self.query_one("#lineage-diff-mode", Static).update(mode_text)
 
@@ -1276,8 +1289,6 @@ class DiffController:
         self._init_git_tokens: dict[str, tuple[str, str]] = {}
         self._init_git_seq: int = 0
         self.impact_report: LineageImpactReport | None = None
-        self._journals: dict[str, PublicationJournal] = {}
-        self._journal_dir = Path(self.ide.session._memory.path.parent) / "journals"
 
     def _cache_dir(self) -> Path:
         return Path(self.ide.session._memory.path.parent) / "cache"
@@ -1473,80 +1484,109 @@ class DiffController:
         except Exception:
             return {}
 
-    def active_journal(self, home: str) -> PublicationJournal | None:
-        key = str(Path(home).expanduser().resolve())
-        return self._journals.get(key)
-
-    def rollback_last_ai_journal(self, home: str) -> RollbackReport:
-        """Restore files from the most recent verified PublicationJournal without clobbering later user edits."""
-        key = str(Path(home).expanduser().resolve())
-        journal = self._journals.get(key)
-        if journal is None:
-            raise DbtError("No atomic AI publication journal is available for this project.")
-        report = journal.rollback()
-        if report.complete:
-            self._journals.pop(key, None)
-        return report
-
-    def capture_before_ai(self, home: str, paths: list[str] | tuple[str, ...], *, prompt: str = "") -> None:
-        if not paths:
-            return
+    def begin_omp_turn(self, home: str) -> str | None:
+        """Snapshot the workspace working tree into ShadowGit before an OMP turn starts."""
+        if not home:
+            return None
         if self.is_git_init_busy(home):
-            raise DbtError("Git initialization is in progress for this project; wait for it to finish before applying AI edits.")
-        resolved = Path(home).expanduser().resolve()
-        try:
-            journal = PublicationJournal.capture(
-                resolved,
-                paths,
-                journal_dir=self._journal_dir,
-                prompt=prompt,
-            )
-        except (OverlayError, OSError) as exc:
-            raise DbtError(
-                f"Could not create atomic pre-write rollback journal; no project files were changed ({exc})."
-            ) from None
-        self._journals[str(resolved)] = journal
+            raise DbtError("Git initialization is in progress for this project; wait for it to finish before running AI.")
         mgr = self.manager_for(home)
         if mgr is None:
             if self._git_missing_error and not self._notified_missing_git:
                 self._notified_missing_git = True
                 msg = (
-                    "Git is not installed or not on PATH — atomic pre-write rollback journal is active "
-                    "for AI edits. Install Git to enable inline diffs, Lineage tracking, and Branch Compare."
+                    "Git is not installed or not on PATH — install Git to enable "
+                    "ShadowGit AI turn history, inline diffs, Lineage tracking, and Branch Compare."
                 )
                 self.ide._set_status(msg)
-                self.ide.notify(msg, title="Git Not Found · Rollback Journal Active", severity="warning", timeout=8)
-            return
+                self.ide.notify(msg, title="Git Not Found", severity="warning", timeout=8)
+            return None
         try:
-            mgr.begin_ai_turn(paths, prompt=prompt)
+            return mgr.begin_omp_turn()
         except ShadowGitError as exc:
-            self.ide._set_status(f"ShadowGit baseline unavailable ({exc}); atomic pre-write rollback journal is active.")
+            self.ide._set_status(f"ShadowGit baseline unavailable ({exc}).")
+            return None
 
-    def finish_ai_write(self, home: str, paths: list[str] | tuple[str, ...]) -> None:
-        if not paths or self.is_git_init_busy(home):
-            return
-        resolved_key = str(Path(home).expanduser().resolve())
-        journal = self._journals.get(resolved_key)
-        if journal is not None:
-            try:
-                journal.record_post_write(paths)
-            except (OverlayError, OSError):
-                pass
+    def finish_omp_turn(
+        self,
+        home: str,
+        before_commit: str | None,
+        *,
+        turn_id: str,
+        chat_id: str,
+        chat_title: str,
+        turn_number: int,
+        prompt: str,
+        auto_apply: bool,
+    ) -> AITurnRecord | None:
+        """Record an OMP turn in ShadowGit turn history and refresh editor/diff/lineage views."""
+        if not home or not before_commit or self.is_git_init_busy(home):
+            return None
         mgr = self.manager_for(home)
         if mgr is None:
-            return
+            return None
         try:
-            mgr.finish_ai_turn(paths)
+            record, _ = mgr.finish_omp_turn(
+                before_commit,
+                turn_id=turn_id,
+                chat_id=chat_id,
+                chat_title=chat_title,
+                turn_number=turn_number,
+                prompt=prompt,
+                auto_apply=auto_apply,
+            )
         except ShadowGitError as exc:
-            self.ide._set_status(f"ShadowGit update unavailable ({exc}); atomic rollback journal recorded post-write state.")
+            self.ide._set_status(f"ShadowGit turn recording unavailable ({exc}).")
             self.sync_editor()
-            return
+            return None
+        if record is None:
+            return None
         self._git_diff_dismissed.discard(str(mgr.workspace))
         self._cancel_draft_timer()
         self._last_synced_draft = None
+        self.invalidate_head_cache(home)
+        self._reload_paths_into_editor(home, record.paths)
         self.sync_editor()
         if self.refresh_lineage_impact(refresh_diffs=False) is None:
             self._notify_badges()
+        return record
+
+    def diff_omp_turn(self, home: str, turn_id: str) -> list[FileDiff]:
+        """Return ShadowGit FileDiffs for a recorded AI turn."""
+        mgr = self.manager_for(home)
+        if mgr is None:
+            return []
+        try:
+            return mgr.diff_turn(turn_id)
+        except ShadowGitError as exc:
+            self.ide._set_status(str(exc))
+            return []
+
+    def revert_omp_turn(self, home: str, turn_id: str) -> bool:
+        """Restore all files touched by a recorded AI turn back to its pre-turn ShadowGit snapshot."""
+        mgr = self.manager_for(home)
+        if mgr is None:
+            self.ide._set_status("ShadowGit is unavailable for this project.")
+            return False
+        turn = mgr.shadow.get_turn(turn_id)
+        if turn is None:
+            self.ide._set_status("AI turn snapshot not found.")
+            return False
+        try:
+            self._protect_drafts(home, frozenset(turn.paths), ai=True)
+            tr = mgr.revert_turn(turn_id)
+        except (ShadowGitError, DbtError) as exc:
+            self.ide._set_status(str(exc))
+            return False
+        self._reload_paths_into_editor(home, tr.reloaded_paths)
+        self._cancel_draft_timer()
+        self._last_synced_draft = None
+        self.invalidate_head_cache(home)
+        self.refresh_lineage_impact(refresh_diffs=True)
+        self.sync_editor()
+        self._notify_badges()
+        self.ide._set_status(tr.message)
+        return True
 
     def check_orphaned_on_open(self, home: str) -> None:
         if not home or self.ide._closing:
@@ -1646,10 +1686,8 @@ class DiffController:
         fdiff = mgr.file_diff(path)
         locked_reason = mgr.lock_reason(path)
         editor.set_diff_lock(locked_reason.replace("Accept or Revert", "Keep or Revert"))
-        if editor.pending_patch is not None or bar.has_class("mode-branch"):
-            ide.pending_edits.sync(refresh_diff=False)
 
-        show_overlay = editor.pending_patch is None and (
+        show_overlay = (
             (mgr.mode == DiffMode.AI_REVIEW and fdiff is not None)
             or mgr.mode == DiffMode.BRANCH_COMPARE
             or (mgr.mode == DiffMode.GIT_DIFF and self._git_diff_active(mgr) and fdiff is not None)
@@ -1958,8 +1996,7 @@ class DiffController:
             self._impact_busy = False
 
     def _protect_drafts(self, home: str, paths: frozenset[str], *, ai: bool) -> None:
-        """A confirmed disk revert is not consent to overwrite a newer Page."""
-        journal = self.active_journal(home) if ai else None
+        """A confirmed disk revert is not consent to overwrite a newer unsaved Page."""
         for _, link, draft in self.ide._dbt_page_drafts(home, all_sources=True):
             path = link["path"]
             if path not in paths or not draft.dirty:
@@ -1969,12 +2006,8 @@ class DiffController:
                 manager = self.cached_manager()
                 if manager and (deleted := manager.file_diff(path)) and deleted.status == "deleted":
                     continue
-            # A just-published editor may still have its pre-write Page revision.
-            if journal and not draft.edited_preview:
-                record = journal.record["entries"].get(path)
-                if record and record.get("after_sha256") == file_revision(draft.authored):
-                    continue
-                # TextArea can normalize CRLF at load time.
+            # TextArea can normalize CRLF at load time when disk matches authored bytes.
+            if not draft.edited_preview:
                 disk = DbtFiles(home).read(path, missing=True)
                 if disk.revision and disk.text.replace("\r\n", "\n") == draft.authored.replace("\r\n", "\n"):
                     continue
@@ -2067,7 +2100,8 @@ class DiffController:
             bar = self.ide.screen_stack[0].query_one(UnifiedDiffBar)
             if (not bar.display or self.ide.editor.pending_patch is not None
                     or (confirmation is None and (self.ide._modal_open() or not bar.is_on_screen
-                                                   or bar.comparison is not action.comparison))
+                                                   or bar.comparison is None
+                                                   or not action.matches(bar.comparison)))
                     or not action.matches(self._comparison(mgr, path))):
                 self.ide._set_status("Review changed. Check the current comparison before continuing.")
                 return
@@ -2088,9 +2122,9 @@ class DiffController:
                 self._apply_editor_overlay(mgr, path)
                 return
             if action in {"accept-all", "accept-stage-all", "revert-all", "accept-hunk", "accept-stage", "revert-hunk", "follow-up"}:
-                if mgr.mode != DiffMode.AI_REVIEW or not fdiff:
-                    return
                 bulk = action in {"accept-all", "accept-stage-all", "revert-all"}
+                if mgr.mode != DiffMode.AI_REVIEW or (not bulk and not fdiff):
+                    return
                 paths = mgr.locked_ai_paths() if bulk else frozenset((path,))
                 if bulk and paths != frozenset(mgr.shadow.tracked_ai_paths()):
                     raise ShadowGitError("The files under review changed. Review the current scope first.")

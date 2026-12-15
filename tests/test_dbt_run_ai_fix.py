@@ -5,10 +5,11 @@ import asyncio
 from functools import wraps
 from typing import Any
 
-from datapug import credentials, dbt_run
+from datapug import credentials
 from datapug.credentials import CredentialError
 from datapug.dbt_files import file_revision
 from datapug.dbt_run_status import RunFailureItem, RunFixRequest
+from datapug.diff_state import DiffMode
 from datapug.tui.app import DataPugApp
 from datapug.tui.session import Session
 from tests.omp_test_support import (
@@ -31,7 +32,7 @@ def run_async(fn):
 
 
 @run_async
-async def test_fix_dbt_run_inspects_upstream_model_and_stages_root_cause_fix(tmp_path, sqlite_project):
+async def test_fix_dbt_run_inspects_upstream_model_and_records_root_cause_fix(tmp_path, sqlite_project):
     model_path = "models/stg_orders.sql"
     test_path = "tests/assert_positive_amount.sql"
     put(sqlite_project, model_path, "select 1 as order_id, -10 as amount\n")
@@ -43,12 +44,10 @@ async def test_fix_dbt_run_inspects_upstream_model_and_stages_root_cause_fix(tmp
         pid = str(frame.get("id") or "")
         seen_prompts.append(str(frame.get("message") or ""))
         # Agent inspects both test and upstream model, fixes upstream model while keeping test intact!
-        await transport.call_host_tool("read_file", {"path": test_path})
-        await transport.call_host_tool("read_file", {"path": model_path})
-        await transport.call_host_tool(
-            "edit_file",
-            {"path": model_path, "old_text": "-10 as amount", "new_text": "abs(-10) as amount"},
-        )
+        await transport.emit_native_tool("read", {"path": test_path})
+        await transport.emit_native_tool("read", {"path": model_path})
+        (sqlite_project / model_path).write_text("select 1 as order_id, abs(-10) as amount\n", encoding="utf-8")
+        await transport.emit_native_tool("edit", {"path": model_path})
         await transport.emit_text("Fixed upstream sign bug in stg_orders.sql; preserved the data test.")
         await transport.finish_turn(pid, status="completed", settled=True)
 
@@ -80,13 +79,14 @@ async def test_fix_dbt_run_inspects_upstream_model_and_stages_root_cause_fix(tmp
         app._fix_dbt_run(req)
         await finish_chat(app, pilot)
         chat = app.ai_panel.chat
-        assert chat is not None and chat.proposal is not None
-        assert [d.path for d in chat.proposal.dbt_drafts] == [model_path]
-        assert "abs(-10)" in chat.proposal.dbt_drafts[0].text
-        # Host files untouched before Apply
-        assert "-10 as amount" in (sqlite_project / model_path).read_text()
-        assert await pilot.click("#ai-apply")
-        await finish_chat(app, pilot)
+        assert chat is not None and chat.last_turn_paths == (model_path,)
+        assert "abs(-10) as amount" in (sqlite_project / model_path).read_text()
+        # Pending review lets user Keep or Revert cleanly; data test untouched!
+        mgr = app.diff_controller.active_manager()
+        assert mgr is not None and mgr.mode == DiffMode.AI_REVIEW and mgr.locked_ai_paths() == {model_path}
+        assert await pilot.click("#ai-keep-turn")
+        await pilot.pause(0.2)
+        assert mgr.mode == DiffMode.GIT_DIFF
         assert "abs(-10) as amount" in (sqlite_project / model_path).read_text()
         # Data test was preserved untouched!
         assert (sqlite_project / test_path).read_text() == "select * from {{ ref('stg_orders') }} where amount < 0\n"
@@ -98,16 +98,15 @@ async def test_fix_dbt_run_preserves_failing_test_when_root_cause_is_bad_data(tm
     original_test = "select * from {{ ref('orders') }} where id is null\n"
     put(sqlite_project, test_path, original_test)
 
+    async def inspect_only(transport: ScriptedOmpTransport, frame: dict[str, Any]) -> None:
+        pid = str(frame.get("id") or "")
+        await transport.emit_native_tool("read", {"path": test_path})
+        await transport.emit_text("The test correctly exposed NULL ids in source data. Assertion preserved unchanged.")
+        await transport.finish_turn(pid, status="completed", settled=True)
+
     sess = Session(data_dir=tmp_path / "bad-data", dbt_root=sqlite_project)
     sess.update_settings(ai=DEFAULT_TEST_AI, remember_ai_key=False)
-    install_omp(
-        sess,
-        script_steps(
-            [("read_file", {"path": test_path})],
-            reply="The test correctly exposed NULL ids in source data. Assertion preserved unchanged.",
-        ),
-        config=None,
-    )
+    install_omp(sess, inspect_only, config=None)
     app = DataPugApp(sess)
     async with app.run_test(size=(145, 55)) as pilot:
         await settle(app, pilot)
@@ -125,7 +124,7 @@ async def test_fix_dbt_run_preserves_failing_test_when_root_cause_is_bad_data(tm
         await finish_chat(app, pilot)
         chat = app.ai_panel.chat
         assert chat is not None
-        assert chat.proposal is None  # Did not weaken or delete the test!
+        assert not chat.last_turn_paths  # Did not weaken or delete the test!
         assert (sqlite_project / test_path).read_text() == original_test
 
 

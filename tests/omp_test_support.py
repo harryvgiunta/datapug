@@ -12,8 +12,6 @@ from typing import Any
 
 from datapug.ai.client import AIConfig
 from datapug.ai.host_tools import HostToolBroker
-from datapug.ai.overlay import WorkspaceOverlay
-from datapug.ai.sandbox import SandboxRunner
 from datapug.dbt_run import find_dbt_runtime
 from datapug.tui.session import Session
 
@@ -25,9 +23,10 @@ class ScriptedOmpTransport:
 
     Turn handlers receive ``(transport, prompt_frame)`` and can call:
       - ``await transport.emit_text("...")``
-      - ``result = await transport.call_host_tool("schema", {...})``
+      - ``await transport.emit_native_tool("edit", {"path": "models/a.sql"})``
+      - ``result = await transport.call_host_tool("inspect_schema", {...})``
       - ``reply = await transport.ask_ui("select", title=..., message=..., options=[...], approval=True)``
-      - ``await transport.finish_turn(prompt_id, status="completed", settled=True, usage={...})``
+      - ``await transport.finish_turn(prompt_id, status="completed", settled=True)``
     """
 
     def __init__(
@@ -74,7 +73,7 @@ class ScriptedOmpTransport:
         elif ft == "set_host_tools":
             self.host_tools = list(frame.get("tools") or [])
             await self.push({"id": fid, "type": "response", "command": ft, "success": True, "data": {}})
-        elif ft in {"set_event_filter", "set_thinking_level", "set_model", "new_session"}:
+        elif ft in {"set_event_filter", "set_thinking_level", "set_model", "new_session", "open_session"}:
             await self.push({"id": fid, "type": "response", "command": ft, "success": True, "data": {}})
         elif ft == "get_available_thinking_levels":
             await self.push({
@@ -131,6 +130,30 @@ class ScriptedOmpTransport:
             "type": "message_update",
             "messageId": message_id,
             "assistantMessageEvent": {"type": "text_delta", "delta": text},
+        })
+
+    async def emit_native_tool(
+        self,
+        tool_name: str,
+        args: dict[str, Any] | None = None,
+        *,
+        is_error: bool = False,
+    ) -> None:
+        """Emit OMP native tool_execution_start/end events for activity & live refresh testing."""
+        self._call_seq += 1
+        call_id = f"ntc-{self._call_seq}"
+        await self.push({
+            "type": "tool_execution_start",
+            "toolCallId": call_id,
+            "toolName": tool_name,
+            "args": args or {},
+        })
+        await self.push({
+            "type": "tool_execution_end",
+            "toolCallId": call_id,
+            "toolName": tool_name,
+            "args": args or {},
+            "isError": is_error,
         })
 
     async def emit_usage(self, prompt_tokens: int = 0, completion_tokens: int = 0, total_tokens: int | None = None) -> None:
@@ -256,31 +279,30 @@ async def broker_call(
     arguments: dict[str, Any] | None = None,
     *,
     source_id: str | None = None,
-    dbt_home: str | Path | None = None,
-    live_drafts: dict[str, str] | None = None,
-    execution_mode: str = "overlay",
-    dbt_executor: Callable[[str, str, str], Awaitable[dict[str, Any]]] | None = None,
-    save_function_cb: Callable[..., dict[str, Any]] | None = None,
+    allowed_tools: frozenset[str] | None = None,
+    read_current_sql_cb: Callable[[], dict[str, Any]] | None = None,
+    edit_current_sql_cb: Callable[[str, str], Awaitable[dict[str, Any]]] | None = None,
+    create_sql_page_cb: Callable[[str, str, str], Awaitable[dict[str, Any]]] | None = None,
+    edit_function_draft_cb: Callable[..., Awaitable[dict[str, Any]]] | None = None,
+    save_function_cb: Callable[..., Awaitable[tuple[bool, str]]] | None = None,
+    refresh_schema_cb: Callable[[], Awaitable[str | None]] | None = None,
 ) -> dict[str, Any]:
     """Invoke a real HostToolBroker tool against a Session and return parsed JSON."""
     sid = source_id or session.active_id
     src = session.sources[sid]
     skey = session.source_key(sid)
-    root = Path(dbt_home) if dbt_home else (Path(session.dbt_project_dir) if session.dbt_enabled and session.dbt_project_dir else None)
-    overlay = WorkspaceOverlay(
-        project_root=root,
-        dbt_enabled=bool(root),
-        live_drafts=live_drafts,
-    )
     broker = HostToolBroker(
         session=session,
         source=src,
         source_key=skey,
-        overlay=overlay,
-        sandbox=SandboxRunner(execution_mode, overlay),
         generation_check=lambda: True,
-        dbt_runner=dbt_executor,
-        save_function_approver=save_function_cb,
+        allowed_tools=allowed_tools,
+        read_current_sql_cb=read_current_sql_cb,
+        edit_current_sql_cb=edit_current_sql_cb,
+        create_sql_page_cb=create_sql_page_cb,
+        edit_function_draft_cb=edit_function_draft_cb,
+        save_function_cb=save_function_cb,
+        refresh_schema_cb=refresh_schema_cb,
     )
     res = await broker.execute("test-call", tool_name, arguments or {})
     return json.loads(res.text)
@@ -289,16 +311,23 @@ async def broker_call(
 def script_steps(
     tool_calls: list[tuple[str, dict[str, Any]]] | None = None,
     *,
+    disk_writes: dict[str, str] | None = None,
     reply: str = "Done.",
     usage: tuple[int, int, int] | None = None,
 ) -> Callable[[ScriptedOmpTransport, dict[str, Any]], Awaitable[None]]:
-    """Build a deterministic OMP turn handler executing host tool calls then replying."""
+    """Build a deterministic OMP turn handler executing host tools / native writes then replying."""
     steps = list(tool_calls or ())
+    writes = dict(disk_writes or {})
 
     async def handler(transport: ScriptedOmpTransport, frame: dict[str, Any]) -> None:
         pid = str(frame.get("id") or "")
         for name, args in steps:
             await transport.call_host_tool(name, args)
+        for rel_path, content in writes.items():
+            full = Path(transport.cwd) / rel_path
+            full.parent.mkdir(parents=True, exist_ok=True)
+            full.write_text(content, encoding="utf-8", newline="\n")
+            await transport.emit_native_tool("write", {"path": rel_path})
         if reply:
             await transport.emit_text(reply)
         if usage is not None:
@@ -314,6 +343,7 @@ def project_app(
     turn_handler: Callable[[ScriptedOmpTransport, dict[str, Any]], Awaitable[None]] | None = None,
     *,
     auto_accept: bool = True,
+    auto_approve: bool = True,
 ):
     """Create a DataPugApp rooted on a dbt project with optional scripted OMP transport."""
     from datapug.tui.app import DataPugApp
@@ -323,6 +353,7 @@ def project_app(
         ai=DEFAULT_TEST_AI,
         remember_ai_key=False,
         ai_auto_accept=auto_accept,
+        ai_auto_approve_tools=auto_approve,
         ai_allow_schema_refreshes=True,
     )
     if turn_handler is not None:

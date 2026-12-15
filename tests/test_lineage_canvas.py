@@ -937,3 +937,78 @@ async def test_scroll_range_tracks_moved_nodes_zoom_resize_and_filtered_graph(tm
         await pilot.pause()
         assert key in view.rendered_nodes
         assert view.max_scroll_x < original_range[0] and view.max_scroll_y < original_range[1]
+
+
+@async_test
+async def test_exclude_shortcut_view_clear_and_multi_token_selector_autocomplete(tmp_path):
+    graph = cached_graph(tmp_path)
+    app = CanvasApp(graph)
+    async with app.run_test(size=(150, 35)) as pilot:
+        canvas = app.canvas
+        await pilot.pause()
+        field = canvas.query_one('#lineage-selector', Input)
+        raw_orders = next(k for k, n in graph.nodes.items() if n.kind == 'source')
+        stg_orders = key(graph.index, 'stg_orders')
+        int_orders = key(graph.index, 'int_orders')
+        fct_orders = key(graph.index, 'fct_orders')
+
+        # Start with +int_orders+ in the top selector bar and press `x` on fct_orders.
+        assert canvas.apply_selector('+int_orders+')
+        assert field.value == '+int_orders+'
+        assert {raw_orders, stg_orders, int_orders, fct_orders} <= canvas.visible_keys
+
+        canvas.focus_node(fct_orders)
+        canvas.focus_view()
+        await pilot.press('x')
+        await pilot.pause()
+        assert canvas.selector == '+int_orders+ --exclude fct_orders'
+        assert field.value == '+int_orders+ --exclude fct_orders'
+        assert fct_orders not in canvas.visible_keys
+        assert {raw_orders, stg_orders, int_orders} <= canvas.visible_keys
+        active_view = canvas.query_one('#lineage-active-view', Static)
+        assert active_view.display and 'Excluding 1: fct_orders' in str(active_view.content)
+
+        # Excluding a source appends its qualified raw.orders token without duplicating --exclude.
+        canvas.focus_node(raw_orders)
+        canvas.focus_view()
+        await pilot.press('x')
+        await pilot.pause()
+        assert canvas.selector == '+int_orders+ --exclude fct_orders raw.orders'
+        assert field.value == '+int_orders+ --exclude fct_orders raw.orders'
+        assert raw_orders not in canvas.visible_keys and fct_orders not in canvas.visible_keys
+        assert 'Excluding 2: fct_orders, raw.orders' in str(active_view.content)
+
+        # Autocomplete works on the active token after `--exclude` without clobbering earlier tokens
+        # and filters out columns in multi-term mode.
+        field.focus()
+        field.value = '+int_orders+ --exclude stg_ord'
+        field.cursor_position = len(field.value)
+        await pilot.pause()
+        sel_opts = canvas.query_one('#lineage-selector-results', OptionList)
+        assert sel_opts.display and sel_opts.option_count > 0
+        prompts = [str(sel_opts.get_option_at_index(i).prompt) for i in range(sel_opts.option_count)]
+        assert any('[MDL]' in p and 'stg_orders' in p for p in prompts)
+        assert all('[COL]' not in p for p in prompts)
+        await pilot.press('tab')
+        await pilot.pause()
+        assert field.value == '+int_orders+ --exclude stg_orders'
+        await pilot.press('enter')
+        await pilot.pause()
+        assert canvas.selector == '+int_orders+ --exclude stg_orders'
+        assert stg_orders not in canvas.visible_keys and fct_orders in canvas.visible_keys
+
+        # Typing an option flag prefix like `--ex` hides node suggestions cleanly.
+        field.focus()
+        field.value = '+int_orders+ --ex'
+        field.cursor_position = len(field.value)
+        await pilot.pause()
+        assert not sel_opts.display
+
+        # View -> Clear exclusions drops `--exclude ...` while preserving `+int_orders+`.
+        canvas.focus_view()
+        await choose_view(app, pilot, 'exclude-clear')
+        await pilot.pause()
+        assert canvas.selector == '+int_orders+'
+        assert field.value == '+int_orders+'
+        assert {raw_orders, stg_orders, int_orders, fct_orders} <= canvas.visible_keys
+        assert not active_view.display

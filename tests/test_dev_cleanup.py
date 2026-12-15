@@ -507,16 +507,17 @@ def test_finish_ai_turn_preserves_review_ownership_if_first_diff_fails(tmp_path,
     with pytest.raises(ShadowGitError, match="transient ai diff failure"):
         state.finish_ai_turn(["a.sql"])
 
-    # Ownership and locks must survive the failed first diff read.
+    # Ownership and pending tracking must survive the failed first diff read (while remaining unlocked).
     assert state.mode == DiffMode.AI_REVIEW
-    assert state.is_locked("a.sql") is True
+    assert state.is_locked("a.sql") is False
     assert "a.sql" in state.locked_ai_paths()
 
     # Subsequent refresh recovers the pending AI review diffs cleanly.
     recovered = state.refresh()
     assert state.mode == DiffMode.AI_REVIEW
     assert "a.sql" in recovered
-    assert state.is_locked("a.sql") is True
+    assert state.is_locked("a.sql") is False
+    assert "a.sql" in state.locked_ai_paths()
 
 
 def test_git_diff_refresh_reconciles_cross_session_ai_review_locks(tmp_path):
@@ -549,9 +550,9 @@ def test_git_diff_refresh_reconciles_cross_session_ai_review_locks(tmp_path):
     (repo / "a.sql").write_text("select 2\n", encoding="utf-8")
     session_a.finish_ai_turn(["a.sql"])
 
-    # Session B's background refresh reconciles shared AI review locks while staying in GIT_DIFF.
+    # Session B's background refresh reconciles shared AI review paths while staying unlocked in GIT_DIFF.
     session_b.refresh()
-    assert session_b.is_locked("a.sql") is True
+    assert session_b.is_locked("a.sql") is False
     assert "a.sql" in session_b.locked_ai_paths()
 
     # Once Session A accepts all, Session B's next refresh clears the shared lock.
@@ -683,7 +684,8 @@ def test_accept_and_revert_release_locks_even_if_followup_diff_fails(tmp_path, m
     assert "transient ai diff failure" in tr_partial.overlay_error
     assert mgr_partial.mode == DiffMode.AI_REVIEW
     assert mgr_partial.is_locked("a.sql") is False
-    assert mgr_partial.is_locked("b.sql") is True
+    assert mgr_partial.is_locked("b.sql") is False
+    assert mgr_partial.locked_ai_paths() == frozenset({"b.sql"})
 
 
 def test_nonblocking_refresh_test_fails_when_lock_is_held(tmp_path, monkeypatch):
@@ -1073,7 +1075,7 @@ def test_tui_revert_and_accept_complete_when_overlay_diff_fails(tmp_path, monkey
     (home / "models").mkdir(parents=True)
     (home / "dbt_project.yml").write_text("name: overlay_demo\nmodel-paths: [models]\n", encoding="utf-8")
     model = home / "models" / "orders.sql"
-    model.write_text("select 1 as id\n", encoding="utf-8")
+    model.write_text("select 1 as id\n", encoding="utf-8", newline="\n")
 
     async def scenario():
         app = DataPugApp(Session(data_dir=tmp_path / "workspace", dbt_root=home))
@@ -1086,14 +1088,17 @@ def test_tui_revert_and_accept_complete_when_overlay_diff_fails(tmp_path, monkey
             assert mgr is not None
             mgr.refresh()
 
-            # 1. Simulate AI edit -> AI_REVIEW locks the editor widget.
-            app.diff_controller.capture_before_ai(str(home), ["models/orders.sql"], prompt="ai change")
-            model.write_text("select 999 as ai_edit\n", encoding="utf-8")
-            app.editor.load_text("select 999 as ai_edit\n")
-            app.diff_controller.finish_ai_write(str(home), ["models/orders.sql"])
+            # 1. Simulate OMP turn -> unlocked AI_REVIEW tracks pending file.
+            before = app.diff_controller.begin_omp_turn(str(home))
+            model.write_text("select 999 as ai_edit\n", encoding="utf-8", newline="\n")
+            app.diff_controller.finish_omp_turn(
+                str(home), before, turn_id="t1", chat_id="c1", chat_title="AI", turn_number=1,
+                prompt="ai change", auto_apply=False,
+            )
             await pilot.pause(0.1)
             assert mgr.mode == DiffMode.AI_REVIEW
-            assert app.editor.diff_lock_reason
+            assert not app.editor.diff_lock_reason
+            assert "models/orders.sql" in mgr.locked_ai_paths()
 
             # Inject overlay failure during post-revert GIT_DIFF loading.
             real_diff_wt = mgr.shadow.diff_working_tree_with_drafts
@@ -1109,17 +1114,20 @@ def test_tui_revert_and_accept_complete_when_overlay_diff_fails(tmp_path, monkey
             assert app.editor.text == "select 1 as id\n"
             assert not app.editor.diff_lock_reason
             assert mgr.mode == DiffMode.GIT_DIFF
-            assert not mgr.is_locked("models/orders.sql")
+            assert not mgr.locked_ai_paths()
 
-            # 2. Repeat for accept-all with the same overlay failure: editor must unlock cleanly.
+            # 2. Repeat for accept-all with the same overlay failure: review resolves cleanly.
             monkeypatch.setattr(mgr.shadow, "diff_working_tree_with_drafts", real_diff_wt)
-            app.diff_controller.capture_before_ai(str(home), ["models/orders.sql"], prompt="ai change 2")
-            model.write_text("select 888 as accepted\n", encoding="utf-8")
-            app.editor.load_text("select 888 as accepted\n")
-            app.diff_controller.finish_ai_write(str(home), ["models/orders.sql"])
+            before2 = app.diff_controller.begin_omp_turn(str(home))
+            model.write_text("select 888 as accepted\n", encoding="utf-8", newline="\n")
+            app.diff_controller.finish_omp_turn(
+                str(home), before2, turn_id="t2", chat_id="c1", chat_title="AI", turn_number=2,
+                prompt="ai change 2", auto_apply=False,
+            )
             await pilot.pause(0.1)
             assert mgr.mode == DiffMode.AI_REVIEW
-            assert app.editor.diff_lock_reason
+            assert not app.editor.diff_lock_reason
+            assert "models/orders.sql" in mgr.locked_ai_paths()
 
             monkeypatch.setattr(
                 mgr.shadow,
@@ -1131,7 +1139,7 @@ def test_tui_revert_and_accept_complete_when_overlay_diff_fails(tmp_path, monkey
             assert app.editor.text == "select 888 as accepted\n"
             assert not app.editor.diff_lock_reason
             assert mgr.mode == DiffMode.GIT_DIFF
-            assert not mgr.is_locked("models/orders.sql")
+            assert not mgr.locked_ai_paths()
 
     asyncio.run(scenario())
 
@@ -1215,9 +1223,7 @@ def test_no_git_toast_link_rejects_after_switching_project_or_disabling_dbt(tmp_
     asyncio.run(scenario_disable())
 
 
-def test_git_init_in_flight_blocks_ai_publication_and_preserves_clean_transition(tmp_path, monkeypatch):
-    from datapug.ai.context import AIProposal
-    from datapug.dbt_edits import DbtDraft
+def test_git_init_in_flight_blocks_ai_turn_start_and_preserves_clean_transition(tmp_path, monkeypatch):
     from datapug.tui import diff_view as diff_view_mod
     from datapug.tui.app import DataPugApp
     from tests.test_dbt_analysis import feedback_ready
@@ -1230,7 +1236,7 @@ def test_git_init_in_flight_blocks_ai_publication_and_preserves_clean_transition
     (home / "models").mkdir(parents=True)
     (home / "dbt_project.yml").write_text("name: race_demo\nmodel-paths: [models]\n", encoding="utf-8")
     model = home / "models" / "orders.sql"
-    model.write_text("select 1 as id\n", encoding="utf-8")
+    model.write_text("select 1 as id\n", encoding="utf-8", newline="\n")
 
     entered = threading.Event()
     release = threading.Event()
@@ -1250,20 +1256,14 @@ def test_git_init_in_flight_blocks_ai_publication_and_preserves_clean_transition
             await feedback_ready(app, pilot)
             await pilot.pause(0.2)
 
-            before_file = DbtFiles(home).read("models/orders.sql")
-            proposal = AIProposal(
-                body="select 2 as mid_init_ai\n",
-                dbt_drafts=(DbtDraft("models/orders.sql", before_file, "select 2 as mid_init_ai\n"),),
-            )
-
             # Launch background Git initialization and wait until it is running.
             app.diff_controller.initialize_git_now(home)
             assert await asyncio.to_thread(entered.wait, 5.0)
 
             try:
-                # Applying an AI proposal while Git init is running must be refused cleanly.
+                # Starting an AI turn while Git init is running must be refused cleanly.
                 with pytest.raises(DbtError, match="Git initialization is in progress"):
-                    app._apply_dbt_drafts(proposal)
+                    app.diff_controller.begin_omp_turn(str(home))
                 assert model.read_text(encoding="utf-8") == "select 1 as id\n"
                 mgr = app.diff_controller.active_manager()
                 assert mgr is not None and mgr.mode != DiffMode.AI_REVIEW
@@ -1285,12 +1285,19 @@ def test_git_init_in_flight_blocks_ai_publication_and_preserves_clean_transition
             ).stdout
             assert committed == "select 1 as id\n"
 
-            # After Git init finishes, the same AI proposal applies cleanly and enters AI_REVIEW when auto-accepted.
-            app._apply_dbt_drafts(proposal, enter_ai_review=True)
+            # After Git init finishes, an OMP turn records cleanly and enters unlocked AI_REVIEW when auto_apply=False.
+            before = app.diff_controller.begin_omp_turn(str(home))
+            assert before is not None
+            model.write_text("select 2 as mid_init_ai\n", encoding="utf-8")
+            app.diff_controller.finish_omp_turn(
+                str(home), before, turn_id="t-after-init", chat_id="c1", chat_title="AI",
+                turn_number=1, prompt="edit after init", auto_apply=False,
+            )
             await pilot.pause(0.1)
             mgr = app.diff_controller.active_manager()
             assert mgr is not None and mgr.is_real_git and mgr.mode == DiffMode.AI_REVIEW
             assert model.read_text(encoding="utf-8") == "select 2 as mid_init_ai\n"
-            assert app.editor.diff_lock_reason
+            assert not app.editor.diff_lock_reason
+            assert "models/orders.sql" in mgr.locked_ai_paths()
 
     asyncio.run(scenario())

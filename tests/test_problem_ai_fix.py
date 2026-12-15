@@ -1,15 +1,19 @@
-"""Fix with AI on Problems diagnostics and DbtCreateScreen Add with AI via OMP overlay."""
+"""Fix with AI on Problems diagnostics (OMP-native + ShadowGit) and DbtCreateScreen Add with AI."""
 from __future__ import annotations
 
 import asyncio
 from functools import wraps
 
-from textual.widgets import Button, Input, OptionList, TextArea
+import httpx
+from textual.widgets import Input, OptionList, TextArea
 
+from datapug.ai import client
+from datapug.diff_state import DiffMode
 from datapug.tui.app import DataPugApp
 from datapug.tui.dbt import DbtCreateScreen
 from datapug.tui.session import Session
 from tests.omp_test_support import DEFAULT_TEST_AI, finish_chat, install_omp, script_steps
+from tests.test_ai_client import completed, stream_response
 from tests.test_dbt_analysis import feedback_ready
 from tests.test_dbt_exchange import project, put
 
@@ -23,7 +27,7 @@ def run_async(fn):
 
 
 @run_async
-async def test_fix_problem_uses_diagnostic_repair_skill_and_stages_overlay_fix(tmp_path):
+async def test_fix_problem_uses_diagnostic_repair_skill_and_opens_shadow_git_review(tmp_path):
     home = project(tmp_path)
     model_path = "models/orders.sql"
     put(home, model_path, "select * from {{ ref('missing_model') }}\n")
@@ -34,17 +38,7 @@ async def test_fix_problem_uses_diagnostic_repair_skill_and_stages_overlay_fix(t
     install_omp(
         sess,
         script_steps(
-            [
-                ("list_files", {"prefix": "models"}),
-                (
-                    "edit_file",
-                    {
-                        "path": model_path,
-                        "old_text": "ref('missing_model')",
-                        "new_text": "ref('raw_orders')",
-                    },
-                ),
-            ],
+            disk_writes={model_path: "select * from {{ ref('raw_orders') }}\n"},
             reply="Updated ref to existing model raw_orders.",
         ),
         config=None,
@@ -62,34 +56,38 @@ async def test_fix_problem_uses_diagnostic_repair_skill_and_stages_overlay_fix(t
         await pilot.press("shift+f")
         await finish_chat(app, pilot)
         chat = app.ai_panel.chat
-        assert chat is not None and chat.proposal is not None
-        assert "ref('raw_orders')" in chat.proposal.dbt_drafts[0].text
-        # Host disk untouched until Apply
-        assert "missing_model" in (home / model_path).read_text()
-        assert await pilot.click("#ai-apply")
-        await finish_chat(app, pilot)
+        assert chat is not None and chat.last_turn_paths == (model_path,)
+        # Live on disk in unlocked ShadowGit AI_REVIEW when auto_accept=False
+        assert "ref('raw_orders')" in (home / model_path).read_text()
+        assert "ref('raw_orders')" in app.editor.text
+        mgr = app.diff_controller.active_manager()
+        assert mgr is not None and mgr.mode == DiffMode.AI_REVIEW and not mgr.is_locked(model_path)
+        # Keep transitions cleanly to GIT_DIFF without running SQL
+        assert await pilot.click("#diff-bulk")
+        assert await pilot.click("#diff-accept-all")
+        await pilot.pause(0.2)
+        assert mgr.mode == DiffMode.GIT_DIFF
         assert "ref('raw_orders')" in (home / model_path).read_text()
         assert not sess.history
 
 
 @run_async
-async def test_dbt_create_screen_add_with_ai_uses_omp_overlay_and_populates_draft_without_writing(tmp_path):
+async def test_dbt_create_screen_add_with_ai_populates_draft_without_writing(tmp_path, monkeypatch):
     from pathlib import Path
     from datapug.dbt_create import ArtifactFolder
 
     home = project(tmp_path)
     put(home, "models/orders.sql", "select 1 as id, 10 as amount\n")
-    generated_sql = "select * from {{ ref('orders') }} where amount < 0\n"
+    generated_sql = "select * from {{ ref('orders') }} where amount < 0"
 
     sess = Session(data_dir=tmp_path / "create-ai", dbt_root=home)
     sess.update_settings(ai=DEFAULT_TEST_AI, remember_ai_key=False)
-    install_omp(
-        sess,
-        script_steps(
-            [("write_file", {"path": "tests/orders_nonnegative.sql", "content": generated_sql, "create_only": True})],
-            reply="Drafted singular test.",
+    monkeypatch.setattr(
+        client,
+        "create_client",
+        lambda _cfg: httpx.AsyncClient(
+            transport=httpx.MockTransport(lambda _req: stream_response(completed(f"```sql\n{generated_sql}\n```")))
         ),
-        config=None,
     )
     folder = ArtifactFolder("test", Path("tests"))
     app = DataPugApp(sess)
@@ -103,7 +101,8 @@ async def test_dbt_create_screen_add_with_ai_uses_omp_overlay_and_populates_draf
         await pilot.pause()
         screen.query_one("#dbt-create-prompt", TextArea).load_text("Check that amount is never negative")
         await pilot.click("#dbt-create-generate")
-        await finish_chat(app, pilot)
+        await app.workers.wait_for_complete()
+        await pilot.pause()
         # Draft filled in modal; NO host file written until user clicks Create!
         assert screen.query_one("#dbt-create-body", TextArea).text == generated_sql
         assert screen.query_one("#dbt-create-path", Input).value == "orders_nonnegative.sql"

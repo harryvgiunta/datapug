@@ -25,18 +25,18 @@ from datapug.ai import client as ai_client
 from datapug.ai.client import AIConfig
 from datapug.ai.config import YOLO_AUTO_PRESET, import_yolo_config
 from datapug.ai.omp_rpc import check_omp_runtime
-from datapug.ai.sandbox import detect_sandbox_backend
 from datapug.ai.tasks import list_skills
 from datapug.credentials import CredentialError
 from datapug.dbt import DbtError
-from datapug.dbt_preferences import POST_AI_HOOKS
 from datapug.dbt_run import UV_RUN_DBT_RUNTIME, find_dbt_runtime
 from datapug.keybindings import (
     DEFAULT_COMPLETION_KEYS, KEYBINDING_SCOPES, SCOPE_LABELS,
     key_identities, key_identity, key_label, validate_binding_key,
 )
 from datapug.omp_bundle import OMP_VERSION
-from datapug.storage import AI_EXECUTION_MODES, MAX_QUERY_TIMEOUT
+from datapug.storage import (
+    DEFAULT_AI_ALLOWED_TOOLS, DEFAULT_AI_HOST_TOOLS, DEFAULT_AI_NATIVE_TOOLS, MAX_QUERY_TIMEOUT,
+)
 from datapug.themes import THEMES, theme_label
 
 from .add_source import AddSourceModal
@@ -62,17 +62,11 @@ MENUS: dict[str, str] = {
     "formatting": "Code Formatting",
     "autocomplete": "Auto Complete",
     "ai_providers": "AI · Providers & Models",
-    "ai_runtime": "AI · Runtime & Sandbox",
-    "ai_permissions": "AI · Data & Execution",
+    "ai_runtime": "AI · OMP & Tools",
+    "ai_permissions": "AI · Data & SQL",
     "ai_assistance": "AI · Assistance & Skills",
     "ai_usage": "AI · Usage",
     "keys": "Keybindings",
-}
-
-_EXECUTION_MODE_LABELS: dict[str, str] = {
-    "trusted_host": "Trusted host (default · host shell & direct commands)",
-    "overlay": "Confined overlay (no shell · approval prompts)",
-    "sandbox": "Container sandbox (Docker/Podman)",
 }
 
 _UPDATE_CHOICES = (
@@ -80,8 +74,6 @@ _UPDATE_CHOICES = (
     ("notify", "Updates: Check and notify"),
     ("auto", "Updates: Automatically install after normal exit"),
 )
-
-_POST_HOOKS_LABEL = "Post AI Code Assistance Hooks"
 
 # Model section, stored preference, default choice, opted-in choice.
 _MODEL_SECTIONS = (
@@ -257,7 +249,7 @@ def binding_catalog() -> list[BindingEntry]:
         ("menus", "Default rows", DefaultRowsScreen.BINDINGS),
         ("menus", "Value cache limit", ValueCacheLimitScreen.BINDINGS),
         ("menus", "AI provider", AIProviderScreen.BINDINGS),
-        ("menus", "Post AI hooks", PostAIHooksScreen.BINDINGS),
+        ("menus", "AI tool allowlist", ToolAllowlistScreen.BINDINGS),
         ("menus", "AI logs", AIDiagnosticsScreen.BINDINGS),
         ("menus", "Copy page", CopyPageScreen.BINDINGS),
         ("menus", "Lineage actions", LineageActions.BINDINGS),
@@ -356,7 +348,6 @@ class SettingsScreen(ModalScreen[None]):
             self.menu = "general"
         self.rows: list[Row] = []
         self._omp_check_status: str = "Select to check local OMP CLI and protocol v2"
-        self._sandbox_check_status: str = "Select to inspect Docker/Podman sandbox backend"
 
     @property
     def session(self):
@@ -449,22 +440,19 @@ class SettingsScreen(ModalScreen[None]):
                 "headers never enter OMP config files, CLI arguments, or sandboxes. Effort controls model reasoning."
             ),
             "ai_runtime": (
-                "OMP runs locally as a protocol v2 orchestrator with --no-tools isolation. "
-                "Confined overlay (default) needs no Docker and provides full multi-file read/search/edit authoring. "
-                "Container sandbox adds isolated shell execution and never silently falls back to the host. "
-                "Trusted host is an explicit opt-in with local-account access (provider secrets remain scrubbed)."
+                "OMP runs natively in your dbt project root with an allowlisted tool set (or DB/SQL tools only when dbt is off). "
+                "Real API keys and DB/D1 credentials stay strictly inside DataPug's loopback proxy and keyring. "
+                "Toggle Auto-approve tool calls or restrict tools and folders below."
             ),
             "ai_permissions": (
                 "Permission toggles save immediately. Share schema metadata controls AI metadata lookups, not IDE indexing. "
-                "Validate proposed SQL and Allow read-only SQL execution apply to native SQL checks only. "
-                "Post AI dbt hooks require separate explicit authorization and still block protected targets. "
+                "Validate proposed SQL and Allow read-only SQL execution apply to bounded read-only DB host tools only. "
                 "Disabling reads does not retract data already sent in an earlier chat."
             ),
             "ai_assistance": (
-                "Automatically applied edits can create and update dbt project files, never function definitions or DB runs. "
-                "AI completion while typing sends the current SQL window and permitted cached schema after a 750ms pause; "
-                "it never samples rows or auto-applies; F4 or Ctrl+Shift+Space requests it manually. "
-                "Auto-document page details sends only query text after a successful run on blank pages."
+                "Auto-apply code edits records OMP disk edits immediately as Applied in AI Edits history (with Revert to any turn's ShadowGit baseline). "
+                "With Auto-apply off, edits stay visible on disk as Pending in AI Edits for single-step Keep/Revert. "
+                "AI completion while typing sends the current SQL window and permitted cached schema after a 750ms pause; F4 / Ctrl+Shift+Space requests manually."
             ),
             "ai_usage": (
                 "Per-workspace request, acceptance, and provider-reported token counts across Chat, Inline completion, "
@@ -634,40 +622,35 @@ class SettingsScreen(ModalScreen[None]):
             ]
             return rows
         if self.menu == "ai_runtime":
-            mode = self.session.ai_execution_mode()
-            roots = self.session.ai_additional_roots()
+            allowed = self.session.ai_allowed_tools
+            restricted = self.session.ai_restricted_folders
             return [
                 Row("Check OMP runtime", self._omp_check_status, "ai-check-omp"),
                 Row("OMP binary override", self.session.omp_bin or f"Managed OMP {OMP_VERSION} (bundled / auto-download)", "ai-omp-bin"),
-                Row("Workspace execution mode", _EXECUTION_MODE_LABELS.get(mode, mode), "ai-execution-mode"),
-                Row("Container sandbox backend", self._sandbox_check_status, "ai-recreate-sandbox"),
                 Row(
-                    "Sandbox & task limits",
-                    f"{self.session.ai_sandbox_cpus} CPU · {self.session.ai_sandbox_memory_mb} MiB · "
-                    f"{self.session.ai_sandbox_command_timeout}s cmd · "
-                    + (
-                        f"{self.session.ai_task_elapsed_seconds}s active task"
-                        if self.session.ai_task_elapsed_seconds
-                        else "unlimited active task"
-                    ),
-                    "ai-sandbox-limits",
+                    "Auto-approve tool calls",
+                    "on · allowlisted OMP tools run autonomously (--approval-mode=yolo)"
+                    if self.session.ai_auto_approve_tools
+                    else "off · reads run freely; edit/write/bash prompt inline (--approval-mode=write)",
+                    "ai-auto-approve-tools",
                 ),
                 Row(
-                    "Sandbox network access",
-                    ("on · container may access network" if self.session.ai_sandbox_network()
-                     else "off · --network none (default)"),
-                    "ai-sandbox-network",
+                    "Tool allowlist",
+                    f"{len(allowed)}/{len(DEFAULT_AI_ALLOWED_TOOLS)} tools enabled",
+                    "ai-tool-allowlist",
                 ),
                 Row(
-                    "Isolated validation target",
-                    self.session.ai_isolated_target() or "none configured",
-                    "ai-isolated-target",
+                    "Restricted folders",
+                    f"{len(restricted)} folder(s): {', '.join(restricted[:3])}" if restricted
+                    else "none (confined to active dbt project root)",
+                    "ai-restricted-folders",
                 ),
                 Row(
-                    "Additional file roots",
-                    f"{len(roots)} granted root(s): {', '.join(roots[:3])}" if roots
-                    else "none (linked dbt project and current drafts only)",
-                    "ai-additional-roots",
+                    "Active task elapsed ceiling",
+                    f"{self.session.ai_task_elapsed_seconds}s active task"
+                    if self.session.ai_task_elapsed_seconds
+                    else "unlimited active task",
+                    "ai-task-ceiling",
                 ),
             ]
         if self.menu == "ai_permissions":
@@ -691,16 +674,14 @@ class SettingsScreen(ModalScreen[None]):
                     "on · execute read-only native SQL checks" if self.session.ai_allow_query_execution
                     else "off · plan only",
                     "ai-query-execution"),
-                Row("Authorize Post AI dbt hooks",
-                    "on · configured hooks may request dbt execution on unprotected targets"
-                    if self.session.ai_dbt_hooks_authorized else "off · save files only (separate from SQL checks)",
-                    "ai-dbt-hooks-authorized"),
-                Row(_POST_HOOKS_LABEL, " → ".join(self.session.ai_post_hooks) or "Save files only", "ai-post-hooks"),
             ]
         if self.menu == "ai_assistance":
             rows = [
-                Row("Automatically Apply AI Edits", "on · includes dbt project files" if self.session.ai_auto_accept else
-                    "off · review and Apply manually", "ai-auto-accept"),
+                Row("Auto-apply code edits",
+                    "on · OMP edits land in AI Edits history immediately with Revert"
+                    if self.session.ai_auto_accept else
+                    "off · single-step Pending Keep/Revert review in AI Edits",
+                    "ai-auto-accept"),
                 Row("AI completion while typing", "on · sends SQL/cached schema after pauses" if self.session.ai_completion else
                     "off · F4 / Ctrl+Shift+Space requests manually", "ai-completion"),
                 Row("Auto-document page details",
@@ -797,6 +778,18 @@ class SettingsScreen(ModalScreen[None]):
             return
         elif row.action == "ai-auto-accept":
             self.ide.update_settings(ai_auto_accept=not self.session.ai_auto_accept)
+        elif row.action == "ai-auto-approve-tools":
+            if self.ide.update_settings(ai_auto_approve_tools=not self.session.ai_auto_approve_tools):
+                self.ide.ai_chats.providers_changed()
+        elif row.action == "ai-tool-allowlist":
+            self.app.push_screen(ToolAllowlistScreen(self.ide), lambda _: self._draw(event.option_index))
+            return
+        elif row.action == "ai-restricted-folders":
+            self.app.push_screen(RestrictedFoldersScreen(self.ide), lambda _: self._draw(event.option_index))
+            return
+        elif row.action == "ai-task-ceiling":
+            self.app.push_screen(TaskCeilingScreen(self.ide), lambda _: self._draw(event.option_index))
+            return
         elif row.action == "ai-completion":
             self.ide.update_settings(ai_completion=not self.session.ai_completion)
         elif row.action == "ai-auto-document-pages":
@@ -820,11 +813,6 @@ class SettingsScreen(ModalScreen[None]):
             self.ide.update_settings(ai_test_queries=not self.session.ai_test_queries)
         elif row.action == "ai-query-execution":
             self.ide.update_settings(ai_allow_query_execution=not self.session.ai_allow_query_execution)
-        elif row.action == "ai-dbt-hooks-authorized":
-            self.ide.update_settings(ai_dbt_hooks_authorized=not self.session.ai_dbt_hooks_authorized)
-        elif row.action == "ai-post-hooks":
-            self.app.push_screen(PostAIHooksScreen(self.ide), lambda _: self._draw(event.option_index))
-            return
         elif row.action == "ai-sample-rows":
             self.app.push_screen(SampleRowsScreen(self.ide), lambda _: self._draw(event.option_index))
             return
@@ -835,30 +823,6 @@ class SettingsScreen(ModalScreen[None]):
             return
         elif row.action == "ai-omp-bin":
             self.app.push_screen(OmpBinScreen(self.ide), lambda _: self._draw(event.option_index))
-            return
-        elif row.action == "ai-execution-mode":
-            self.app.push_screen(ExecutionModeScreen(self.ide), lambda _: self._draw(event.option_index))
-            return
-        elif row.action == "ai-recreate-sandbox":
-            self._sandbox_check_status = "Checking container sandbox backend…"
-            self._draw(event.option_index)
-            self.run_worker(self._check_sandbox_worker(event.option_index), exit_on_error=False)
-            return
-        elif row.action == "ai-sandbox-limits":
-            self.app.push_screen(SandboxLimitsScreen(self.ide), lambda _: self._draw(event.option_index))
-            return
-        elif row.action == "ai-sandbox-network":
-            try:
-                self.session.set_ai_sandbox_network(not self.session.ai_sandbox_network())
-            except ValueError as exc:
-                self.ide.notify(str(exc), severity="error")
-            else:
-                self.ide.ai_chats.providers_changed()
-        elif row.action == "ai-isolated-target":
-            self.app.push_screen(IsolatedTargetScreen(self.ide), lambda _: self._draw(event.option_index))
-            return
-        elif row.action == "ai-additional-roots":
-            self.app.push_screen(AdditionalRootsScreen(self.ide), lambda _: self._draw(event.option_index))
             return
         elif row.action == "ai-skills-preview":
             self.app.push_screen(SkillsPreviewScreen(), lambda _: self._draw(event.option_index))
@@ -1028,6 +992,7 @@ class SettingsScreen(ModalScreen[None]):
             data_dir=self.session.storage_path.parent,
             download=True,
             progress=on_progress,
+            force=True,
         )
         if not self.is_mounted:
             return
@@ -1038,20 +1003,6 @@ class SettingsScreen(ModalScreen[None]):
             self._omp_check_status = f"Incompatible · {info.error}"
         else:
             self._omp_check_status = info.error or f"Managed OMP {OMP_VERSION} unavailable"
-        if self.menu == "ai_runtime":
-            self._draw(highlight)
-
-    async def _check_sandbox_worker(self, highlight: int) -> None:
-        backend = await asyncio.to_thread(detect_sandbox_backend)
-        if not self.is_mounted:
-            return
-        if backend.available:
-            self._sandbox_check_status = f"Available · {backend.backend} ({backend.version})"
-            recreate = getattr(self.ide.ai_chats, "recreate_sandboxes", None)
-            if callable(recreate):
-                recreate()
-        else:
-            self._sandbox_check_status = f"Unavailable ({backend.error}) · Tier 1 overlay remains usable"
         if self.menu == "ai_runtime":
             self._draw(highlight)
 
@@ -1193,93 +1144,58 @@ class CompletionKeyScreen(ModalScreen[None]):
         self.dismiss(None)
 
 
-class PostAIHooksScreen(ModalScreen[None]):
-    """Edit the order locally; only Save changes the durable configuration."""
+class ToolAllowlistScreen(ModalScreen[None]):
+    """Configure which OMP native tools and DataPug host tools the agent may invoke."""
 
-    BINDINGS = [Binding("escape", "cancel", "Cancel"),
-                Binding("shift+up", "move(-1)", "Move hook earlier"),
-                Binding("shift+down", "move(1)", "Move hook later")]
+    BINDINGS = [Binding("escape", "cancel", "Cancel")]
     DEFAULT_CSS = """
-    PostAIHooksScreen { align: center middle; background: $background; }
-    #post-hooks { width: 76; max-width: 100%; height: auto; max-height: 100%; padding: 1 2; border: round $accent; }
-    #post-hooks Static { height: auto; margin-bottom: 1; }
-    #post-hooks-list { height: 7; }
-    #post-hooks Horizontal { height: auto; }
-    #post-hooks Button { min-width: 10; margin-right: 1; }
+    ToolAllowlistScreen { align: center middle; background: $background; }
+    #tool-allowlist { width: 78; max-width: 100%; height: 86%; padding: 1 2; border: round $accent; }
+    #tool-allowlist-scroll { height: 1fr; }
+    #tool-allowlist Static { height: auto; margin-top: 1; }
+    #tool-allowlist Checkbox { height: auto; }
+    #tool-allowlist Horizontal { height: auto; margin-top: 1; }
+    #tool-allowlist Button { min-width: 10; margin-right: 1; }
     """
 
     def __init__(self, ide: "DataPugApp") -> None:
         super().__init__()
         self.ide = ide
-        self.hooks = list(ide.session.ai_post_hooks)
 
     def compose(self) -> ComposeResult:
-        with VerticalScroll(id="post-hooks"):
-            yield Static(_POST_HOOKS_LABEL)
-            yield Static("After files are saved, selected dbt commands run in numbered order. "
-                         "With none selected, files are saved without running dbt.")
-            yield Static("Hooks require Authorize Post AI dbt hooks in Settings → AI · Data & Execution "
-                         "(independent of native SQL validation booleans). Compile can execute project macros; "
-                         "run, build and test can affect the warehouse. Protected targets stay blocked.")
-            choices = OptionList(id="post-hooks-list")
-            choices.tooltip = "Enter or click to select or deselect a command"
-            yield choices
+        enabled = set(self.ide.session.ai_allowed_tools)
+        with Vertical(id="tool-allowlist"):
+            yield Static("AI tool allowlist", classes="pane-title")
+            yield Static(
+                "All tools are enabled by default. Native OMP file/shell tools apply only in dbt project workspaces; "
+                "DB tools still enforce Data & SQL permission toggles.",
+                markup=False,
+            )
+            with VerticalScroll(id="tool-allowlist-scroll"):
+                yield Static("Native OMP tools (dbt project workspaces)", classes="pane-title")
+                for name in DEFAULT_AI_NATIVE_TOOLS:
+                    yield Checkbox(name, value=(name in enabled), id=f"tool-chk-{name}")
+                yield Static("DataPug host tools (DB session, scratch SQL & local functions)", classes="pane-title")
+                for name in DEFAULT_AI_HOST_TOOLS:
+                    yield Checkbox(name, value=(name in enabled), id=f"tool-chk-{name}")
             with Horizontal():
-                yield Button("↑ Earlier", id="post-hooks-earlier", tooltip="Move the selected hook earlier (Shift+Up)")
-                yield Button("↓ Later", id="post-hooks-later", tooltip="Move the selected hook later (Shift+Down)")
-                yield Button("Clear", id="post-hooks-clear", tooltip="Deselect all commands")
-            with Horizontal():
-                yield Button("Save", id="post-hooks-save", variant="primary")
-                yield Button("Cancel", id="post-hooks-cancel")
+                yield Button("Select all", id="tool-allow-all", compact=True)
+                yield Button("Save", id="tool-allow-save", variant="primary", compact=True)
+                yield Button("Cancel", id="tool-allow-cancel", compact=True)
 
-    def on_mount(self) -> None:
-        self._draw_hooks()
-        self.query_one(OptionList).focus()
+    @on(Button.Pressed, "#tool-allow-all")
+    def _select_all(self) -> None:
+        for name in DEFAULT_AI_ALLOWED_TOOLS:
+            self.query_one(f"#tool-chk-{name}", Checkbox).value = True
 
-    def _draw_hooks(self, highlight: str | None = None) -> None:
-        menu = self.query_one(OptionList)
-        menu.clear_options()
-        menu.add_options([Option(f"{i}.  dbt {hook}", id=hook) for i, hook in enumerate(self.hooks, 1)]
-                         + [Option(f"Off  dbt {hook}", id=hook) for hook in POST_AI_HOOKS if hook not in self.hooks])
-        menu.highlighted = menu.get_option_index(highlight) if highlight else 0
-
-    @on(OptionList.OptionSelected)
-    def _toggle(self, event: OptionList.OptionSelected) -> None:
-        hook = event.option.id
-        if hook is None:
-            return
-        if hook in self.hooks:
-            self.hooks.remove(hook)
-        else:
-            self.hooks.append(hook)
-        self._draw_hooks(hook)
-
-    def action_move(self, delta: int) -> None:
-        index = self.query_one(OptionList).highlighted
-        if index is not None and index < len(self.hooks) and 0 <= index + delta < len(self.hooks):
-            hook = self.hooks.pop(index)
-            self.hooks.insert(index + delta, hook)
-            self._draw_hooks(hook)
-
-    @on(Button.Pressed, "#post-hooks-earlier")
-    def _earlier(self) -> None:
-        self.action_move(-1)
-
-    @on(Button.Pressed, "#post-hooks-later")
-    def _later(self) -> None:
-        self.action_move(1)
-
-    @on(Button.Pressed, "#post-hooks-clear")
-    def _clear(self) -> None:
-        self.hooks.clear()
-        self._draw_hooks()
-
-    @on(Button.Pressed, "#post-hooks-save")
+    @on(Button.Pressed, "#tool-allow-save")
     def _save(self) -> None:
-        if self.ide.update_settings(ai_post_hooks=self.hooks):
+        chosen = [name for name in DEFAULT_AI_ALLOWED_TOOLS if self.query_one(f"#tool-chk-{name}", Checkbox).value]
+        if self.ide.update_settings(ai_allowed_tools=chosen):
+            self.ide.ai_chats.providers_changed()
             self.dismiss(None)
 
-    @on(Button.Pressed, "#post-hooks-cancel")
+    @on(Button.Pressed, "#tool-allow-cancel")
     def action_cancel(self) -> None:
         self.dismiss(None)
 
@@ -1904,18 +1820,17 @@ class OmpBinScreen(ModalScreen[None]):
         self.dismiss(None)
 
 
-class ExecutionModeScreen(ModalScreen[None]):
-    """Choose the workspace AI execution tier; revokes active workers on change."""
+class TaskCeilingScreen(ModalScreen[None]):
+    """Configure active agent task elapsed ceiling."""
 
     BINDINGS = [Binding("escape", "cancel", "Cancel")]
     DEFAULT_CSS = """
-    ExecutionModeScreen { align: center middle; background: $background; }
-    #exec-mode-box { width: 82; max-width: 100%; height: auto; max-height: 100%; padding: 1 2; border: round $accent; }
-    #exec-mode-box Static { height: auto; margin-top: 1; }
-    #exec-mode-box Horizontal { height: auto; margin-top: 1; }
-    #exec-mode-box Button { margin-right: 1; min-width: 10; }
-    #exec-mode-warning { color: $warning; }
-    #exec-mode-error { color: $error; }
+    TaskCeilingScreen { align: center middle; background: $background; }
+    #task-ceiling-box { width: 76; max-width: 100%; height: auto; max-height: 100%; padding: 1 2; border: round $accent; }
+    #task-ceiling-box Static { height: auto; margin-top: 1; }
+    #task-ceiling-box Horizontal { height: auto; margin-top: 1; }
+    #task-ceiling-box Button { margin-right: 1; min-width: 10; }
+    #task-ceiling-error { color: $error; }
     """
 
     def __init__(self, ide: "DataPugApp") -> None:
@@ -1923,70 +1838,47 @@ class ExecutionModeScreen(ModalScreen[None]):
         self.ide = ide
 
     def compose(self) -> ComposeResult:
-        current = self.ide.session.ai_execution_mode()
-        with VerticalScroll(id="exec-mode-box"):
-            yield Static(f"Workspace execution mode · {self.ide.session.source.display}", markup=False)
-            yield Static(
-                "• Trusted host (default): host shell and dbt commands run without mid-turn approval prompts; provider keys stay scrubbed via loopback proxy.\n"
-                "• Confined overlay: multi-file read/search/edit in isolated host overlay, no shell, explicit dbt command approval.\n"
-                "• Container sandbox: isolated Docker/Podman worker over staged overlay (--cap-drop=ALL, --network none). Never falls back to host.",
-                markup=False,
-            )
-            yield Select(
-                [(_EXECUTION_MODE_LABELS[mode], mode) for mode in ("trusted_host", "overlay", "sandbox")],
-                value=current,
-                allow_blank=False,
-                id="exec-mode-select",
-            )
-            yield Static(
-                "WARNING: Trusted host commands run with your local OS account permissions and may modify files "
-                "outside pre-Apply review or read local files/secrets.",
-                id="exec-mode-warning",
-                markup=False,
-            )
-            yield Static("", id="exec-mode-error", markup=False)
+        with VerticalScroll(id="task-ceiling-box"):
+            yield Static("Active agent task elapsed ceiling")
+            yield Static("Seconds (0 = unlimited, or 60–86400; pauses during human prompts)")
+            yield Input(str(self.ide.session.ai_task_elapsed_seconds), type="integer", id="task-elapsed")
+            yield Static("", id="task-ceiling-error", markup=False)
             with Horizontal():
-                yield Button("Save", id="exec-mode-save", variant="primary")
-                yield Button("Cancel", id="exec-mode-cancel")
+                yield Button("Save", id="task-ceiling-save", variant="primary")
+                yield Button("Cancel", id="task-ceiling-cancel")
 
     def on_mount(self) -> None:
-        self._sync_warning()
-        self.query_one("#exec-mode-select", Select).focus()
+        self.query_one("#task-elapsed", Input).focus()
 
-    @on(Select.Changed, "#exec-mode-select")
-    def _sync_warning(self) -> None:
-        val = self.query_one("#exec-mode-select", Select).value
-        self.query_one("#exec-mode-warning").display = val == "trusted_host"
-
-    @on(Button.Pressed, "#exec-mode-save")
+    @on(Input.Submitted, "#task-elapsed")
+    @on(Button.Pressed, "#task-ceiling-save")
     def _save(self) -> None:
-        val = self.query_one("#exec-mode-select", Select).value
-        if not isinstance(val, str):
-            return
         try:
-            self.ide.session.set_ai_execution_mode(val)
-        except ValueError as exc:
-            self.query_one("#exec-mode-error", Static).update(str(exc))
+            task_t = int(self.query_one("#task-elapsed", Input).value)
+        except ValueError:
+            self.query_one("#task-ceiling-error", Static).update("Enter a whole number of seconds.")
             return
-        self.ide.ai_chats.providers_changed()
-        self.dismiss(None)
+        if self.ide.update_settings(ai_task_elapsed_seconds=task_t):
+            self.ide.ai_chats.providers_changed()
+            self.dismiss(None)
 
-    @on(Button.Pressed, "#exec-mode-cancel")
+    @on(Button.Pressed, "#task-ceiling-cancel")
     def action_cancel(self) -> None:
         self.dismiss(None)
 
 
-class SandboxLimitsScreen(ModalScreen[None]):
-    """Configure container sandbox resource bounds and active task elapsed ceiling."""
+class RestrictedFoldersScreen(ModalScreen[None]):
+    """Configure folder patterns passed to OMP's native tools.restrictedFolders."""
 
     BINDINGS = [Binding("escape", "cancel", "Cancel")]
     DEFAULT_CSS = """
-    SandboxLimitsScreen { align: center middle; background: $background; }
-    #sandbox-limits-box { width: 76; max-width: 100%; height: auto; max-height: 100%; padding: 1 2; border: round $accent; }
-    #sandbox-limits-box Static { height: auto; margin-top: 1; }
-    #sandbox-limits-box Horizontal { height: auto; margin-top: 1; }
-    #sandbox-limits-box Button { margin-right: 1; min-width: 10; }
-    #sandbox-limits-error { color: $error; }
+    RestrictedFoldersScreen { align: center middle; background: $background; }
+    #restricted-folders-box { width: 80; max-width: 100%; height: auto; max-height: 100%; padding: 1 2; border: round $accent; }
+    #restricted-folders-box Static { height: auto; margin-top: 1; }
+    #restricted-folders-input { height: 8; }
+    #restricted-folders-box Horizontal { height: auto; margin-top: 1; }
+    #restricted-folders-box Button { margin-right: 1; min-width: 10; }
+    #restricted-folders-error { color: $error; }
     """
 
     def __init__(self, ide: "DataPugApp") -> None:
@@ -1994,45 +1886,30 @@ class SandboxLimitsScreen(ModalScreen[None]):
         self.ide = ide
 
     def compose(self) -> ComposeResult:
-        s = self.ide.session
-        with VerticalScroll(id="sandbox-limits-box"):
-            yield Static("Sandbox resource limits & task ceiling")
-            yield Static("Container CPUs (1–64)")
-            yield Input(str(s.ai_sandbox_cpus), type="integer", id="sandbox-cpus")
-            yield Static("Container memory MiB (256–65536)")
-            yield Input(str(s.ai_sandbox_memory_mb), type="integer", id="sandbox-memory")
-            yield Static("Per-command timeout in seconds (5–3600)")
-            yield Input(str(s.ai_sandbox_command_timeout), type="integer", id="sandbox-cmd-timeout")
-            yield Static("Active agent task elapsed ceiling in seconds (0 = unlimited, or 60–86400; pauses during human prompts)")
-            yield Input(str(s.ai_task_elapsed_seconds), type="integer", id="task-elapsed")
-            yield Static("", id="sandbox-limits-error", markup=False)
+        with VerticalScroll(id="restricted-folders-box"):
+            yield Static("Restricted folders (one path per line)")
+            yield Static("Passed directly to OMP tools.restrictedFolders to block agent tool access to specific directories.")
+            yield DraftTextArea("\n".join(self.ide.session.ai_restricted_folders), id="restricted-folders-input")
+            yield Static("", id="restricted-folders-error", markup=False)
             with Horizontal():
-                yield Button("Save", id="sandbox-limits-save", variant="primary")
-                yield Button("Cancel", id="sandbox-limits-cancel")
+                yield Button("Save", id="restricted-folders-save", variant="primary")
+                yield Button("Cancel", id="restricted-folders-cancel")
 
     def on_mount(self) -> None:
-        self.query_one("#sandbox-cpus", Input).focus()
+        self.query_one("#restricted-folders-input", TextArea).focus()
 
-    @on(Button.Pressed, "#sandbox-limits-save")
+    @on(Button.Pressed, "#restricted-folders-save")
     def _save(self) -> None:
-        try:
-            cpus = int(self.query_one("#sandbox-cpus", Input).value)
-            mem = int(self.query_one("#sandbox-memory", Input).value)
-            cmd_t = int(self.query_one("#sandbox-cmd-timeout", Input).value)
-            task_t = int(self.query_one("#task-elapsed", Input).value)
-        except ValueError:
-            self.query_one("#sandbox-limits-error", Static).update("Enter whole numbers for all resource limits.")
-            return
-        if self.ide.update_settings(
-            ai_sandbox_cpus=cpus,
-            ai_sandbox_memory_mb=mem,
-            ai_sandbox_command_timeout=cmd_t,
-            ai_task_elapsed_seconds=task_t,
-        ):
+        lines = list(dict.fromkeys(
+            line.strip()
+            for line in self.query_one("#restricted-folders-input", TextArea).text.splitlines()
+            if line.strip()
+        ))
+        if self.ide.update_settings(ai_restricted_folders=lines):
             self.ide.ai_chats.providers_changed()
             self.dismiss(None)
 
-    @on(Button.Pressed, "#sandbox-limits-cancel")
+    @on(Button.Pressed, "#restricted-folders-cancel")
     def action_cancel(self) -> None:
         self.dismiss(None)
 
@@ -2087,99 +1964,6 @@ class SampleRowsScreen(ModalScreen[None]):
             self.dismiss(None)
 
     @on(Button.Pressed, "#sample-rows-cancel")
-    def action_cancel(self) -> None:
-        self.dismiss(None)
-
-
-class IsolatedTargetScreen(ModalScreen[None]):
-    """Configure an isolated dbt validation target for this workspace."""
-
-    BINDINGS = [Binding("escape", "cancel", "Cancel")]
-    DEFAULT_CSS = """
-    IsolatedTargetScreen { align: center middle; background: $background; }
-    #iso-target-box { width: 72; max-width: 100%; height: auto; max-height: 100%; padding: 1 2; border: round $accent; }
-    #iso-target-box Static { height: auto; margin-top: 1; }
-    #iso-target-box Horizontal { height: auto; margin-top: 1; }
-    #iso-target-box Button { margin-right: 1; min-width: 10; }
-    #iso-target-error { color: $error; }
-    """
-
-    def __init__(self, ide: "DataPugApp") -> None:
-        super().__init__()
-        self.ide = ide
-
-    def compose(self) -> ComposeResult:
-        with VerticalScroll(id="iso-target-box"):
-            yield Static("Isolated validation target")
-            yield Static("Optional disposable dbt target name for agent validation. Leave blank for none.")
-            yield Input(self.ide.session.ai_isolated_target(), placeholder="e.g. dev_ai_scratch", id="iso-target-input")
-            yield Static("", id="iso-target-error", markup=False)
-            with Horizontal():
-                yield Button("Save", id="iso-target-save", variant="primary")
-                yield Button("Cancel", id="iso-target-cancel")
-
-    def on_mount(self) -> None:
-        self.query_one("#iso-target-input", Input).focus()
-
-    @on(Input.Submitted, "#iso-target-input")
-    @on(Button.Pressed, "#iso-target-save")
-    def _save(self) -> None:
-        val = self.query_one("#iso-target-input", Input).value.strip()
-        try:
-            self.ide.session.set_ai_isolated_target(val)
-        except ValueError as exc:
-            self.query_one("#iso-target-error", Static).update(str(exc))
-            return
-        self.dismiss(None)
-
-    @on(Button.Pressed, "#iso-target-cancel")
-    def action_cancel(self) -> None:
-        self.dismiss(None)
-
-
-class AdditionalRootsScreen(ModalScreen[None]):
-    """Configure additional read-only file roots for this workspace."""
-
-    BINDINGS = [Binding("escape", "cancel", "Cancel")]
-    DEFAULT_CSS = """
-    AdditionalRootsScreen { align: center middle; background: $background; }
-    #add-roots-box { width: 80; max-width: 100%; height: auto; max-height: 100%; padding: 1 2; border: round $accent; }
-    #add-roots-box Static { height: auto; margin-top: 1; }
-    #add-roots-input { height: 8; }
-    #add-roots-box Horizontal { height: auto; margin-top: 1; }
-    #add-roots-box Button { margin-right: 1; min-width: 10; }
-    #add-roots-error { color: $error; }
-    """
-
-    def __init__(self, ide: "DataPugApp") -> None:
-        super().__init__()
-        self.ide = ide
-
-    def compose(self) -> ComposeResult:
-        with VerticalScroll(id="add-roots-box"):
-            yield Static("Additional workspace file roots (one absolute path per line)")
-            yield Static("Granted read-only outside the linked dbt project. No ancestor or home-directory scan.")
-            yield DraftTextArea("\n".join(self.ide.session.ai_additional_roots()), id="add-roots-input")
-            yield Static("", id="add-roots-error", markup=False)
-            with Horizontal():
-                yield Button("Save", id="add-roots-save", variant="primary")
-                yield Button("Cancel", id="add-roots-cancel")
-
-    def on_mount(self) -> None:
-        self.query_one("#add-roots-input", TextArea).focus()
-
-    @on(Button.Pressed, "#add-roots-save")
-    def _save(self) -> None:
-        lines = [line.strip() for line in self.query_one("#add-roots-input", TextArea).text.splitlines() if line.strip()]
-        try:
-            self.ide.session.set_ai_additional_roots(lines)
-        except ValueError as exc:
-            self.query_one("#add-roots-error", Static).update(str(exc))
-            return
-        self.ide.ai_chats.providers_changed()
-        self.dismiss(None)
-
-    @on(Button.Pressed, "#add-roots-cancel")
     def action_cancel(self) -> None:
         self.dismiss(None)
 

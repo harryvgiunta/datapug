@@ -51,7 +51,7 @@ def _rendered_lines(editor) -> list[str]:
     return [editor.render_line(y).text for y in range(editor.wrapped_document.height)]
 
 
-def test_ai_review_lock_blocks_typing_revert_preserves_human_edits_and_accept_transitions_to_git_diff(tmp_path):
+def test_ai_review_unlocked_revert_preserves_human_edits_and_accept_transitions_to_git_diff(tmp_path):
     repo = _make_dbt_repo(tmp_path / "shop")
     stg_path = repo / "models" / "staging" / "stg_orders.sql"
     # Make a prior uncommitted human edit before AI runs.
@@ -67,11 +67,11 @@ def test_ai_review_lock_blocks_typing_revert_preserves_human_edits_and_accept_tr
     ai_sql = human_sql.replace("  amount,\n", "  amount * 100 as amount_cents,\n")
 
     async def scenario():
-        app = _app_for_project(tmp_path, repo, auto_accept=True)
+        app = _app_for_project(tmp_path, repo, auto_accept=False)
         install_omp(
             app.session,
             script_steps(
-                [("write_file", {"path": "models/staging/stg_orders.sql", "content": ai_sql})],
+                disk_writes={"models/staging/stg_orders.sql": ai_sql},
                 reply="Updated amount to amount_cents.",
             ),
             config=None,
@@ -85,30 +85,21 @@ def test_ai_review_lock_blocks_typing_revert_preserves_human_edits_and_accept_tr
             await pilot.click("#ai-send")
             await finish_chat(app, pilot)
 
-            # 1) AI edit entered AI_REVIEW, locked the editor, and rendered previous vs new lines!
+            # 1) AI edit entered unlocked AI_REVIEW and rendered previous vs new lines!
             mgr = app.diff_controller.active_manager()
             assert mgr is not None and mgr.mode == DiffMode.AI_REVIEW
             assert app.editor.text == ai_sql
-            assert app.editor.diff_lock_reason
-            assert "AI Review" in app.editor.diff_lock_reason
+            assert not app.editor.diff_lock_reason
+            assert "models/staging/stg_orders.sql" in mgr.locked_ai_paths()
             bar = app.query_one(UnifiedDiffBar)
             assert bar.display
-            assert "ON DISK · REVIEW LOCK" in str(bar.query_one("#diff-mode-badge", Static).content)
+            assert "AI REVIEW" in str(bar.query_one("#diff-mode-badge", Static).content)
             assert "Before AI → working tree" in str(bar.query_one("#diff-mode-badge", Static).content)
             assert "does not stage" in str(bar.query_one("#diff-keep-hint", Static).content)
             rendered = "\n".join(_rendered_lines(app.editor))
             assert "amount," in rendered and "amount_cents" in rendered
 
-            # 2) Typing in a locked AI_REVIEW file is strictly blocked with an unobtrusive prompt!
-            app.editor.focus()
-            app.editor.move_cursor((0, 0))
-            await pilot.press("X", "Y", "Z", "backspace")
-            await pilot.pause()
-            assert app.editor.text == ai_sql
-            status_text = str(app.query_one("#status", Static).content)
-            assert "Keep or Revert" in status_text
-
-            # 3) Follow Up populates AI composer with hunk + prompt context while keeping ai-base fixed!
+            # 2) Follow Up populates AI composer with hunk + prompt context while keeping ai-base fixed!
             base_before = mgr.shadow.ai_base_commit()
             await pilot.click("#diff-follow-up")
             await pilot.pause()
@@ -116,7 +107,7 @@ def test_ai_review_lock_blocks_typing_revert_preserves_human_edits_and_accept_tr
             assert "amount_cents" in composer.text
             assert mgr.shadow.ai_base_commit() == base_before
 
-            # 4) Accepting transitions immediately to GIT_DIFF, clears lock, enables typing,
+            # 3) Accepting transitions immediately to GIT_DIFF,
             #    and shows HEAD..working_tree (including prior human_note + accepted amount_cents)!
             await pilot.click("#diff-accept-hunk")
             await pilot.pause()
@@ -127,7 +118,7 @@ def test_ai_review_lock_blocks_typing_revert_preserves_human_edits_and_accept_tr
             git_rendered = "\n".join(_rendered_lines(app.editor))
             assert "human_note" in git_rendered and "amount_cents" in git_rendered
 
-            # Typing works again immediately!
+            # Typing works cleanly!
             app.editor.focus()
             app.editor.move_cursor((0, 0))
             await pilot.press("-")
@@ -144,41 +135,38 @@ def test_revert_hunk_new_file_and_non_git_workspace_in_tui(tmp_path):
     (home / "dbt_project.yml").write_text("name: plain\nversion: 1.0\nconfig-version: 2\nmodel-paths: [models]\n", encoding="utf-8")
     model = home / "models" / "orders.sql"
     orig_sql = "select 1 as id\n"
-    model.write_text(orig_sql, encoding="utf-8")
+    model.write_text(orig_sql, encoding="utf-8", newline="\n")
     deleted_file = home / "models" / "old.sql"
-    deleted_file.write_text("select 'restore_me'\n", encoding="utf-8")
+    deleted_file.write_text("select 'restore_me'\n", encoding="utf-8", newline="\n")
 
     async def scenario():
-        app = _app_for_project(tmp_path, home, auto_accept=True)
+        app = _app_for_project(tmp_path, home, auto_accept=False)
         async with app.run_test(size=(150, 50)) as pilot:
             app.open_dbt_file(str(home), "models/orders.sql")
             await pilot.pause()
             assert not (home / ".git").exists()
 
-            # Simulate AI modifying orders.sql, creating fresh.sql, and deleting old.sql.
-            targets = ["models/orders.sql", "models/fresh.sql", "models/old.sql"]
-            app.diff_controller.capture_before_ai(str(home), targets, prompt="AI refactor")
-            model.write_text("select 2 as id\n", encoding="utf-8")
-            (home / "models" / "fresh.sql").write_text("select 99\n", encoding="utf-8")
+            # Simulate OMP turn modifying orders.sql, creating fresh.sql, and deleting old.sql.
+            before = app.diff_controller.begin_omp_turn(str(home))
+            model.write_text("select 2 as id\n", encoding="utf-8", newline="\n")
+            (home / "models" / "fresh.sql").write_text("select 99\n", encoding="utf-8", newline="\n")
             deleted_file.unlink()
-            app.editor.load_text("select 2 as id\n")
-            app.diff_controller.finish_ai_write(str(home), targets)
+            app.diff_controller.finish_omp_turn(
+                str(home), before, turn_id="t1", chat_id="c1", chat_title="Refactor",
+                turn_number=1, prompt="AI refactor", auto_apply=False,
+            )
             await pilot.pause()
 
+            mgr = app.diff_controller.active_manager()
             assert not (home / ".git").exists()
-            assert app.editor.diff_lock_reason
-            # Blocked typing in non-Git workspace too!
-            app.editor.focus()
-            await pilot.press("z")
-            await pilot.pause()
-            assert app.editor.text == "select 2 as id\n"
+            assert mgr is not None and mgr.mode == DiffMode.AI_REVIEW and not app.editor.diff_lock_reason
 
-            # Backing out of the group must not change any files or unlock review.
+            # Backing out of the group must not change any files or clear pending review.
             assert "3 files" in str(app.query_one("#diff-bulk", Button).label)
             assert await pilot.click("#diff-bulk")
             await pilot.press("escape")
             assert not app.query_one("#diff-bulk-row").display
-            assert model.read_text() == "select 2 as id\n" and app.editor.diff_lock_reason
+            assert model.read_text() == "select 2 as id\n" and mgr.mode == DiffMode.AI_REVIEW
             assert await pilot.click("#diff-bulk")
             assert not app.query_one("#diff-bar-row").is_on_screen
             assert await pilot.click("#diff-revert-all")
@@ -186,7 +174,7 @@ def test_revert_hunk_new_file_and_non_git_workspace_in_tui(tmp_path):
             assert app.screen.query_one("#dbt-close").has_focus
             assert "models/fresh.sql" in str(app.screen.query_one("#revert-paths", Static).content)
             await pilot.press("enter")
-            assert model.read_text() == "select 2 as id\n" and app.editor.diff_lock_reason
+            assert model.read_text() == "select 2 as id\n" and mgr.mode == DiffMode.AI_REVIEW
             assert (home / "models/fresh.sql").is_file() and not deleted_file.exists()
             assert await pilot.click("#diff-bulk")
             assert await pilot.click("#diff-revert-all")
@@ -196,7 +184,7 @@ def test_revert_hunk_new_file_and_non_git_workspace_in_tui(tmp_path):
             assert app.editor.text == orig_sql
             assert not (home / "models" / "fresh.sql").exists()
             assert deleted_file.read_text(encoding="utf-8") == "select 'restore_me'\n"
-            assert not app.editor.diff_lock_reason
+            assert not mgr.locked_ai_paths()
             assert not (home / ".git").exists()
 
     asyncio.run(scenario())
@@ -210,15 +198,19 @@ def test_external_edit_revert_requires_current_confirmation(tmp_path, action):
     original = path.read_bytes()
 
     async def scenario():
-        app = _app_for_project(tmp_path, repo)
+        app = _app_for_project(tmp_path, repo, auto_accept=False)
         async with app.run_test(size=(150, 50)) as pilot:
             app.open_dbt_file(str(repo), name)
             await pilot.pause()
-            app.diff_controller.capture_before_ai(str(repo), [name])
+            before = app.diff_controller.begin_omp_turn(str(repo))
             path.write_bytes(b'select 2\n')
-            app.editor.load_text('select 2\n')
-            app.diff_controller.finish_ai_write(str(repo), [name])
+            app.diff_controller.finish_omp_turn(
+                str(repo), before, turn_id='t1', chat_id='c1', chat_title='AI',
+                turn_number=1, prompt='edit', auto_apply=False,
+            )
             await pilot.pause()
+            mgr = app.diff_controller.active_manager()
+            assert mgr is not None and name in mgr.locked_ai_paths()
             path.write_bytes(b'select 3\n')
             if action == 'revert-all':
                 assert await pilot.click('#diff-bulk')
@@ -229,7 +221,7 @@ def test_external_edit_revert_requires_current_confirmation(tmp_path, action):
             assert app.focused is app.screen.query_one('#dbt-close')
             await pilot.press('escape' if action == 'revert-all' else 'enter')
             await pilot.pause()
-            assert path.read_bytes() == b'select 3\n' and app.editor.diff_lock_reason
+            assert path.read_bytes() == b'select 3\n' and name in mgr.locked_ai_paths()
 
             if action == 'revert-all':
                 assert await pilot.click('#diff-bulk')
@@ -238,7 +230,7 @@ def test_external_edit_revert_requires_current_confirmation(tmp_path, action):
             path.write_bytes(b'select 4\n')
             assert await pilot.click('#revert-confirm')
             await pilot.pause()
-            assert path.read_bytes() == b'select 4\n' and app.editor.diff_lock_reason
+            assert path.read_bytes() == b'select 4\n' and name in mgr.locked_ai_paths()
 
             if action == 'revert-all':
                 assert await pilot.click('#diff-bulk')
@@ -246,8 +238,71 @@ def test_external_edit_revert_requires_current_confirmation(tmp_path, action):
             await pilot.pause()
             assert await pilot.click('#revert-confirm')
             await pilot.pause()
-            assert path.read_bytes() == original and not app.editor.diff_lock_reason
+            assert path.read_bytes() == original and not mgr.locked_ai_paths()
             assert app.editor.text.replace('\r\n', '\n') == path.read_text(encoding='utf-8')
+
+    asyncio.run(scenario())
+
+
+def test_external_edit_sync_mid_click_still_prompts_revert_and_blocks_keep(tmp_path):
+    """Background external-edit refreshes during a click must reach RevertConflictScreen but still reject Keep."""
+    repo = _make_dbt_repo(tmp_path / "shop")
+    name = "models/staging/stg_orders.sql"
+    path = repo / name
+
+    async def scenario():
+        app = _app_for_project(tmp_path, repo, auto_accept=False)
+        async with app.run_test(size=(150, 50)) as pilot:
+            app.open_dbt_file(str(repo), name)
+            await pilot.pause(0.2)
+            before = app.diff_controller.begin_omp_turn(str(repo))
+            path.write_bytes(b"select 2\n")
+            app.diff_controller.finish_omp_turn(
+                str(repo), before, turn_id="t1", chat_id="c1", chat_title="AI",
+                turn_number=1, prompt="edit", auto_apply=False,
+            )
+            await pilot.pause(0.2)
+            mgr = app.diff_controller.active_manager()
+            assert mgr is not None and name in mgr.locked_ai_paths()
+
+            # 1) External edit detected between MouseDown and Click on Revert edit must still open RevertConflictScreen.
+            path.write_bytes(b"select 3\n")
+            revert_btn = app.query_one("#diff-revert-hunk", Button)
+            assert revert_btn.patch is not None and revert_btn.patch.file is not None
+            assert not revert_btn.patch.file.externally_modified
+            revert_btn.on_mouse_down(events.MouseDown(revert_btn, 0, 0, 0, 0, 1, False, False, False))
+            app.diff_controller.sync_editor(check_external=True)
+            assert revert_btn.patch.file.externally_modified
+            await revert_btn._on_click(events.Click(revert_btn, 0, 0, 0, 0, 1, False, False, False))
+            await pilot.pause()
+            assert isinstance(app.screen, RevertConflictScreen)
+            await pilot.press("escape")
+            await pilot.pause()
+            assert not isinstance(app.screen, RevertConflictScreen)
+
+            # 2) External edit refresh keeps #diff-bulk-row open and still reaches RevertConflictScreen when queued before sync.
+            assert await pilot.click("#diff-bulk")
+            path.write_bytes(b"select 4\n")
+            app.diff_controller.sync_editor(check_external=True)
+            revert_all = app.query_one("#diff-revert-all", Button)
+            assert revert_all.is_on_screen
+            path.write_bytes(b"select 5\n")
+            revert_all.press()
+            app.diff_controller.sync_editor(check_external=True)
+            await pilot.pause()
+            assert isinstance(app.screen, RevertConflictScreen)
+            await pilot.press("escape")
+            await pilot.pause()
+
+            # 3) External edit detected between MouseDown and Click on Keep edit must STILL cancel the click.
+            path.write_bytes(b"select 6\n")
+            keep_btn = app.query_one("#diff-accept-hunk", Button)
+            keep_btn.on_mouse_down(events.MouseDown(keep_btn, 0, 0, 0, 0, 1, False, False, False))
+            app.diff_controller.sync_editor(check_external=True)
+            await keep_btn._on_click(events.Click(keep_btn, 0, 0, 0, 0, 1, False, False, False))
+            await pilot.pause()
+            assert mgr.mode == DiffMode.AI_REVIEW and name in mgr.locked_ai_paths()
+            assert path.read_bytes() == b"select 6\n"
 
     asyncio.run(scenario())
 
@@ -272,7 +327,8 @@ def test_startup_detects_orphaned_ai_base_and_prompts_recovery(tmp_path):
             await pilot.pause()
             mgr = app.diff_controller.active_manager()
             assert mgr is not None and mgr.mode == DiffMode.AI_REVIEW
-            assert app.editor.diff_lock_reason
+            assert not app.editor.diff_lock_reason
+            assert "models/staging/stg_orders.sql" in mgr.locked_ai_paths()
             assert app._dbt_file["path"] == "models/staging/stg_orders.sql"
 
     asyncio.run(scenario())
@@ -286,24 +342,27 @@ def test_deleting_ai_edited_model_restores_git_diff_and_stays_deleted(tmp_path, 
     (repo / neighbor).write_bytes(b"select 45 as human_change\n")
 
     async def scenario():
-        app = _app_for_project(tmp_path, repo)
+        app = _app_for_project(tmp_path, repo, auto_accept=False)
         async with app.run_test(size=(155, 55)) as pilot:
             app.open_dbt_file(str(repo), neighbor)
             await pilot.pause()
-            app.diff_controller.capture_before_ai(str(repo), [model])
+            before = app.diff_controller.begin_omp_turn(str(repo))
             (repo / model).write_bytes(b"select 2 as ai_edit\n")
-            app.diff_controller.finish_ai_write(str(repo), [model])
+            app.diff_controller.finish_omp_turn(
+                str(repo), before, turn_id="t1", chat_id="c1", chat_title="AI",
+                turn_number=1, prompt="edit model", auto_apply=False,
+            )
             mgr = app.diff_controller.active_manager()
-            assert mgr is not None and mgr.is_locked(model)
+            assert mgr is not None and model in mgr.locked_ai_paths()
             if delete == "outside":
                 return
             if delete == "model":
                 app.open_dbt_file(str(repo), model)
                 await pilot.pause()
-                assert app.editor.diff_lock_reason
+                assert not app.editor.diff_lock_reason
                 await choose_action(app, pilot, "dbt-delete-model")
                 await pilot.press("escape")
-                assert (repo / model).exists() and mgr.is_locked(model)
+                assert (repo / model).exists() and model in mgr.locked_ai_paths()
                 await choose_action(app, pilot, "dbt-delete-model")
             else:
                 # Folder deletion also covers reviewed paths without open Pages.
@@ -350,13 +409,15 @@ def test_resume_actual_ai_deletion_shows_removed_lines_and_reverts(tmp_path):
             await pilot.pause()
             assert await pilot.click("#orphan-resume")
             await pilot.pause()
-            assert not path.exists() and app.editor.diff_lock_reason and not app.editor.text
+            mgr = app.diff_controller.active_manager()
+            assert mgr is not None and name in mgr.locked_ai_paths()
+            assert not path.exists() and not app.editor.text
             assert "old_id" in "\n".join(_rendered_lines(app.editor))
             assert await pilot.click("#diff-revert-hunk")
-            assert not path.exists() and app.editor.diff_lock_reason
+            assert not path.exists() and name in mgr.locked_ai_paths()
             assert await pilot.click("#revert-confirm")
             await pilot.pause()
-            assert path.read_bytes() == original and not app.editor.diff_lock_reason
+            assert path.read_bytes() == original and not mgr.locked_ai_paths()
 
     asyncio.run(scenario())
 
@@ -365,18 +426,15 @@ def test_resume_actual_ai_deletion_shows_removed_lines_and_reverts(tmp_path):
 def test_one_resume_click_survives_saved_source_reconnect(tmp_path, sources, monkeypatch, opening):
     repo = _make_dbt_repo(tmp_path / "shop")
     model = "models/staging/stg_orders.sql"
-    yaml = "models/staging/sources.yml"
+    yaml_file = "models/staging/sources.yml"
     updated = (repo / model).read_text().replace("  amount,", "  amount * 100 as amount_cents,")
-    original_yaml = (repo / yaml).read_text(encoding="utf-8", newline="")
-    proposed_yaml = original_yaml.replace("raw_orders", "raw_orders_v2")
+    original_yaml = (repo / yaml_file).read_text(encoding="utf-8", newline="")
     monkeypatch.setattr(PugSplash, "DURATION", 60)
 
     async def scenario():
         saved = Session(sources)
-        saved.update_settings(entry_screen=opening, ai_auto_accept=True)
-        install_omp(saved, script_steps([
-            ("write_file", {"path": model, "content": updated}),
-        ]))
+        saved.update_settings(entry_screen=opening, ai_auto_accept=False)
+        install_omp(saved, script_steps(disk_writes={model: updated}, reply="Updated orders."))
         previous = DataPugApp(saved)
         async with previous.run_test(size=(158, 55)) as pilot:
             assert previous.set_dbt_enabled(True)
@@ -384,15 +442,9 @@ def test_one_resume_click_survives_saved_source_reconnect(tmp_path, sources, mon
             previous.open_dbt_file(str(repo), model)
             await send_chat(previous, pilot, "Update orders")
             await pilot.pause()
-            saved.update_settings(ai_auto_accept=False)
-            install_omp(saved, script_steps([
-                ("write_file", {"path": yaml, "content": proposed_yaml}),
-            ]))
-            previous.ai_chats.providers_changed()
-            previous.open_dbt_file(str(repo), yaml)
-            await send_chat(previous, pilot, "Update source yaml")
+            previous.open_dbt_file(str(repo), yaml_file)
             await pilot.pause()
-            assert previous.editor.pending_patch and (repo / model).read_text() == updated
+            assert (repo / model).read_text() == updated
 
         # Hold the real saved-source reconnect across the click. Its progress
         # must not displace Resume or vanish when the dialog is dismissed.
@@ -413,25 +465,23 @@ def test_one_resume_click_survives_saved_source_reconnect(tmp_path, sources, mon
                 await pilot.pause()
             assert isinstance(app.screen, OrphanedReviewScreen)
             assert not app.screen.query(connection.ConnectionProgress)
-            assert app._dbt_file["path"] == yaml and not app.session.source_connected()
+            assert app._dbt_file["path"] == yaml_file and not app.session.source_connected()
             # Pilot.click bypasses App.on_event, where opening gestures are consumed.
             x, y = app.screen.query_one("#orphan-resume", Button).content_region.offset
             for event in (events.MouseDown, events.MouseUp):
                 app.post_message(event(None, x + 1, y, 0, 0, 1, False, False, False))
             await pilot.pause()
+            mgr = app.diff_controller.active_manager()
             assert not isinstance(app.screen, OrphanedReviewScreen)
-            assert app._dbt_file["path"] == model and app.editor.diff_lock_reason
+            assert app._dbt_file["path"] == model and mgr is not None and model in mgr.locked_ai_paths()
             assert app.query_one("#diff-accept-hunk", Button).is_on_screen
             assert "amount_cents" in "\n".join(_rendered_lines(app.editor))
             release.set()
             await app.workers.wait_for_complete()
             await pilot.pause()
-            assert app.session.source_connected() and app.editor.diff_lock_reason
+            assert app.session.source_connected() and model in mgr.locked_ai_paths()
             assert app.query_one("#diff-revert-hunk", Button).is_on_screen
-            app.open_dbt_file(str(repo), yaml)
-            await pilot.pause()
-            assert app.editor.pending_patch and app.editor.pending_patch.after == proposed_yaml
-            assert (repo / yaml).read_text(encoding="utf-8", newline="") == original_yaml and not app.session.history
+            assert (repo / yaml_file).read_text(encoding="utf-8", newline="") == original_yaml and not app.session.history
 
     asyncio.run(scenario())
 
@@ -1186,19 +1236,22 @@ def test_backslash_commands_with_git_diff_leave_no_command_in_draft_or_file(tmp_
 
 
 
-def test_queued_revert_never_follows_a_different_locked_file(tmp_path):
+def test_queued_revert_never_follows_a_different_pending_file(tmp_path):
     repo = _make_dbt_repo(tmp_path / "shop")
     first, second = "models/staging/stg_orders.sql", "models/marts/dim_rollup.sql"
 
     async def scenario():
-        app = _app_for_project(tmp_path, repo)
+        app = _app_for_project(tmp_path, repo, auto_accept=False)
         async with app.run_test(size=(150, 50)) as pilot:
             await pilot.pause()
             controller = app.diff_controller
-            controller.capture_before_ai(str(repo), (first, second))
+            before = controller.begin_omp_turn(str(repo))
             for path in (first, second):
                 (repo / path).write_bytes(b"select 88 as order_id\n")
-            controller.finish_ai_write(str(repo), (first, second))
+            controller.finish_omp_turn(
+                str(repo), before, turn_id="t1", chat_id="c1", chat_title="AI",
+                turn_number=1, prompt="edit two", auto_apply=False,
+            )
             app.open_dbt_file(str(repo), first)
             await pilot.pause()
             button = app.query_one("#diff-revert-hunk", Button)
@@ -1214,20 +1267,20 @@ def test_queued_revert_never_follows_a_different_locked_file(tmp_path):
             (repo / second).write_bytes(b"select 99 as order_id\n")
             app.query_one("#diff-accept-hunk", Button).press()
             await pilot.pause()
-            assert controller.active_manager().is_locked(second)
+            assert second in controller.active_manager().locked_ai_paths()
             assert app.query_one("#diff-external-warning").is_on_screen
             assert (repo / second).read_bytes() == b"select 99 as order_id\n"
 
     asyncio.run(scenario())
 
 
-def test_keep_and_stage_and_click_away_auto_accept_streamlined_flow(tmp_path):
-    """Auto-accept works even when clicked away + Keep & Stage stages in one click; manual Apply unlocks straight to GIT_DIFF."""
+def test_keep_and_stage_and_click_away_streamlined_flow(tmp_path):
+    """Click-away OMP turns finish cleanly: Pending review offers Keep & Stage; Auto-Apply lands in GIT_DIFF with Stage."""
     repo = _make_dbt_repo(tmp_path / "shop")
     orders = "models/staging/stg_orders.sql"
     rollup = "models/marts/dim_rollup.sql"
-    updated_orders = (repo / orders).read_text(encoding="utf-8") + "-- auto-applied while away\n"
-    updated_rollup = (repo / rollup).read_text(encoding="utf-8") + "-- manually applied 1-step\n"
+    updated_orders = (repo / orders).read_text(encoding="utf-8") + "-- pending while away\n"
+    updated_rollup = (repo / rollup).read_text(encoding="utf-8") + "-- auto-applied 1-step\n"
 
     async def scenario():
         started = asyncio.Event()
@@ -1237,12 +1290,12 @@ def test_keep_and_stage_and_click_away_auto_accept_streamlined_flow(tmp_path):
             pid = str(frame.get("id") or "")
             started.set()
             await proceed.wait()
-            await transport.call_host_tool("write_file", {"path": orders, "content": updated_orders})
+            (repo / orders).write_text(updated_orders, encoding="utf-8")
+            await transport.emit_native_tool("edit", {"path": orders})
             await transport.emit_text("Updated orders.")
             await transport.finish_turn(pid, status="completed", settled=True)
 
-        app = _app_for_project(tmp_path, repo)
-        app.session.update_settings(ai_auto_accept=True)
+        app = _app_for_project(tmp_path, repo, auto_accept=False)
         install_omp(app.session, delayed_turn)
         async with app.run_test(size=(155, 52)) as pilot:
             app.open_dbt_file(str(repo), orders)
@@ -1251,17 +1304,17 @@ def test_keep_and_stage_and_click_away_auto_accept_streamlined_flow(tmp_path):
             app.ai_panel.query_one("#ai-input", TextArea).load_text("Annotate orders")
             app.ai_panel.action_send()
             await asyncio.wait_for(started.wait(), 3)
-            # User clicks away to a different file and hides the AI panel while AI is running!
+            # User clicks away to a different file and hides the AI panel while OMP is running!
             app.open_dbt_file(str(repo), rollup)
             app.ai_panel.action_close()
             await pilot.pause()
             proceed.set()
             await finish_chat(app, pilot)
             await pilot.pause(0.15)
-            # Auto-accept STILL applied the file and entered AI_REVIEW!
+            # Pending review recorded orders while user was away!
             assert (repo / orders).read_text(encoding="utf-8") == updated_orders
             mgr = app.diff_controller.active_manager()
-            assert mgr is not None and mgr.mode == DiffMode.AI_REVIEW and mgr.is_locked(orders)
+            assert mgr is not None and mgr.mode == DiffMode.AI_REVIEW and orders in mgr.locked_ai_paths()
 
             # Open edited file -> one-click Keep & Stage resolves review AND stages in Git!
             app.open_dbt_file(str(repo), orders)
@@ -1269,24 +1322,23 @@ def test_keep_and_stage_and_click_away_auto_accept_streamlined_flow(tmp_path):
             assert app.query_one("#diff-accept-stage", Button).is_on_screen
             assert await pilot.click("#diff-accept-stage")
             await pilot.pause(0.2)
-            assert mgr.mode == DiffMode.GIT_DIFF and not mgr.is_locked(orders)
+            assert mgr.mode == DiffMode.GIT_DIFF and not mgr.locked_ai_paths()
             assert not app.editor.diff_lock_reason
             staged = _git(repo, "diff", "--cached", "--name-only").splitlines()
             assert orders in staged
 
-            # Manual Apply (auto_accept=False) writes directly unlocked into GIT_DIFF (no redundant AI_REVIEW lock)
+            # Auto-Apply ON writes directly into unlocked GIT_DIFF (recorded in turn history)
             # and offers 1-click Stage file right in UnifiedDiffBar!
-            app.session.update_settings(ai_auto_accept=False)
-            install_omp(app.session, script_steps([("write_file", {"path": rollup, "content": updated_rollup})]))
+            app.session.update_settings(ai_auto_accept=True)
+            install_omp(app.session, script_steps(disk_writes={rollup: updated_rollup}, reply="Updated rollup."))
             app.ai_chats.providers_changed()
             app.open_dbt_file(str(repo), rollup)
             await send_chat(app, pilot, "Annotate rollup")
-            assert await pilot.click("#ai-apply")
             await pilot.pause(0.2)
             await app.workers.wait_for_complete()
             await pilot.pause(0.1)
             assert (repo / rollup).read_text(encoding="utf-8") == updated_rollup
-            assert mgr.mode == DiffMode.GIT_DIFF and not mgr.is_locked(rollup)
+            assert mgr.mode == DiffMode.GIT_DIFF and not mgr.locked_ai_paths()
             assert not app.editor.diff_lock_reason
             assert app.query_one("#diff-stage-file", Button).is_on_screen
             assert await pilot.click("#diff-stage-file")

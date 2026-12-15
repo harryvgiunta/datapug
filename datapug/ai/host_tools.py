@@ -1,9 +1,10 @@
-"""Generic permission-gated host capability broker for OMP sessions.
+"""Thin DataPug host capability broker for OMP sessions.
 
-Every model-reachable file, virtual-draft, database, dbt and shell operation
-routes through HostToolBroker, enforcing source identity, cancellation
-generation, live disclosure/execution grants, CredentialEcho screening, and
-non-blocking bounded DB access.
+Handles ONLY DataPug-owned state that does not exist as ordinary workspace files:
+- Live database session inspection & bounded read-only checks (Postgres / DuckDB / D1)
+- Unlinked scratch SQL query tabs and local `@param` reusable query functions
+
+Filesystem edits, search, and shell/dbt commands run natively inside OMP.
 """
 from __future__ import annotations
 
@@ -35,16 +36,49 @@ from .catalog import index_metadata
 from .client import CredentialEcho, reject_credentials
 from .dbt_validation import DbtJinjaError, validate_dbt_sql
 from .omp_rpc import HostToolResult, HostToolSpec
-from .overlay import OverlayError, StagedFunctionDraft, WorkspaceOverlay
-from .sandbox import SandboxRunner
 
 SCHEMA_PAGE_LIMIT = 262_144
+INLINE_SCHEMA_TABLE_LIMIT = 30
 MAX_RESULT_CHARS = 1_048_576
 MAX_QUERY_CHARS = 524_288
 CHAT_HISTORY_LIMIT = 10
 
-DbtRunnerCallback = Callable[[str, str, str], Awaitable[dict[str, Any]]]
-SaveFunctionApprover = Callable[[StagedFunctionDraft], Awaitable[tuple[bool, str]]]
+HOST_SQL_TOOLS: tuple[str, ...] = (
+    "read_current_sql",
+    "edit_current_sql",
+    "create_sql_page",
+    "list_local_functions",
+    "edit_function_draft",
+    "save_local_function",
+)
+HOST_DB_TOOLS: tuple[str, ...] = (
+    "inspect_schema",
+    "refresh_schema",
+    "validate_sql",
+    "explain_query",
+    "test_query",
+    "sample_table",
+    "profile_table",
+    "read_query_history",
+)
+ALL_HOST_TOOLS: tuple[str, ...] = HOST_SQL_TOOLS + HOST_DB_TOOLS
+
+
+@dataclass(frozen=True)
+class FunctionDraftUpdate:
+    name: str
+    params: tuple[str, ...]
+    param_types: tuple[str, ...]
+    body: str
+    description: str = ""
+    arguments: str = ""
+
+
+ReadSqlCallback = Callable[[], dict[str, Any]]
+EditSqlCallback = Callable[[str, str], Awaitable[dict[str, Any]]]
+CreatePageCallback = Callable[[str, str, str], Awaitable[dict[str, Any]]]
+EditFunctionCallback = Callable[[FunctionDraftUpdate], Awaitable[dict[str, Any]]]
+SaveFunctionCallback = Callable[[FnDef], Awaitable[tuple[bool, str]]]
 RefreshSchemaCallback = Callable[[], Awaitable[str | None]]
 
 
@@ -84,7 +118,7 @@ class ToolReceipt:
 
 
 class HostToolBroker:
-    """Authoritative DataPug tool router for one OMP agent task."""
+    """Thin permission-gated DataPug host tool router for DB & scratch-SQL/function ops."""
 
     def __init__(
         self,
@@ -92,33 +126,33 @@ class HostToolBroker:
         session: Any,
         source: DataSource,
         source_key: str,
-        overlay: WorkspaceOverlay,
-        sandbox: SandboxRunner,
         generation_check: Callable[[], bool],
         credentials: tuple[str, ...] = (),
-        allow_file_tools: bool = True,
+        allow_sql_tools: bool = True,
         allow_db_tools: bool = True,
-        allow_dbt_tools: bool = False,
-        allow_shell_tool: bool = False,
-        dbt_runner: DbtRunnerCallback | None = None,
-        save_function_approver: SaveFunctionApprover | None = None,
-        refresh_schema_callback: RefreshSchemaCallback | None = None,
+        allowed_tools: frozenset[str] | None = None,
+        read_current_sql_cb: ReadSqlCallback | None = None,
+        edit_current_sql_cb: EditSqlCallback | None = None,
+        create_sql_page_cb: CreatePageCallback | None = None,
+        edit_function_draft_cb: EditFunctionCallback | None = None,
+        save_function_cb: SaveFunctionCallback | None = None,
+        refresh_schema_cb: RefreshSchemaCallback | None = None,
         on_receipt: Callable[[ToolReceipt], None] | None = None,
     ) -> None:
         self.session = session
         self.source = source
         self.source_key = source_key
-        self.overlay = overlay
-        self.sandbox = sandbox
         self._generation_check = generation_check
         self._credentials = credentials
-        self.allow_file_tools = allow_file_tools
+        self.allow_sql_tools = allow_sql_tools
         self.allow_db_tools = allow_db_tools
-        self.allow_dbt_tools = allow_dbt_tools
-        self.allow_shell_tool = allow_shell_tool
-        self._dbt_runner = dbt_runner
-        self._save_function_approver = save_function_approver
-        self._refresh_schema_callback = refresh_schema_callback
+        self._allowed_tools = allowed_tools
+        self._read_current_sql_cb = read_current_sql_cb
+        self._edit_current_sql_cb = edit_current_sql_cb
+        self._create_sql_page_cb = create_sql_page_cb
+        self._edit_function_draft_cb = edit_function_draft_cb
+        self._save_function_cb = save_function_cb
+        self._refresh_schema_cb = refresh_schema_cb
         self._on_receipt = on_receipt
         self._history_grant: int | None = (
             session.chat_history_grant(source_key) if hasattr(session, "chat_history_grant") else None
@@ -127,6 +161,7 @@ class HostToolBroker:
         self.query_checks: dict[str, dict[str, Any]] = {}
         self.saved_functions: dict[str, FnDef] = {}
         self.in_flight_db_tasks: set[asyncio.Task[Any]] = set()
+        self._cached_specs: list[HostToolSpec] | None = None
 
     def _source_valid(self) -> str | None:
         if not self._generation_check():
@@ -136,114 +171,41 @@ class HostToolBroker:
             return "The active data source changed; start a fresh request."
         return None
 
+    def _tool_permitted(self, name: str) -> bool:
+        return self._allowed_tools is None or name in self._allowed_tools
+
     def tool_specs(self) -> list[HostToolSpec]:
         specs: list[HostToolSpec] = []
-        if self.allow_file_tools and self.overlay.dbt_enabled:
-            specs.extend([
-                HostToolSpec(
-                    "list_files",
-                    "List authorized project files (respects .dbtignore and secret exclusions).",
-                    {
-                        "type": "object",
-                        "properties": {
-                            "prefix": {"type": "string"},
-                            "limit": {"type": "integer", "minimum": 1, "maximum": 10000},
-                        },
-                    },
-                ),
-                HostToolSpec(
-                    "read_file",
-                    "Read an authorized project file (returns staged/unsaved editor draft when newer than disk; CSVs are header-only unless raw data granted).",
-                    {
-                        "type": "object",
-                        "properties": {
-                            "path": {"type": "string"},
-                            "offset": {"type": "integer", "minimum": 0},
-                            "limit": {"type": "integer", "minimum": 1, "maximum": 1000000},
-                        },
-                        "required": ["path"],
-                    },
-                ),
-                HostToolSpec(
-                    "search_files",
-                    "Search authorized project files (includes staged edits and live unsaved editor drafts).",
-                    {
-                        "type": "object",
-                        "properties": {
-                            "query": {"type": "string"},
-                            "regex": {"type": "boolean"},
-                            "glob": {"type": "string"},
-                            "max_matches": {"type": "integer", "minimum": 1, "maximum": 2000},
-                        },
-                        "required": ["query"],
-                    },
-                ),
-                HostToolSpec(
-                    "write_file",
-                    "Stage a new file or full file replacement in the isolated overlay (never mutates host disk until Apply).",
-                    {
-                        "type": "object",
-                        "properties": {
-                            "path": {"type": "string"},
-                            "content": {"type": "string"},
-                            "create_only": {"type": "boolean"},
-                        },
-                        "required": ["path", "content"],
-                    },
-                ),
-                HostToolSpec(
-                    "edit_file",
-                    "Apply one exact unique text replacement to a file in the isolated overlay (never mutates host disk until Apply).",
-                    {
-                        "type": "object",
-                        "properties": {
-                            "path": {"type": "string"},
-                            "old_text": {"type": "string"},
-                            "new_text": {"type": "string"},
-                        },
-                        "required": ["path", "old_text", "new_text"],
-                    },
-                ),
-                HostToolSpec(
-                    "delete_file",
-                    "Stage deleting a project file in the isolated overlay.",
-                    {
-                        "type": "object",
-                        "properties": {"path": {"type": "string"}},
-                        "required": ["path"],
-                    },
-                ),
-                HostToolSpec(
-                    "move_file",
-                    "Stage moving/renaming a project file in the isolated overlay without overwriting an occupied destination.",
-                    {
-                        "type": "object",
-                        "properties": {
-                            "source": {"type": "string"},
-                            "destination": {"type": "string"},
-                        },
-                        "required": ["source", "destination"],
-                    },
-                ),
-            ])
-        if self.allow_file_tools:
-            specs.extend([
+        if self.allow_sql_tools:
+            sql_specs = [
                 HostToolSpec(
                     "read_current_sql",
-                    "Read the currently open SQL query page or function body draft and its dialect/version.",
+                    "Read the currently open SQL query tab or local function draft, plus dialect and server version.",
                     {"type": "object", "properties": {}},
                 ),
                 HostToolSpec(
-                    "stage_sql_page",
-                    "Stage a proposed native SQL edit for the current page (omit title) or a named query page (provide title) for Apply/review.",
+                    "edit_current_sql",
+                    "Update the active unlinked SQL query tab directly (with undo checkpoint; never executes SQL). Returns lexical and plan-only validation receipts.",
                     {
                         "type": "object",
                         "properties": {
                             "sql": {"type": "string"},
-                            "title": {"type": "string"},
                             "description": {"type": "string"},
                         },
                         "required": ["sql"],
+                    },
+                ),
+                HostToolSpec(
+                    "create_sql_page",
+                    "Create a new named SQL query tab in the workspace (never executes SQL).",
+                    {
+                        "type": "object",
+                        "properties": {
+                            "title": {"type": "string"},
+                            "sql": {"type": "string"},
+                            "description": {"type": "string"},
+                        },
+                        "required": ["title", "sql"],
                     },
                 ),
                 HostToolSpec(
@@ -255,8 +217,8 @@ class HostToolBroker:
                     },
                 ),
                 HostToolSpec(
-                    "stage_function_draft",
-                    "Stage proposed local function form fields (name, typed params, SQL body, description) as an unsaved draft only.",
+                    "edit_function_draft",
+                    "Update the local function editor form fields (name, typed params, SQL body, description) as an unsaved draft only.",
                     {
                         "type": "object",
                         "properties": {
@@ -270,8 +232,8 @@ class HostToolBroker:
                     },
                 ),
                 HostToolSpec(
-                    "request_save_function",
-                    "Request explicit user approval to persist a source-scoped local function definition (never executes SQL).",
+                    "save_local_function",
+                    "Persist a source-scoped local @param query function definition (never executes SQL).",
                     {
                         "type": "object",
                         "properties": {
@@ -283,16 +245,18 @@ class HostToolBroker:
                         "required": ["name", "parameters", "body"],
                     },
                 ),
-            ])
+            ]
+            specs.extend(s for s in sql_specs if self._tool_permitted(s.name))
         if self.allow_db_tools:
-            specs.extend([
+            db_specs = [
                 HostToolSpec(
                     "inspect_schema",
-                    "Inspect permitted cached table/column/index/FK metadata for the active source (never reconnects or reads user rows).",
+                    "Inspect permitted cached table/column/index/FK metadata for the active source. Pass `table` or `tables` for full details, or omit for a summary (inline columns included for small schemas).",
                     {
                         "type": "object",
                         "properties": {
                             "table": {"type": "string"},
+                            "tables": {"type": "array", "items": {"type": "string"}, "maxItems": 32},
                             "query": {"type": "string"},
                             "offset": {"type": "integer", "minimum": 0},
                         },
@@ -360,9 +324,9 @@ class HostToolBroker:
                         "properties": {"query": {"type": "string"}},
                     },
                 ),
-            ])
+            ]
             if self.source.dialect == "postgres" and self.session.ai_test_queries:
-                specs.append(
+                db_specs.append(
                     HostToolSpec(
                         "explain_query",
                         "Run PostgreSQL EXPLAIN (FORMAT JSON, ANALYZE FALSE) on one read-only query (plan estimate only, no rows read; requires SQL validation permission).",
@@ -374,42 +338,8 @@ class HostToolBroker:
                         },
                     )
                 )
-        if self.allow_dbt_tools and self._dbt_runner is not None and self.overlay.dbt_enabled:
-            specs.append(
-                HostToolSpec(
-                    "run_dbt",
-                    "Request explicit user approval to execute a focused dbt command on the resolved target and await real sanitized pass/fail receipts.",
-                    {
-                        "type": "object",
-                        "properties": {
-                            "command": {"type": "string", "enum": ["list", "compile", "run", "build", "test", "debug"]},
-                            "selection": {"type": "string"},
-                            "scope": {"type": "string", "enum": ["selection", "current", "project"]},
-                        },
-                        "required": ["command"],
-                    },
-                )
-            )
-        if self.allow_shell_tool and self.sandbox.mode in {"sandbox", "trusted_host"}:
-            desc = (
-                "Run a bounded command inside the isolated Tier 2 container sandbox over the staged workspace overlay."
-                if self.sandbox.mode == "sandbox"
-                else "Run a command in Tier 3 Trusted Host mode (scrubbed provider credentials; host code is uncontained)."
-            )
-            specs.append(
-                HostToolSpec(
-                    "run_command",
-                    desc,
-                    {
-                        "type": "object",
-                        "properties": {
-                            "command": {"type": "string"},
-                            "timeout": {"type": "integer", "minimum": 1, "maximum": 3600},
-                        },
-                        "required": ["command"],
-                    },
-                )
-            )
+            specs.extend(s for s in db_specs if self._tool_permitted(s.name))
+        self._cached_specs = specs
         return specs
 
     def _record(self, tool: str, ok: bool, summary: str, data: dict[str, Any] | None = None) -> None:
@@ -441,7 +371,7 @@ class HostToolBroker:
             reject_credentials(args, self._credentials)
         except CredentialEcho:
             return self._encode_result(tool_name, {"error": "Tool arguments contained a configured credential."}, is_error=True)
-        allowed_names = {s.name for s in self.tool_specs()}
+        allowed_names = {s.name for s in (self._cached_specs if self._cached_specs is not None else self.tool_specs())}
         if tool_name not in allowed_names:
             if tool_name == "explain_query":
                 reason = (
@@ -455,7 +385,7 @@ class HostToolBroker:
             result = await self._dispatch(tool_name, args)
         except asyncio.CancelledError:
             raise
-        except (OverlayError, ValueError) as exc:
+        except ValueError as exc:
             self._record(tool_name, False, str(exc))
             return self._encode_result(tool_name, {"error": str(exc)}, is_error=True)
         except Exception:
@@ -468,58 +398,42 @@ class HostToolBroker:
         return self._encode_result(tool_name, result, is_error=is_err)
 
     async def _dispatch(self, name: str, args: dict[str, Any]) -> dict[str, Any]:
-        # Overlay file tools
-        if name == "list_files":
-            files = self.overlay.list_files(str(args.get("prefix") or ""), limit=int(args.get("limit") or 2000))
-            return {"files": files, "count": len(files)}
-        if name == "read_file":
-            return self.overlay.read_file(
-                str(args["path"]), offset=int(args.get("offset") or 0), limit=int(args.get("limit") or 262_144)
-            )
-        if name == "search_files":
-            matches = self.overlay.search_files(
-                str(args["query"]),
-                regex=bool(args.get("regex", False)),
-                glob=str(args.get("glob") or ""),
-                max_matches=int(args.get("max_matches") or 500),
-            )
-            return {"matches": matches, "count": len(matches)}
-        if name == "write_file":
-            staged = self.overlay.write_file(
-                str(args["path"]), str(args["content"]), create_only=bool(args.get("create_only", False))
-            )
-            return {"staged": True, "path": staged.path, "is_new": staged.is_new, "staged_count": len(self.overlay.staged_files)}
-        if name == "edit_file":
-            staged = self.overlay.edit_file(str(args["path"]), str(args["old_text"]), str(args["new_text"]))
-            return {"staged": True, "path": staged.path, "staged_count": len(self.overlay.staged_files)}
-        if name == "delete_file":
-            staged = self.overlay.delete_file(str(args["path"]))
-            return {"staged": True, "path": staged.path, "deleted": True}
-        if name == "move_file":
-            deleted, created = self.overlay.move_file(str(args["source"]), str(args["destination"]))
-            return {"staged": True, "source": deleted.path, "destination": created.path}
-
-        # Virtual draft & function tools
+        # Virtual scratch SQL & local function tools
         if name == "read_current_sql":
+            if self._read_current_sql_cb is not None:
+                return self._read_current_sql_cb()
             return {
                 "dialect": self.source.dialect,
                 "server_version": self.source.server_version or "disconnected",
-                "sql": self.overlay.staged_sql if self.overlay.staged_sql is not None else self.overlay.current_sql,
-                "function_draft": self.overlay.current_function,
+                "sql": "",
             }
-        if name == "stage_sql_page":
+        if name == "edit_current_sql":
             sql = str(args["sql"])
-            title = str(args.get("title") or "")
             desc = str(args.get("description") or "")
-            # Check offline lexical validity before staging (warnings kept transparent)
-            doc = parse_sql(sql, self._current_functions(), dialect=self.source.dialect)
-            staged_q = self.overlay.stage_sql_page(sql, title=title, description=desc)
-            return {
-                "staged": True,
-                "title": staged_q.title or "Current query",
-                "lexical_valid": not bool(doc.errors),
-                "lexical_error": f"line {doc.errors[0].line}: {doc.errors[0].message}" if doc.errors else None,
-            }
+            if not sql.strip():
+                return {"error": "SQL text must be nonempty."}
+            if len(sql) > MAX_QUERY_CHARS:
+                return {"error": f"SQL exceeds {MAX_QUERY_CHARS:,} characters."}
+            check = await self._validate_sql({"sql": sql})
+            if self._edit_current_sql_cb is None:
+                return {"error": "No editable scratch SQL tab is open; for dbt project files use native edit/write tools."}
+            updated = await self._edit_current_sql_cb(sql, desc)
+            return {**updated, "validation": check}
+        if name == "create_sql_page":
+            title = str(args.get("title") or "").strip()[:120]
+            sql = str(args["sql"])
+            desc = str(args.get("description") or "")
+            if not title:
+                return {"error": "Provide a nonempty title for the new SQL query tab."}
+            if not sql.strip():
+                return {"error": "SQL text must be nonempty."}
+            if len(sql) > MAX_QUERY_CHARS:
+                return {"error": f"SQL exceeds {MAX_QUERY_CHARS:,} characters."}
+            check = await self._validate_sql({"sql": sql})
+            if self._create_sql_page_cb is None:
+                return {"error": "Creating SQL query tabs is unavailable in this view."}
+            created = await self._create_sql_page_cb(title, sql, desc)
+            return {**created, "validation": check}
         if name == "list_local_functions":
             q = str(args.get("query") or "").casefold()
             items = [
@@ -533,7 +447,7 @@ class HostToolBroker:
                 if q in (fn.name + " " + fn.doc).casefold()
             ][:20]
             return {"functions": items}
-        if name in {"stage_function_draft", "request_save_function"}:
+        if name in {"edit_function_draft", "save_local_function"}:
             fn_name = str(args["name"]).strip()
             names, kinds = _parse_fn_params(list(args.get("parameters") or []))
             body = str(args["body"])
@@ -544,24 +458,26 @@ class HostToolBroker:
                 validate_function(fn, self._current_functions(), dialect=self.source.dialect)
             except SqlError as exc:
                 return {"error": str(exc)}
-            draft = self.overlay.stage_function_draft(
-                name=fn.name,
-                params=list(fn.params),
-                param_types=list(fn.param_types),
-                body=fn.body,
-                description=fn.doc,
-                arguments=arguments,
-                save_requested=(name == "request_save_function"),
-            )
-            if name == "stage_function_draft":
-                return {"staged": True, "name": draft.name, "saved": False}
-            if self._save_function_approver is None:
-                return {"staged": True, "saved": False, "note": "Proposed function save awaits manual Save function approval in chat."}
-            approved, msg = await self._save_function_approver(draft)
-            if not approved:
-                return {"saved": False, "error": msg or "Function save declined by user."}
+            if name == "edit_function_draft":
+                if self._edit_function_draft_cb is None:
+                    return {"error": "Open a function draft to edit its fields, or use save_local_function."}
+                return await self._edit_function_draft_cb(
+                    FunctionDraftUpdate(
+                        name=fn.name,
+                        params=fn.params,
+                        param_types=fn.param_types,
+                        body=fn.body,
+                        description=fn.doc,
+                        arguments=arguments,
+                    )
+                )
+            if self._save_function_cb is None:
+                return {"saved": False, "error": "Saving local functions is unavailable in this context."}
+            saved, msg = await self._save_function_cb(fn)
+            if not saved:
+                return {"saved": False, "error": msg or "Function save declined."}
             self.saved_functions[fn.name] = fn
-            return {"saved": True, "name": fn.name}
+            return {"saved": True, "name": fn.name, "note": msg or "Saved function definition without executing SQL."}
 
         # Database inspection & check tools
         if name == "inspect_schema":
@@ -573,9 +489,9 @@ class HostToolBroker:
                 return {"error": "Share schema metadata is turned off in Settings → Data & Execution Permissions."}
             if self.source.con is None:
                 return {"error": "Source is disconnected; cannot refresh live schema."}
-            if self._refresh_schema_callback is None:
+            if self._refresh_schema_cb is None:
                 return {"refreshed": False, "error": "Live schema refresh is unavailable in this session."}
-            err = await self._refresh_schema_callback()
+            err = await self._refresh_schema_cb()
             if err:
                 return {"refreshed": False, "error": err}
             return {"refreshed": True, "table_count": len(self.source.datasets)}
@@ -618,82 +534,104 @@ class HostToolBroker:
                     for e in recent if not q or q in e.doc.casefold()
                 ],
             }
-        if name == "run_dbt":
-            assert self._dbt_runner is not None
-            return await self._dbt_runner(
-                str(args["command"]),
-                str(args.get("selection") or ""),
-                str(args.get("scope") or "selection"),
-            )
-        if name == "run_command":
-            outcome = await self.sandbox.run_command(
-                str(args["command"]),
-                timeout=int(args["timeout"]) if args.get("timeout") is not None else None,
-            )
-            return {
-                "mode": self.sandbox.mode,
-                "exit_code": outcome.exit_code,
-                "stdout": outcome.stdout,
-                "stderr": outcome.stderr,
-                "timed_out": outcome.timed_out,
-                "truncated": outcome.truncated,
-                "changed_files": list(outcome.changed_files),
-                "limiting_resource": outcome.limiting_resource,
-            }
         return {"error": f"Unknown host tool: {name}"}
 
     def _current_functions(self) -> dict[str, FnDef]:
         functions = self.session.functions_for(self.source.id)
         return functions | self.saved_functions if self.saved_functions else functions
 
+    def _table_detail_record(self, table_name: str, entry: dict[str, Any], *, query: str = "", offset: int = 0) -> tuple[dict[str, Any], int | None]:
+        cols = [
+            {"name": c.name, "type": c.type}
+            for c in entry["columns"]
+            if not query or query in c.name.casefold()
+        ]
+        page_cols = cols[offset : offset + 200]
+        next_offset = offset + 200 if offset + 200 < len(cols) else None
+        record: dict[str, Any] = {
+            "name": table_name,
+            "description": str(entry.get("doc") or "")[:512],
+            "columns": page_cols,
+            "column_count": len(entry["columns"]),
+            "foreign_keys": [
+                {"columns": list(fk.columns), "target": fk.target_table, "target_columns": list(fk.target_columns)}
+                for fk in entry.get("foreign_keys", ())[:32]
+            ],
+        }
+        if self.source.dialect == "postgres":
+            record.update(
+                kind=entry.get("kind", "table"),
+                partition_parent=entry.get("partition_parent"),
+                **index_metadata(entry.get("indexes", ())),
+            )
+        return record, next_offset
+
     def _inspect_schema(self, args: dict[str, Any]) -> dict[str, Any]:
         table_name = args.get("table")
+        raw_tables = args.get("tables")
         query = str(args.get("query") or "").strip().casefold()
         offset = max(0, int(args.get("offset") or 0))
         datasets = self.source.datasets
         tables: list[dict[str, Any]] = []
         next_offset: int | None = None
-        if not table_name:
+
+        requested: list[str] = []
+        if isinstance(table_name, str) and table_name.strip():
+            requested.append(table_name.strip())
+        if isinstance(raw_tables, list):
+            for item in raw_tables[:32]:
+                if isinstance(item, str) and item.strip() and item.strip() not in requested:
+                    requested.append(item.strip())
+
+        if requested:
+            budget = 0
+            for idx, name in enumerate(requested):
+                entry = datasets.get(name)
+                if entry is None:
+                    continue
+                rec, col_next = self._table_detail_record(name, entry, query=query, offset=offset if len(requested) == 1 else 0)
+                size = len(json.dumps(rec, ensure_ascii=False))
+                if tables and budget + size > SCHEMA_PAGE_LIMIT:
+                    next_offset = idx
+                    break
+                tables.append(rec)
+                budget += size
+                if len(requested) == 1:
+                    next_offset = col_next
+        else:
             matches = [
-                {"name": name, "column_count": len(entry["columns"])}
+                (name, entry)
                 for name, entry in datasets.items()
                 if not query or query in name.casefold() or any(query in c.name.casefold() for c in entry["columns"])
             ]
+            include_inline_cols = len(matches) <= INLINE_SCHEMA_TABLE_LIMIT
             budget = 0
             for idx in range(offset, len(matches)):
-                item = matches[idx]
+                name, entry = matches[idx]
+                if include_inline_cols:
+                    item: dict[str, Any] = {
+                        "name": name,
+                        "column_count": len(entry["columns"]),
+                        "columns": [
+                            {"name": c.name, "type": c.type}
+                            for c in entry["columns"][:80]
+                        ],
+                    }
+                    if len(entry["columns"]) > 80:
+                        item["columns_truncated"] = True
+                    if entry.get("foreign_keys"):
+                        item["foreign_keys"] = [
+                            {"columns": list(fk.columns), "target": fk.target_table, "target_columns": list(fk.target_columns)}
+                            for fk in entry["foreign_keys"][:16]
+                        ]
+                else:
+                    item = {"name": name, "column_count": len(entry["columns"])}
                 size = len(json.dumps(item, ensure_ascii=False))
                 if tables and budget + size > SCHEMA_PAGE_LIMIT:
                     next_offset = idx
                     break
                 tables.append(item)
                 budget += size
-        elif (entry := datasets.get(str(table_name))) is not None:
-            cols = [
-                {"name": c.name, "type": c.type}
-                for c in entry["columns"]
-                if not query or query in c.name.casefold()
-            ]
-            page_cols = cols[offset : offset + 200]
-            if offset + 200 < len(cols):
-                next_offset = offset + 200
-            record: dict[str, Any] = {
-                "name": str(table_name),
-                "description": str(entry.get("doc") or "")[:512],
-                "columns": page_cols,
-                "column_count": len(entry["columns"]),
-                "foreign_keys": [
-                    {"columns": list(fk.columns), "target": fk.target_table, "target_columns": list(fk.target_columns)}
-                    for fk in entry.get("foreign_keys", ())[:32]
-                ],
-            }
-            if self.source.dialect == "postgres":
-                record.update(
-                    kind=entry.get("kind", "table"),
-                    partition_parent=entry.get("partition_parent"),
-                    **index_metadata(entry.get("indexes", ())),
-                )
-            tables.append(record)
         return {
             "source": self.source.id,
             "dialect": self.source.dialect,
@@ -707,7 +645,7 @@ class HostToolBroker:
     async def _validate_sql(self, args: dict[str, Any]) -> dict[str, Any]:
         sql = str(args["sql"])
         if len(sql) > MAX_QUERY_CHARS:
-            return {"valid": False, "error": "SQL exceeds 64,000 characters."}
+            return {"valid": False, "error": f"SQL exceeds {MAX_QUERY_CHARS:,} characters."}
         if "parameters" in args and args["parameters"] is not None:
             names, kinds = _parse_fn_params(list(args["parameters"]))
             try:

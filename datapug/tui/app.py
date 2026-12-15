@@ -50,8 +50,7 @@ from textual.widgets._select import SelectCurrent
 from textual.widgets.option_list import Option
 from textual.widgets.text_area import Document
 
-from datapug.ai.context import AIProposal
-from datapug.ai.review_context import OverlayReviewContext
+from datapug.ai.host_tools import FunctionDraftUpdate
 from datapug.dbt_run_status import RunFailureItem, RunFixRequest, is_failed_node_status
 from datapug.command_runner import (
     CommandMode,
@@ -80,7 +79,7 @@ from datapug.dbt_preview import dbt_preview_query
 from datapug.dbt_profiles import DbtTarget, DbtTargetSettings
 from datapug.dbt_rename import DbtRenamePlan
 from datapug.dbt_run import (DbtModelCommand, DbtRun, DbtRunResult, dbt_artifact_current,
-                             prepare_dbt_query_preview, prepare_dbt_run)
+                             find_dbt_runtime, prepare_dbt_query_preview, prepare_dbt_run)
 from datapug.dbt_source_edits import plan_source_table, validate_source_path
 from datapug.dbt_sqlite_catalog import read_sqlite_catalog, sqlite_catalog_identity
 from datapug.dbt_vars import PROJECT_YAML, VARS_YAML
@@ -124,7 +123,7 @@ from .editor_tools import FindBar, ProjectSearchScreen, format_editor
 from .git_status import GitStatusButton, GitStatusScreen
 from .inline_git import InlineGit
 from .ai import AIChats, AIPanel, AITarget, ConversationTabs, DeleteOptionList
-from .pending_edits import ApplyFileButton, FileReviewBar, PendingEdits
+from .review_controls import ApplyFileButton
 from .change_review import ChangeReview
 from .palette import CommandPalette, CompletionTextArea, EditorPane
 from .problems import ProblemsDock
@@ -640,7 +639,6 @@ class DataPugApp(App):
             self.register_theme(theme)
         self.theme = self.session.theme
         self.ai_chats = AIChats(self, self.session, page_current=self._chat_page_current)
-        self.pending_edits = PendingEdits(self)
         self._document_identity = self.session.workspace["document_id"]
         self._open_pages = self.session.open_page_ids()
         self._workspace_key = self.session.source_key()
@@ -871,7 +869,6 @@ class DataPugApp(App):
                             yield FindBar(id="sql-find")
                             with Horizontal(id="editor-body"):
                                 with EditorPane(id="editor-pane"):
-                                    yield FileReviewBar()
                                     yield UnifiedDiffBar(id="diff-review-bar")
                                     yield CompletionTextArea(self._initial_document, dialect=self.session.source.dialect,
                                                              formatting_profile=self._editor_formatting_profile,
@@ -961,8 +958,8 @@ class DataPugApp(App):
                 yield self._sidebar.review
                 yield ConversationTabs(id="conversation-tabs")
                 yield AIPanel(
-                    self.session, self._ai_target, self._apply_ai_document,
-                    self._return_from_ai, reveal=self._reveal_ai_chat, review=self.pending_edits, id="workspace-ai",
+                    self.session, self._ai_target,
+                    self._return_from_ai, reveal=self._reveal_ai_chat, id="workspace-ai",
                 )
                 yield RunsPanel(self, id="runs-panel")
         yield Static("", id="run-key-hint", markup=False)
@@ -1640,6 +1637,8 @@ class DataPugApp(App):
 
     @on(TabbedContent.TabActivated, "#explorer-tabs")
     def _explorer_tab_changed(self, event: TabbedContent.TabActivated) -> None:
+        if self._closing or not self.screen_stack:
+            return
         pane_id = event.pane.id
         if pane_id is None:
             return
@@ -2305,18 +2304,11 @@ class DataPugApp(App):
             dbt_settings=self.session.dbt_target_settings(home) if home else None,
         )
 
-    @on(QueryTextArea.ApplyHunk)
-    def _apply_inline_hunk(self, event: QueryTextArea.ApplyHunk) -> None:
-        event.stop()
-        self.pending_edits.apply(event.patch, event.hunk)
-
     @on(ApplyFileButton.Requested)
     def _apply_inline_file(self, event: ApplyFileButton.Requested) -> None:
         event.stop()
         if isinstance(event.patch, FileDiff):
             self.lineage.accept_shown_file(event.patch)
-        else:
-            self.pending_edits.apply(event.patch)
 
     @on(UnifiedDiffBar.ActionRequested)
     def _unified_diff_action(self, event: UnifiedDiffBar.ActionRequested) -> None:
@@ -2339,78 +2331,161 @@ class DataPugApp(App):
         event.stop()
         self.diff_controller.open_dbt_build_selector()
 
-    def _apply_ai_document(self, proposal: AIProposal) -> str | None:
-        if proposal.kind == "dbt":
-            return self._apply_dbt_drafts(proposal)
+    def _autosave_dirty_dbt_files(self, home: str) -> list[str]:
+        """Auto-save clean-revision dirty dbt tabs before OMP inspects/edits files on disk."""
+        if not home or not self.session.dbt_enabled:
+            return []
+        project = DbtFiles(home)
+        saved_paths: list[str] = []
+        updated_revs: dict[str, tuple[str, str]] = {}
+        for page, link, draft in self._dbt_page_drafts(home):
+            if not draft.dirty:
+                continue
+            rel = link["path"]
+            if draft.edited_preview:
+                raise DbtError(f"Switch {rel} back to dbt mode before sending to AI so its template is not lost.")
+            disk = project.read(rel, missing=True)
+            if disk.revision != link["revision"]:
+                raise DbtError(
+                    f"{rel} changed externally on disk while unsaved edits exist in DataPug. "
+                    "Reload or resolve the conflict before sending to AI."
+                )
+            saved = project.save(rel, draft.authored, link["revision"])
+            saved_paths.append(rel)
+            updated_revs[page["id"]] = (saved.revision, saved.text)
+        if not updated_revs:
+            return []
+        pages = list(self.session.workspace["pages"])
+        for i, page in enumerate(pages):
+            if page["id"] in updated_revs and (link := page.get("dbt_file")):
+                rev, text = updated_revs[page["id"]]
+                new_link = {**link, "revision": rev}
+                pages[i] = {**page, "dbt_file": new_link, "document": text}
+                if page["id"] == self._document_identity:
+                    self._dbt_file = new_link
+                    self._remember_dbt_load(text)
+        self._capture_workspace()
+        self.save_workspace(pages=pages, **self._workspace_snapshot)
+        self._mark_dbt_compile_stale(home)
+        self.dbt_authoring.invalidate()
+        self._sync_dbt_controls()
+        return saved_paths
+
+    def _dbt_cli_hint(self, home: str, target_settings: DbtTargetSettings | None) -> str:
+        """Return a concise CLI command hint so OMP invokes the exact configured dbt executable/target."""
+        if not home:
+            return ""
+        try:
+            runtime = find_dbt_runtime(Path(home), override=self.session.dbt_runtime_path)
+            cmd = " ".join(runtime.argv)
+        except Exception:
+            cmd = "dbt"
+        extras: list[str] = []
+        if target_settings is not None:
+            if target_settings.profiles_path:
+                extras.append(f"--profiles-dir {target_settings.profiles_path}")
+            if target_settings.override:
+                extras.append(f"--target {target_settings.override}")
+        return " ".join([cmd, *extras]).strip()
+
+    def _ai_read_current_sql(self, target: AITarget) -> dict[str, Any]:
         if self.function_mode:
-            self.function_editor._apply_ai_draft(proposal)
-            return None
-        if proposal.function is not None:
-            fn = proposal.function
-            self.session.save_fn(fn.name, format_parameters(fn), proposal.body, fn.doc)
-            self.refresh_functions()
-            self._set_status(f'Function "{fn.name}" saved locally · query unchanged and not executed')
-            return None
+            name, params, body, doc = self.function_editor._fields()
+            return {
+                "mode": "function",
+                "name": name,
+                "parameters": params,
+                "description": doc,
+                "arguments": self.function_editor.query_one("#fn-args", Input).value,
+                "sql": body,
+                "dialect": self.session.dialect,
+            }
+        has_page = bool(self._document_identity)
+        if has_page and self._document_identity == target.identity[-1]:
+            return {
+                "mode": "sql_page",
+                "page_id": self._document_identity,
+                "title": target.page_label,
+                "dbt_file": self._dbt_file["path"] if self._dbt_file else "",
+                "sql": self._page_document(self.editor.text),
+                "dialect": self.session.dialect,
+            }
+        return {
+            "mode": "function" if target.parameters is not None else "sql_page",
+            "page_id": str(target.identity[-1]) if len(target.identity) > 1 else "",
+            "title": target.page_label,
+            "dbt_file": target.dbt_file[1] if target.dbt_file else "",
+            "sql": target.document,
+            "dialect": self.session.dialect,
+        }
+
+    def _ai_edit_current_sql(self, target: AITarget, sql: str, description: str) -> dict[str, Any]:
+        del description
+        if target.dbt_file:
+            raise ValueError(
+                f"Active tab is linked to dbt file '{target.dbt_file[1]}'. "
+                "Edit workspace files directly with the native edit or write tool."
+            )
         if self._yaml_form_page is not None and self.query_one(YamlForm).dirty:
-            raise DbtError("Finish or cancel the edited YAML field before applying a replacement.")
-        in_place = bool(self._document_identity) and not self.editor.read_only
-        if proposal.queries:
-            if not self.pane_visible("schema") and not self.update_settings(panes={"schema": True}):
-                raise ValueError("Pages could not be shown; resolve the settings error and retry.")
-            pages = list(self.session.workspace["pages"])
-            # Applying the first draft edits an open editable page in place;
-            # when no editable page is open, create new pages for every draft.
-            slot = (next((i for i, page in enumerate(pages) if page["id"] == self._document_identity), len(pages))
-                    if in_place else len(pages))
-            first_id = self._document_identity if in_place else str(uuid4())
-            for index, query in enumerate(proposal.queries):
-                draft = {"id": first_id if index == 0 else str(uuid4()),
-                         "title": query.title, "document": query.body, "cursor": [0, 0],
-                         "source": self.session.source_key(), "dialect": self.session.dialect}
-                if index == 0 and in_place and slot < len(pages):
-                    pages[slot] = {**pages[slot], **draft}
-                else:
-                    pages.append(draft)
-            if not in_place:
-                self._document_identity = first_id
-                self._dbt_file = None
-                self._remember_open_page(first_id)
-                self._sync_document_frame()
-                self._sync_dbt_controls()
-            self.editor.load_text(proposal.queries[0].body)
-            self.editor.move_cursor((0, 0))
-            self.palette.close()
-            self._capture_workspace()
-            saved = self.save_workspace(pages=pages, explorer_tab="pages", **self._workspace_snapshot)
-            if not saved:
-                self._refresh_pages()
-            self.query_one("#explorer-tabs", TabbedContent).active = "tab-pages"
-            self.set_pane("schema", True)
-            if saved:
-                self._set_status("AI query drafts applied · nothing executed")
-            return None
-        if not in_place:
-            new_id = str(uuid4())
-            pages = list(self.session.workspace["pages"])
-            pages.append({"id": new_id, "title": "", "document": proposal.body, "cursor": [0, 0],
-                          "source": self.session.source_key(), "dialect": self.session.dialect})
+            raise DbtError("Finish or cancel the edited YAML field before editing the SQL tab.")
+        in_place = bool(self._document_identity) and not self.editor.read_only and not self.function_mode
+        if in_place and self._dbt_file is None:
+            self._replace_dbt_draft(self.editor, sql, keep_cursor=True)
+            self._flush_workspace()
+            self._set_status("AI updated query draft · Ctrl+Z to undo · nothing executed")
+            return {
+                "ok": True,
+                "page_id": self._document_identity,
+                "lines": len(sql.splitlines()),
+                "note": "Updated current SQL tab live (Ctrl+Z to undo; SQL was not executed).",
+            }
+        return self._ai_create_sql_page(target.page_title or "AI query", sql, "")
+
+    def _ai_create_sql_page(self, title: str, sql: str, description: str) -> dict[str, Any]:
+        del description
+        new_id = str(uuid4())
+        clean_title = " ".join(title.split())[:80] or "AI query"
+        pages = list(self.session.workspace["pages"])
+        pages.append({
+            "id": new_id,
+            "title": clean_title,
+            "document": sql,
+            "cursor": [0, 0],
+            "source": self.session.source_key(),
+            "dialect": self.session.dialect,
+        })
+        if not self.function_mode:
             self._document_identity = new_id
             self._dbt_file = None
             self._remember_open_page(new_id)
-            self.editor.load_text(proposal.body)
+            self.editor.load_text(sql)
             self.editor.move_cursor((0, 0))
             self._sync_document_frame()
             self._sync_dbt_controls()
             self.palette.close()
-            self._capture_workspace()
-            self.save_workspace(pages=pages, **self._workspace_snapshot)
-            self._set_status("AI query opened in a new page · not executed")
-            return None
-        if self._dbt_file and self.diff_controller.is_git_init_busy(self._dbt_file["project_dir"]):
-            raise DbtError("Git initialization is in progress for this project; wait for it to finish before applying AI edits.")
-        self._replace_dbt_draft(self.editor, proposal.body, keep_cursor=True)
-        self._flush_workspace()
-        self._set_status("AI replacement applied · not executed")
+        self._capture_workspace()
+        self.save_workspace(pages=pages, **self._workspace_snapshot)
+        self._refresh_pages()
+        self._set_status(f"AI created query tab '{clean_title}' · nothing executed")
+        return {
+            "ok": True,
+            "page_id": new_id,
+            "title": clean_title,
+            "lines": len(sql.splitlines()),
+            "note": "Created new SQL tab live (SQL was not executed).",
+        }
+
+    def _ai_edit_function_draft(self, update: FunctionDraftUpdate) -> dict[str, Any]:
+        self.function_editor._apply_ai_draft(update)
+        self.function_editor._queue_draft_save()
+        if not self.function_mode:
+            self._set_status(f"AI updated local function draft '{update.name}' · open Functions to review or Save")
+        return {
+            "ok": True,
+            "name": update.name,
+            "parameters": list(update.params),
+            "note": "Updated local function draft live (not saved or executed).",
+        }
 
     def refresh_functions(self) -> None:
         """Refresh consumers after a saved definition changes, not editor text."""
@@ -2717,9 +2792,9 @@ class DataPugApp(App):
                 palette.close()
         if changes.get("ai_auto_document_pages") is False:
             self.query_one("#page-details", PageDetails).cancel_automatic_generations()
-        if {"ai", "omp_bin", "ai_sandbox_cpus", "ai_sandbox_memory_mb", "ai_sandbox_command_timeout",
-                "ai_task_elapsed_seconds", "ai_allow_sample_data", "ai_allow_schema_refreshes",
-                "ai_test_queries", "ai_allow_query_execution", "ai_dbt_hooks_authorized"} & changes.keys():
+        if {"ai", "omp_bin", "ai_auto_approve_tools", "ai_auto_accept", "ai_allowed_tools",
+                "ai_restricted_folders", "ai_task_elapsed_seconds", "ai_allow_sample_data",
+                "ai_allow_schema_refreshes", "ai_test_queries", "ai_allow_query_execution"} & changes.keys():
             self.ai_chats.providers_changed()
         if self.session.value_cache_epoch != value_epoch:
             self.value_cache_changed()
@@ -4835,7 +4910,6 @@ class DataPugApp(App):
                 form.clear_document()
         self.query_one("#open-find", Button).disabled = show
         self._sync_inline_git()
-        self.pending_edits.sync(refresh_diff=False)
         self.diff_controller.sync_editor(defer_git_diff=defer_diff)
 
     def _inline_git_target(self) -> tuple[str, str, str, str] | None:
@@ -6307,56 +6381,6 @@ class DataPugApp(App):
             if Path(path).suffix.lower() in {".yml", ".yaml"} and (not ai_only or is_ai_candidate_path(path))
         )
 
-    def _apply_ai_file(self, proposal: AIProposal, target: AITarget, *,
-                       enter_ai_review: bool = False, chat=None) -> tuple[str, DbtFile]:
-        written: dict[str, DbtFile] = {}
-        status = self._apply_dbt_drafts(proposal, target, written=written,
-                                        enter_ai_review=enter_ai_review, chat=chat)
-        return status, written[proposal.dbt_drafts[0].path]
-
-    def _apply_dbt_drafts(self, proposal: AIProposal, target: AITarget | None = None, *,
-                          written: dict[str, DbtFile] | None = None,
-                          enter_ai_review: bool = False, chat=None) -> str:
-        chat = chat if chat is not None else self.ai_panel.chat
-        target = target or (chat.target if chat and chat.target and proposal.dbt_document is None else self.ai_panel.snapshot())
-        if (not target.dbt_home or target.dbt_home != self._dbt_home or target.source_id != self.session.active_id
-                or target.unavailable) or proposal.dbt_document is not None and (
-                target.model_folder is not None or target.dbt_file or any(draft.new_model for draft in proposal.dbt_drafts)):
-            raise DbtError("The dbt project or editor target changed; send a new request.")
-        home = target.dbt_home
-        if self.diff_controller.is_git_init_busy(home):
-            raise DbtError("Git initialization is in progress for this project; wait for it to finish before applying AI edits.")
-        if proposal.dbt_move is not None:
-            return self.apply_dbt_file_move(home, proposal.dbt_move)
-        project = DbtFiles(home)
-        read_file, _ = self._dbt_draft_reader(home)
-        context = chat.context if chat else None
-        for draft in proposal.dbt_drafts:
-            if not target.dbt_file and not draft.new_model and Path(draft.path).suffix.lower() not in {".yml", ".yaml"}:
-                if not (isinstance(context, OverlayReviewContext) and draft.path in context.staged_paths):
-                    raise DbtError("Only reviewed staged overlay files or project YAML may be published.")
-            if read_file(project, draft.path) != draft.before:
-                raise DbtError(f"{draft.path} changed since the request started; no changes were applied.")
-        receipts = written if written is not None else {}
-        target_paths = tuple(draft.path for draft in proposal.dbt_drafts)
-        ai_prompt = ""
-        if chat is not None:
-            user_msgs = [m.get("content", "") for m in chat.messages if m.get("role") == "user" and isinstance(m.get("content"), str)]
-            ai_prompt = user_msgs[-1] if user_msgs else chat.title
-        if target_paths and enter_ai_review:
-            self.diff_controller.capture_before_ai(home, target_paths, prompt=ai_prompt)
-        status = self._publish_dbt_edits(project, proposal.dbt_drafts, proposal.dbt_document, written=receipts)
-        if target_paths and enter_ai_review:
-            self.diff_controller.finish_ai_write(home, target_paths)
-        elif target_paths:
-            self.diff_controller.schedule_draft_refresh(immediate=True)
-            self.diff_controller.sync_editor(check_external=False)
-        # Inline Apply records the receipt against its originating chat in AIChats.apply.
-        if written is None and isinstance(context, OverlayReviewContext) and receipts:
-            for path, contents in receipts.items():
-                context.record_publication(path, contents)
-        return status
-
     def _publish_dbt_edits(self, project: DbtFiles, drafts: Sequence[DbtDraft], document: str | None = None, *,
                            written: dict[str, DbtFile] | None = None) -> str:
         home = str(project.root)
@@ -7321,7 +7345,6 @@ class DataPugApp(App):
         )
         if self.inline_git:
             self.inline_git.sync(force=True)
-        self.pending_edits.sync()
         self.ai_panel.target_changed()
         self._sync_dbt_controls()
         self.git_badge.request_status()
@@ -7519,10 +7542,6 @@ class DataPugApp(App):
 
     def action_dbt_diff(self) -> None:
         if not self.session.dbt_enabled or self._dbt_file is None or self.function_mode:
-            return
-        if self.pending_edits.current:
-            self.focus_raw_editor()
-            self.query_one(FileReviewBar).query_one("#proposal-apply").focus()
             return
         explorer = self.query_one(DbtExplorer)
         explorer.run_worker(explorer.show_diff(self._dbt_home, self._dbt_file["path"], self.editor.text,
@@ -8020,10 +8039,6 @@ class DataPugApp(App):
             return
         function_key = self.session.source_key(self.function_editor.source_id)
         self.session.register(source, activate=False)
-        key = self.session.source_key(source.id)
-        for chat in self.ai_chats.chats.values():
-            if chat.context is not None and chat.context.source_key == key:
-                self.ai_chats._sync_reconnected_source(chat)
         self._show_registered_source(source, function_key, activate=activate)
 
     def _source_edited(self, source: DataSource | None) -> None:

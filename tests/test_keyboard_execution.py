@@ -276,7 +276,7 @@ async def test_chat_keyboard_creates_model_without_running_then_editor_queries_i
                                                                                sqlite_dispatch, monkeypatch):
     text = "select orders from {{ ref('orders') }}"
     turn = script_steps(
-        [("write_file", {"path": "models/keyboard_created.sql", "content": text, "create_only": True})],
+        disk_writes={"models/keyboard_created.sql": text},
         reply="Model ready.",
     )
     app = project_app(tmp_path, sqlite_project, turn, auto_accept=True)
@@ -292,8 +292,7 @@ async def test_chat_keyboard_creates_model_without_running_then_editor_queries_i
         assert not sqlite_dispatch and not app.session.history
         path = "models/keyboard_created.sql"
         assert (sqlite_project / path).read_text() == "select orders from {{ ref('orders') }}"
-        page, = [page for page in app.session.workspace["pages"] if page.get("dbt_file", {}).get("path") == path]
-        app.open_page(page["id"])
+        app.open_dbt_file(str(sqlite_project), path)
         await settle(app, pilot)
         prior = await select_before_shortcut(app, pilot, "dbt-build")
         start = len(sqlite_dispatch)

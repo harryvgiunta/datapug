@@ -1,21 +1,24 @@
 """Manual dbt creation through the Files explorer, with no SQL or dbt run."""
 import asyncio
 from copy import copy
+import json
 from pathlib import Path
 import re
 from typing import Any
 
+import httpx
 import pytest
 import yaml
 from textual.widgets import Button, Input, OptionList, Select, Static, TextArea
 
+from datapug.ai import client
 from datapug.ai.client import AIConfig
 from datapug.dbt_create import ArtifactFolder
 from datapug.tui.app import DataPugApp
 from datapug.tui.dbt import DbtCreateScreen, DbtModelScreen, DbtNewModelScreen
 from datapug.tui.session import Session
 from datapug.tui.yaml_sheet import YamlSheet
-from tests.omp_test_support import ScriptedOmpTransport, install_omp
+from tests.test_ai_client import completed, stream_response
 from tests.test_dbt_exchange import project, put
 from tests.test_dbt_workspace import open_home, select, tree_node, workspace
 from tests.test_native_tui import async_test
@@ -275,30 +278,29 @@ def configure_ai(session):
 
 
 def _target_path(message: str) -> str:
-    match = re.search(r"at `([^`]+)`", message)
+    match = re.search(r"Target file:\s*(\S+)", message)
     assert match is not None, f"missing path in task prompt: {message}"
     return match.group(1)
 
 
 @async_test
-async def test_folder_ai_reviews_editable_artifacts_before_create(tmp_path, parquet_source):
+async def test_folder_ai_reviews_editable_artifacts_before_create(tmp_path, parquet_source, monkeypatch):
     root = project(tmp_path, extra={"model-paths": ["warehouse/core"], "macro-paths": ["helpers/templates"],
                                    "test-paths": ["checks/sql"]})
     session = Session({parquet_source.id: parquet_source}, data_dir=tmp_path / "workspace")
     configure_ai(session)
     calls: list[tuple[str, str]] = []
 
-    async def handler(transport: ScriptedOmpTransport, frame: dict[str, Any]) -> None:
-        pid = str(frame.get("id") or "")
-        message = str(frame.get("message") or "")
-        path = _target_path(message)
-        calls.append((path, message))
-        content = "{% macro proposed() %}1{% endmacro %}" if "dbt macro" in message else "select 1 as proposed"
-        await transport.call_host_tool("write_file", {"path": path, "content": content})
-        await transport.emit_text("Draft staged.")
-        await transport.finish_turn(pid, status="completed", settled=True)
+    def reply(request: httpx.Request) -> httpx.Response:
+        payload = json.loads(request.content)
+        system_msg = str(payload["messages"][0]["content"])
+        user_msg = str(payload["messages"][-1]["content"])
+        path = _target_path(user_msg)
+        calls.append((path, user_msg))
+        content = "{% macro proposed() %}1{% endmacro %}" if "dbt macro" in system_msg else "select 1 as proposed"
+        return stream_response(completed(f"```sql\n{content}\n```"))
 
-    install_omp(session, handler, config=None)
+    monkeypatch.setattr(client, "create_client", lambda _cfg: httpx.AsyncClient(transport=httpx.MockTransport(reply)))
     app = DataPugApp(session)
     async with app.run_test(size=(145, 55)) as pilot:
         tree = await open_home(app, pilot, root)
@@ -336,9 +338,7 @@ async def test_late_folder_ai_response_cannot_publish(tmp_path, monkeypatch, cha
     configure_ai(session)
     started, release, finished = asyncio.Event(), asyncio.Event(), asyncio.Event()
 
-    async def handler(transport: ScriptedOmpTransport, frame: dict[str, Any]) -> None:
-        pid = str(frame.get("id") or "")
-        path = _target_path(str(frame.get("message") or ""))
+    async def reply(_request: httpx.Request) -> httpx.Response:
         started.set()
         try:
             while not release.is_set():
@@ -346,16 +346,11 @@ async def test_late_folder_ai_response_cannot_publish(tmp_path, monkeypatch, cha
                     await release.wait()
                 except asyncio.CancelledError:
                     pass  # An already dispatched provider may ignore cancellation.
-            if not transport.closed:
-                try:
-                    await transport.call_host_tool("write_file", {"path": path, "content": "{% macro obsolete() %}1{% endmacro %}"})
-                except Exception:
-                    pass
-                await transport.finish_turn(pid, status="completed", settled=True)
+            return stream_response(completed("{% macro obsolete() %}1{% endmacro %}"))
         finally:
             finished.set()
 
-    install_omp(session, handler, config=None)
+    monkeypatch.setattr(client, "create_client", lambda _cfg: httpx.AsyncClient(transport=httpx.MockTransport(reply)))
     app = DataPugApp(session)
     async with app.run_test(size=(125, 45)) as pilot:
         tree = await open_home(app, pilot, root)
@@ -404,21 +399,20 @@ async def test_late_folder_ai_response_cannot_publish(tmp_path, monkeypatch, cha
 
 
 @async_test
-async def test_folder_ai_rechecks_destination_before_generate_and_create(tmp_path):
+async def test_folder_ai_rechecks_destination_before_generate_and_create(tmp_path, monkeypatch):
     root = project(tmp_path, extra={"macro-paths": ["helpers", "lib/macros"]})
     existing = put(root, "lib/macros/existing.sql", "-- existing\r\n")
     session = workspace(tmp_path)
     configure_ai(session)
     calls: list[str] = []
 
-    async def handler(transport: ScriptedOmpTransport, frame: dict[str, Any]) -> None:
-        pid = str(frame.get("id") or "")
-        path = _target_path(str(frame.get("message") or ""))
+    def reply(request: httpx.Request) -> httpx.Response:
+        payload = json.loads(request.content)
+        path = _target_path(str(payload["messages"][-1]["content"]))
         calls.append(path)
-        await transport.call_host_tool("write_file", {"path": path, "content": "{% macro picked() %}1{% endmacro %}"})
-        await transport.finish_turn(pid, status="completed", settled=True)
+        return stream_response(completed("{% macro picked() %}1{% endmacro %}"))
 
-    install_omp(session, handler, config=None)
+    monkeypatch.setattr(client, "create_client", lambda _cfg: httpx.AsyncClient(transport=httpx.MockTransport(reply)))
     app = DataPugApp(session)
     async with app.run_test(size=(125, 45)) as pilot:
         tree = await open_home(app, pilot, root)
@@ -453,25 +447,19 @@ async def test_folder_ai_rechecks_destination_before_generate_and_create(tmp_pat
 
 
 @async_test
-async def test_folder_ai_errors_preserve_manual_draft(tmp_path):
+async def test_folder_ai_errors_preserve_manual_draft(tmp_path, monkeypatch):
     root = project(tmp_path)
     session = workspace(tmp_path)
     app = DataPugApp(session)
     modes = ["not_a_macro", "crash"]
 
-    async def handler(transport: ScriptedOmpTransport, frame: dict[str, Any]) -> None:
-        pid = str(frame.get("id") or "")
-        path = _target_path(str(frame.get("message") or ""))
-        await transport.call_host_tool("write_file", {"path": path, "content": "select 1 as not_a_macro"})
-        await transport.finish_turn(pid, status="completed", settled=True)
-
-    def factory(_argv, _env, _cwd):
+    def reply(_request: httpx.Request) -> httpx.Response:
         mode = modes.pop(0)
         if mode == "crash":
             raise RuntimeError("private provider details")
-        return ScriptedOmpTransport(handler)
+        return stream_response(completed("select 1 as not_a_macro"))
 
-    session.omp_transport_factory = factory
+    monkeypatch.setattr(client, "create_client", lambda _cfg: httpx.AsyncClient(transport=httpx.MockTransport(reply)))
     async with app.run_test(size=(125, 45)) as pilot:
         tree = await open_home(app, pilot, root)
         form = await open_folder(app, pilot, tree, "macro", "macros")
@@ -526,7 +514,7 @@ async def test_new_model_ai_opens_fresh_chat_without_prompt_or_file(tmp_path, mo
         panel = app.ai_panel
         composer = panel.query_one("#ai-input", TextArea)
         assert app.screen is not chooser and panel.display and composer.has_focus and not composer.text
-        assert panel.chat is not prior_chat and not panel.chat.messages and not panel.chat.worker
+        assert panel.chat is not prior_chat and not panel.chat.transcript and not panel.chat.worker
         assert original.read_text() == "select 1 as keep\n" and set(root.rglob("*")) == before
         assert not session.history
 
@@ -581,7 +569,7 @@ async def test_reserved_test_tree_and_manual_unit_fixture_editor(tmp_path):
 
 
 @async_test
-async def test_ai_attachment_revalidates_target_and_edited_literal_refs(tmp_path):
+async def test_ai_attachment_revalidates_target_and_edited_literal_refs(tmp_path, monkeypatch):
     root = project(tmp_path)
     put(root, 'models/orders.sql', 'select 1 as id')
     props = put(root, 'models/orders.yml', 'models: [{name: orders, columns: [{name: id, data_type: int}]}]')
@@ -589,18 +577,12 @@ async def test_ai_attachment_revalidates_target_and_edited_literal_refs(tmp_path
     configure_ai(session)
     seen: list[str] = []
 
-    async def handler(transport: ScriptedOmpTransport, frame: dict[str, Any]) -> None:
-        pid = str(frame.get('id') or '')
-        message = str(frame.get('message') or '')
-        seen.append(message)
-        path = _target_path(message)
-        await transport.call_host_tool('write_file', {
-            'path': path,
-            'content': "select id from {{ ref('missing') }} where id is null",
-        })
-        await transport.finish_turn(pid, status='completed', settled=True)
+    def reply(request: httpx.Request) -> httpx.Response:
+        payload = json.loads(request.content)
+        seen.append(str(payload["messages"][-1]["content"]))
+        return stream_response(completed("select id from {{ ref('missing') }} where id is null"))
 
-    install_omp(session, handler, config=None)
+    monkeypatch.setattr(client, 'create_client', lambda _cfg: httpx.AsyncClient(transport=httpx.MockTransport(reply)))
     app = DataPugApp(session)
     async with app.run_test(size=(130, 50)) as pilot:
         tree = await open_home(app, pilot, root)

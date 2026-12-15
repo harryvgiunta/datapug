@@ -3,14 +3,13 @@
 Computes four independent, non-blocking status signals purely from cached in-memory state
 (never spawns Git or queries a database per keystroke):
   1. Last-run failure (`[FAIL]`) from WorkspaceRuns history
-  2. Pending AI review edits (`[AI]`) from pre-Apply proposals and post-Apply AI_REVIEW locks
+  2. Pending AI review edits (`[AI]`) from ShadowGit AI_REVIEW pending edits
   3. Local / custom-baseline Git diff changes (`[GIT+]` / `[GIT~]` / `[GIT-]` / `[GIT!]`)
   4. Branch / tree compare diff changes (`[BR+]` / `[BR~]` / `[BR-]` / `[BR!]`)
 """
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from functools import lru_cache
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -21,11 +20,10 @@ from datapug.dbt_files import file_revision
 from datapug.diff_state import DiffMode
 from datapug.lineage_diff import NodeDiffStatus
 from datapug.sql import relation_parts
-from datapug.yaml_review import EntryKey, changed_entries
+from datapug.yaml_review import EntryKey
 
 if TYPE_CHECKING:
     from datapug.dbt_index import DbtIndex, DbtResource
-    from datapug.line_patch import LinePatch
     from .app import DataPugApp
 
 _PASSED_NODE_STATUSES = frozenset({"success", "pass", "warn", "partial success"})
@@ -75,12 +73,6 @@ _FRESHNESS_TOKENS = {
 
 def _norm_path(path: str) -> str:
     return path.replace("\\", "/").lstrip("./").strip()
-
-
-@lru_cache(maxsize=32)
-def staged_yaml_entries(patch: LinePatch) -> frozenset[EntryKey]:
-    """A partial apply replaces the immutable patch, invalidating this identity lookup."""
-    return changed_entries(patch.before, patch.after)
 
 
 def _resolved_str(path: str) -> str:
@@ -250,16 +242,6 @@ class ModelBadges:
 EMPTY_BADGES = ModelBadges()
 
 
-@dataclass(frozen=True, slots=True)
-class ProposedEdit:
-    """A remaining file proposal and its owning conversation, not a graph impact."""
-
-    path: str
-    chat_id: str
-    patch: LinePatch | None = None
-    page: bool = False
-
-
 @dataclass(frozen=True)
 class WorkspaceModelBadges:
     """Immutable snapshot of all model/file/dataset badges for the active dbt workspace."""
@@ -274,7 +256,6 @@ class WorkspaceModelBadges:
     failed_resources_any_pkg: dict[tuple[str, str, str], str] = field(default_factory=dict)
     failed_model_names: dict[str, str] = field(default_factory=dict)
     ai_paths: frozenset[str] = frozenset()
-    proposals: tuple[ProposedEdit, ...] = field(default=(), repr=False)
     ai_node_keys: frozenset[str] = frozenset()
     git_path_status: dict[str, str] = field(default_factory=dict)
     git_node_status: dict[str, str] = field(default_factory=dict)
@@ -728,10 +709,9 @@ def collect_workspace_badges(ide: DataPugApp) -> WorkspaceModelBadges:
                 if causes:
                     upstream_failed_by_key[key] = tuple(causes)
 
-    # 2. Pending AI review edits: pre-Apply chat proposals + post-Apply shadow-git AI_REVIEW locks.
+    # 2. Pending AI review edits from ShadowGit AI_REVIEW state.
     ai_paths: set[str] = set()
     ai_node_keys: set[str] = set()
-    proposals: list[ProposedEdit] = []
 
     def mark_yaml_entries(path: str, entries: frozenset[EntryKey]) -> None:
         # for_path includes models documented in this YAML as well as YAML-native nodes.
@@ -739,51 +719,6 @@ def collect_workspace_badges(ide: DataPugApp) -> WorkspaceModelBadges:
             ai_node_keys.update(
                 res.key for res in index.for_path(path) if (res.kind, res.source, res.name) in entries
             )
-
-    def mark_patch(path: str, patch: LinePatch, chat_id: str, *, page: bool = False) -> None:
-        if patch.hunks:
-            proposals.append(ProposedEdit(path, chat_id, patch, page))
-            rel = _norm_path(path)
-            ai_paths.add(rel)
-            if index is not None and rel.lower().endswith(_YAML_SUFFIXES):
-                mark_yaml_entries(rel, staged_yaml_entries(patch))
-
-    for chat in ide.ai_chats.chats.values():
-        if (
-            chat.closed
-            or chat.source_key != workspace_key
-            or chat.worker is not None
-            or chat.proposal is None
-            or chat.validation_error
-        ):
-            continue
-        proposal = chat.proposal
-        chat_home = ""
-        if chat.target is not None and chat.target.dbt_home:
-            chat_home = chat.target.dbt_home
-        elif chat.context is not None and (yaml_ctx := getattr(chat.context, "yaml", None)) is not None and getattr(yaml_ctx, "home", None):
-            chat_home = str(yaml_ctx.home)
-        if not chat_home or _resolved_str(chat_home) != resolved_home:
-            continue
-        # The proposal is the immutable original turn. A file can already be
-        # published and accepted while its companions still await Apply.
-        if proposal.dbt_drafts:
-            for path, patch in chat.file_patches().items():
-                if path:
-                    mark_patch(path, patch, chat.id)
-        if proposal.dbt_move is not None:
-            for moved_path in (proposal.dbt_move.source, proposal.dbt_move.destination):
-                if moved_path:
-                    ai_paths.add(_norm_path(moved_path))
-                    proposals.append(ProposedEdit(moved_path, chat.id))
-        if chat.target is not None and chat.target.dbt_file:
-            link_home, link_path, _ = chat.target.dbt_file
-            if _resolved_str(link_home) == resolved_home and link_path:
-                if proposal.queries:
-                    ai_paths.add(_norm_path(link_path))
-                    proposals.append(ProposedEdit(link_path, chat.id, page=True))
-                elif (page_patch := chat.file_patches().get(None)) is not None:
-                    mark_patch(link_path, page_patch, chat.id, page=True)
 
     mgr = ide.diff_controller.cached_manager(home)
     report = ide.diff_controller.impact_report
@@ -925,7 +860,6 @@ def collect_workspace_badges(ide: DataPugApp) -> WorkspaceModelBadges:
         failed_resources_any_pkg=failed_resources_any_pkg,
         failed_model_names=failed_model_names,
         ai_paths=frozenset(ai_paths),
-        proposals=tuple(proposals),
         ai_node_keys=frozenset(ai_node_keys),
         git_path_status=git_path_status,
         git_node_status=git_node_status,
