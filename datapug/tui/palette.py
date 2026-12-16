@@ -1150,6 +1150,11 @@ class CompletionTextArea(QueryTextArea):
     def _pane(self) -> EditorPane | None:
         return self.parent if isinstance(self.parent, EditorPane) else None
 
+    def on_mouse_down(self, event: events.MouseDown) -> None:
+        # Cancel queued completions before the new caret can reopen them over a selection.
+        if event.button == 1 and (pane := self._pane()) is not None:
+            pane.palette.close()
+
     def check_consume_key(self, key: str, character: str | None = None) -> bool:
         if (key == "tab" and self.tab_behavior == "indent"
                 and (pane := self._pane()) is not None and pane.palette.suggestions_visible):

@@ -72,10 +72,13 @@ def test_terminal_clicks_select_text_and_navigate_explorer(parquet_source, monke
 
                 editor = app.editor
                 editor.load_text("-- start\nSELECT id\nFROM data;")
-                await pilot.pause()
+                editor.move_cursor((1, 7))
+                await pilot.press("ctrl+space")
+                assert app.palette.suggestions_visible
                 x = editor.content_region.x + editor.gutter_width
                 y = editor.content_region.y
                 await click(editor, (x + 3, y))
+                assert not app.palette.is_open
                 if program == "ghostty":
                     # With default capture settings, Ghostty would keep Shift+click
                     # for itself unless the application first requested it.
