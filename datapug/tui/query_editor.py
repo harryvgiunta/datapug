@@ -893,6 +893,8 @@ class QueryTextArea(DraftTextArea):
         def matches(item: Insight) -> bool:
             if field_end is not None and item.column_reference_start is not None:
                 return field_end == item.end and start in (item.start, item.column_reference_start)
+            if field_end is not None and (item.resource_key or item.fields) and not item.alias:
+                return item.start <= start < field_end <= item.end
             return (item.start <= start < item.end and end <= item.end
                     and (field_end is None or bool(item.alias) or item.definition is not None or item.missing_source is not None))
 
