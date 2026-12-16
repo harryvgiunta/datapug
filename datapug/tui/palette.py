@@ -375,6 +375,10 @@ class CommandPalette(OptionList):
         self.cancel_ai()
 
     def on_mouse_down(self, event: events.MouseDown) -> None:
+        if event.button == 1 and event.shift and not event.ctrl and not event.meta:
+            event.prevent_default()
+            event.stop()
+            return
         if self.editor is not None:
             self.editor.focus()
         event.stop()
@@ -842,6 +846,7 @@ class CommandPalette(OptionList):
         self._publish_history_preview()
 
     def close(self) -> None:
+        self._sync_pending = False
         self._close_generation += 1
         if self._distinct_snapshot is not None:
             self.clear_options()  # Drop transient inspected values even with caching disabled.
@@ -1029,6 +1034,10 @@ class EditorPane(Vertical):
 
     def on_descendant_blur(self, event: events.DescendantBlur) -> None:
         if event.widget is self.editor:
+            self.palette.close()
+
+    def on_mouse_down(self, event: events.MouseDown) -> None:
+        if event.button == 1 and event.widget is self.editor and self.palette.is_open:
             self.palette.close()
 
     @on(TextArea.Changed)

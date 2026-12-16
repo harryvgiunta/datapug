@@ -30,6 +30,7 @@ from textual.css.query import NoMatches
 from textual.content import Content
 from textual.driver import Driver
 from textual.errors import NoWidget
+from textual.geometry import Offset
 from textual.screen import ModalScreen, Screen
 from textual.timer import Timer
 from textual.widget import Widget
@@ -120,19 +121,20 @@ from .destinations import ProtectionScreen, SetupSourceScreen
 from .dreams import DreamInbox
 from .diff_view import DiffController, LineageDiffPopup, UnifiedDiffBar
 from .model_badges import WorkspaceModelBadges, collect_workspace_badges
-from .editing import CursorPosition, DraftTextArea, adjust_sql_indent, shift_select_input
+from .editing import (CursorPosition, DraftTextArea, ScreenShiftSelect, adjust_sql_indent,
+                      shift_select_input, shift_select_text_area)
 from .editor_tools import FindBar, ProjectSearchScreen, format_editor
 from .git_status import GitStatusButton, GitStatusScreen
 from .inline_git import InlineGit
 from .ai import AIChats, AIPanel, AITarget, ConversationTabs, DeleteOptionList
 from .review_controls import ApplyFileButton
 from .change_review import ChangeReview
-from .palette import CommandPalette, CompletionTextArea, EditorPane
+from .palette import CommandPalette, CompletionDetails, CompletionTextArea, EditorPane
 from .problems import ProblemsDock
 from .query_activity import ActivityOutput, OrbitMark, QueryStatus
 from .query_runner import QueryCompleted, QueryFailed, QueryNotStarted, QueryResult, QueryRunner
 from .workspace_runs import WorkspaceRuns
-from .query_editor import QueryTextArea
+from .query_editor import QueryTextArea, RelationHover
 from .query_toolbar import (DBT_TARGET_BINDING, MODEL_COMMANDS, MODEL_MODES, PROJECT_MODES, QueryActions, QueryToolbar,
                             RunActions, RunSplitButton, WorkspaceSelectOverlay, execution_destinations, shortcut)
 from .page_details import CopyPageScreen, CurrentPageTab, DocumentView, FileTabPath, GitDiffToggle, PageDetails, PinnedPageTabs, page_title
@@ -264,9 +266,7 @@ class IdeScreen(Screen):
                 or (self.focused is not None and any(isinstance(parent, ProblemsDock) for parent in self.focused.ancestors)))
 
     def _forward_event(self, event: events.Event) -> None:
-        if (not event.is_forwarded and isinstance(event, events.MouseDown)
-                and event.button == 1 and event.shift and not event.ctrl and not event.meta
-                and not self.app.mouse_captured and self._ide._shift_select_input(event)):
+        if self._ide._intercept_screen_mouse(self, event):
             event._set_forwarded()
             return
         super()._forward_event(event)
@@ -713,6 +713,7 @@ class DataPugApp(App):
         self._data_tabs: dict[str, dict] = {}
         self._data_tab_seq = 0
         self._command_history: dict[str, list[str]] = {}
+        self._screen_shift_select = ScreenShiftSelect()
         self._results_closed = not any(self.session.pane_visibility[name] for name in self.TAB_PANES)
         self._main_outcome: RunOutcome | None = None
         self._plan_tree: PlanTree | None = None
@@ -723,28 +724,115 @@ class DataPugApp(App):
             from .windows import DataPugWindowsDriver
 
             return DataPugWindowsDriver
-        if os.name == "posix" and constants.DRIVER is None and (
-            os.environ.get("TERM_PROGRAM", "").casefold() == "ghostty"
-            or os.environ.get("TERM") == "xterm-ghostty"
-            or os.environ.get("GHOSTTY_RESOURCES_DIR")  # Retained by multiplexers.
-        ):
-            from .ghostty import GhosttyDriver  # POSIX-only (termios).
-            return GhosttyDriver
+        if os.name == "posix" and constants.DRIVER is None:
+            from .ghostty import DataPugPosixDriver, GhosttyDriver  # POSIX-only (termios).
+
+            if (
+                os.environ.get("TERM_PROGRAM", "").casefold() == "ghostty"
+                or os.environ.get("TERM") == "xterm-ghostty"
+                or os.environ.get("GHOSTTY_RESOURCES_DIR")  # Retained by multiplexers.
+            ):
+                return GhosttyDriver
+            return DataPugPosixDriver
         return super().get_driver_class()
 
     def get_default_screen(self) -> Screen:
         """The IDE runs on `IdeScreen`, whose tab does not walk the panes."""
         return IdeScreen(id="_default")
 
-    def _shift_select_input(self, event: events.MouseDown) -> bool:
+    def _attach_screen_shift_mouse(self, screen: Screen) -> None:
+        if isinstance(screen, IdeScreen) or getattr(screen, "_datapug_shift_mouse", False):
+            return
+        original = screen._forward_event
+
+        def forward(event: events.Event) -> None:
+            if self._intercept_screen_mouse(screen, event):
+                event._set_forwarded()
+                return
+            original(event)
+
+        setattr(screen, "_datapug_shift_mouse", True)
+        setattr(screen, "_forward_event", forward)
+
+    def _intercept_screen_mouse(self, screen: Screen, event: events.Event) -> bool:
+        if event.is_forwarded:
+            return False
+        if isinstance(event, events.MouseDown) and event.button == 1 and not self.mouse_captured:
+            if event.shift and not event.ctrl and not event.meta:
+                return self._handle_shift_mouse_down(event)
+            if not event.shift and not event.ctrl and not event.meta:
+                self._screen_shift_select.record_plain_down(screen, event)
+            return False
+        if (isinstance(event, events.Click) and event.button == 1 and event.chain >= 2
+                and event.shift and not event.ctrl and not event.meta):
+            # Suppress Textual's Widget._on_click chain>=2 text_select_all() on rapid Shift+Clicks.
+            try:
+                widget, _ = screen.get_widget_at(*event.screen_offset)
+            except NoWidget:
+                return False
+            if isinstance(widget, (TextArea, Input)) or (widget.allow_select and not widget.has_class("-textual-system")):
+                return True
+        return False
+
+    def _record_shift_pointer(self, event: events.MouseDown) -> None:
+        if not self.app_focus:
+            self.app_focus = True
+        self.mouse_position = Offset(event.x, event.y)
+        self.mouse_position_high_resolution = (event.screen_x, event.screen_y)
+        # Prevent MouseUp from synthesizing a Click(chain=2) that triggers Widget._on_click text_select_all().
+        self._mouse_down_widget = None
+
+    def _dismiss_overlay_for_shift_click(self, widget: Widget, event: events.MouseDown) -> DraftTextArea | None:
+        for node in (widget, *widget.ancestors):
+            if isinstance(node, CommandPalette):
+                editor = node.editor
+                node.close()
+                if isinstance(editor, DraftTextArea) and editor.region.contains_point(event.screen_offset):
+                    return editor
+                return None
+            if isinstance(node, CompletionDetails):
+                pane = node.parent
+                if isinstance(pane, EditorPane):
+                    pane.palette.close()
+                    editor = pane.editor
+                    if isinstance(editor, DraftTextArea) and editor.region.contains_point(event.screen_offset):
+                        return editor
+                return None
+            if isinstance(node, RelationHover):
+                editor = node.editor
+                editor.dismiss_feedback_hover()
+                if editor.region.contains_point(event.screen_offset):
+                    return editor
+                return None
+        return None
+
+    def _handle_shift_mouse_down(self, event: events.MouseDown) -> bool:
         try:
             widget, region = self.screen.get_widget_at(*event.screen_offset)
         except NoWidget:
+            self._screen_shift_select.clear(self.screen)
             return False
-        if not isinstance(widget, Input) or not shift_select_input(widget, event, region):
+        if (editor := self._dismiss_overlay_for_shift_click(widget, event)) is not None:
+            self._screen_shift_select.clear(self.screen)
+            self.screen.clear_selection()
+            self.screen.set_focus(editor, scroll_visible=False)
+            shift_select_text_area(editor, event, editor.region)
+            self._record_shift_pointer(event)
+            return True
+        if isinstance(widget, Input):
+            if not shift_select_input(widget, event, region):
+                return False
+            self._screen_shift_select.clear(self.screen)
+            self.screen.clear_selection()
+            self._record_shift_pointer(event)
+            return True
+        if isinstance(widget, (TextArea, ResultsTable)):
+            self._screen_shift_select.clear(self.screen)
             return False
-        self.screen.clear_selection()
-        return True
+        if self._screen_shift_select.extend_shift_down(self.screen, event):
+            self._record_shift_pointer(event)
+            return True
+        return False
 
     async def on_event(self, event: events.Event) -> None:
         if (self._opening is not None and self._workspace_ready and not event.is_forwarded
@@ -787,9 +875,13 @@ class DataPugApp(App):
                 if event.meta and not event.shift and not event.ctrl and isinstance(target, (DraftTextArea, Input)):
                     event.shift, event.meta = True, False
                 if isinstance(target, PaneSplitter) and target.can_drag:
+                    self._screen_shift_select.clear(self.screen)
                     target.capture_mouse()
-                elif event.shift and not event.ctrl and not event.meta and self._shift_select_input(event):
-                    return
+                elif event.shift and not event.ctrl and not event.meta:
+                    if self._handle_shift_mouse_down(event):
+                        return
+                elif not event.shift and not event.ctrl and not event.meta:
+                    self._screen_shift_select.record_plain_down(self.screen, event)
         await super().on_event(event)
 
     # -- layout -------------------------------------------------------------
@@ -1011,6 +1103,7 @@ class DataPugApp(App):
             yield self._opening
 
     def on_mount(self) -> None:
+        self.screen_change_signal.subscribe(self, self._attach_screen_shift_mouse, immediate=True)
         self.inline_git = InlineGit(self.editor, target=self._inline_git_target,
                                     draft=lambda: self._page_document(self.editor.text), status=self._set_status)
         self.query_one("#schema-tree", Tree).auto_expand = False

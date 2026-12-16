@@ -352,6 +352,170 @@ async def test_shift_click_across_folds_ghost_diffs_readonly_views_and_inputs():
 
 
 @async_test
+async def test_shift_click_works_with_default_intellisense_compiled_sql_and_all_text_surfaces():
+    from textual.widgets.input import Selection as InputSelection
+    from textual.widgets.text_area import Selection
+
+    from datapug.tui.palette import CommandPalette
+
+    sample = "\ntestestsets\ntestset\ntestest\ntestsdfgadfasdf\nasdfadfasdf\n"
+    expected_range = "\ntestestsets\ntestset\ntestest\ntestsdfgadfasdf\nasdfadfasdf"
+
+    session = Session()
+    # Keep default intellisense=True to match real workspace usage.
+    app = DataPugApp(session)
+    async with app.run_test(size=(130, 44)) as pilot:
+        editor = app.editor
+        palette = app.query_one("#palette", CommandPalette)
+
+        def offset_of(widget, location):
+            point = widget.wrapped_document.location_to_offset(location) - widget.scroll_offset
+            return (widget.gutter.left + widget.gutter_width + point.x, widget.gutter.top + point.y)
+
+        # Type the user's exact multiline sample, click top, then Shift+Click bottom.
+        editor.load_text("")
+        await pilot.pause()
+        await pilot.press("enter")
+        for line in sample.strip("\n").splitlines():
+            for ch in line:
+                await pilot.press(ch)
+            await pilot.press("enter")
+        await pilot.pause()
+        assert editor.text == sample
+
+        assert await pilot.click(editor, offset=offset_of(editor, (0, 0)))
+        await pilot.pause()
+        assert not palette.is_open
+        assert editor.selection == Selection.cursor((0, 0))
+
+        assert await pilot.click(editor, offset=offset_of(editor, (5, 11)), shift=True)
+        assert editor.text == sample
+        assert editor.selection == Selection((0, 0), (5, 11))
+        assert editor.selected_text == expected_range
+        assert any(seg.text == "testset" and seg.style and seg.style.bgcolor for seg in editor.render_line(2))
+        assert app.screen.selections == {}
+
+        # Even if IntelliSense is actively open over lines below the caret, Shift+Click
+        # over that popup dismisses it and highlights the editor range without mutating SQL.
+        assert await pilot.click(editor, offset=offset_of(editor, (0, 0)))
+        await pilot.press("ctrl+space")
+        await pilot.pause()
+        assert palette.is_open
+        target_screen = editor.region.offset + offset_of(editor, (5, 11))
+        assert app.screen.get_widget_at(*target_screen)[0] is palette
+        await pilot.click(offset=target_screen, shift=True)
+        await pilot.pause()
+        assert not palette.is_open
+        assert editor.text == sample
+        assert editor.selection == Selection((0, 0), (5, 11))
+        assert editor.selected_text == expected_range
+
+        # Double Shift+Click on editor keeps range and never leaks into Screen.selections.
+        await pilot.click(editor, offset=offset_of(editor, (5, 11)), shift=True, times=2)
+        assert editor.selection == Selection((0, 0), (5, 11))
+        assert app.screen.selections == {}
+
+        # Compiled SQL pane (#dbt-compiled-sql, read_only=True, soft_wrap=True) highlights
+        # everything between click and Shift+Click, copies cleanly, and never leaks Screen selection.
+        compiled = app.query_one("#dbt-compiled-sql", TextArea)
+        app.query_one("#dbt-compiled-pane").display = True
+        compiled.load_text(sample)
+        await pilot.pause()
+        assert await pilot.click(compiled, offset=offset_of(compiled, (0, 0)))
+        assert compiled.selection == Selection.cursor((0, 0))
+        await pilot.mouse_down(compiled, offset=offset_of(compiled, (5, 11)), shift=True)
+        # Releasing Shift before releasing MouseUp still preserves the highlighted range.
+        await pilot.mouse_up(compiled, offset=offset_of(compiled, (5, 11)), shift=False)
+        assert compiled.selection == Selection((0, 0), (5, 11))
+        assert compiled.selected_text == expected_range
+        sel_style = compiled.get_component_rich_style("text-area--selection")
+        assert any(seg.text == "testset" and seg.style and seg.style.bgcolor == sel_style.bgcolor
+                   for seg in compiled.render_line(2))
+        await pilot.press("ctrl+c")
+        assert app.clipboard == expected_range
+        await pilot.click(compiled, offset=offset_of(compiled, (5, 11)), shift=True, times=2)
+        assert compiled.selection == Selection((0, 0), (5, 11))
+        assert app.screen.selections == {}
+
+        # Static text surface: AI chat transcript (#ai-transcript) supports click -> Shift+Click
+        # forward, backward, drag, copy (even while editor still holds an older selection), and clear.
+        editor.focus()
+        assert await pilot.click(editor, offset=offset_of(editor, (1, 0)))
+        assert await pilot.click(editor, offset=offset_of(editor, (1, 4)), shift=True)
+        assert editor.selected_text == "test"
+
+        app.action_conversations()
+        await pilot.pause()
+        transcript = app.query_one("#ai-transcript", Static)
+        transcript.update(sample.lstrip("\n"))
+        await pilot.pause()
+        tr_origin = transcript.content_region.offset
+
+        await pilot.click(offset=(tr_origin.x, tr_origin.y))
+        assert app.screen.get_selected_text() is None
+        await pilot.click(offset=(tr_origin.x + 10, tr_origin.y + 4), shift=True)
+        assert app.screen.get_selected_text() == expected_range.lstrip("\n")
+
+        # Ctrl+C copies the newly Shift+Clicked static selection instead of the stale editor selection.
+        app.copy_to_clipboard("unchanged")
+        await pilot.press("ctrl+c")
+        assert app.clipboard == expected_range.lstrip("\n")
+
+        # Subsequent Shift+Click keeps the anchor; backward Shift+Click and Shift+Drag work too.
+        await pilot.click(offset=(tr_origin.x + 6, tr_origin.y + 1), shift=True)
+        assert app.screen.get_selected_text() == "testestsets\ntestset"
+        await pilot.click(offset=(tr_origin.x + 4, tr_origin.y + 2))
+        await pilot.click(offset=(tr_origin.x, tr_origin.y), shift=True)
+        assert app.screen.get_selected_text() == "testestsets\ntestset\nteste"
+        await pilot.mouse_down(offset=(tr_origin.x + 2, tr_origin.y + 1), shift=True)
+        await pilot.hover(offset=(tr_origin.x + 6, tr_origin.y + 3))
+        await pilot.mouse_up(offset=(tr_origin.x + 6, tr_origin.y + 3), shift=True)
+        assert app.screen.get_selected_text() == "est\ntestsdf"
+
+        # Double Shift+Click on Static does not select the whole widget.
+        await pilot.click(offset=(tr_origin.x + 6, tr_origin.y + 3), shift=True, times=2)
+        assert app.screen.get_selected_text() == "est\ntestsdf"
+
+        # Plain click clears static selection.
+        await pilot.click(offset=(tr_origin.x, tr_origin.y))
+        assert app.screen.get_selected_text() is None
+
+        # Static text surface: UnifiedDiffRenderer (#unified-diff-content) supports Shift+Click.
+        diff_popup = app.query_one("#lineage-diff-popup")
+        diff_popup.display = True
+        diff_content = diff_popup.query_one("#unified-diff-content", Static)
+        diff_content.update("diff --git a/m.sql b/m.sql\n@@ -1,2 +1,2 @@\n-select 1\n+select 2")
+        await pilot.pause()
+        diff_origin = diff_content.content_region.offset
+        await pilot.click(offset=(diff_origin.x, diff_origin.y + 1))
+        await pilot.click(offset=(diff_origin.x + 8, diff_origin.y + 3), shift=True)
+        assert app.screen.get_selected_text() == "@@ -1,2 +1,2 @@\n-select 1\n+select 2"
+        diff_popup.display = False
+
+        # Modal Input (#postgres-host) and modal Static (#postgres-setup-help) both support
+        # click -> Shift+Click cleanly without Screen selection leaks.
+        await pilot.press("ctrl+o")
+        await pilot.pause()
+        pg_host = app.screen.query_one("#postgres-host", Input)
+        pg_host.value = "db.internal.example.com"
+        await pilot.pause()
+        in_off = lambda i: (pg_host.gutter.left + i - pg_host.scroll_offset.x, pg_host.gutter.top)
+        assert await pilot.click(pg_host, offset=in_off(3))
+        assert await pilot.click(pg_host, offset=in_off(11), shift=True)
+        assert pg_host.selection == InputSelection(3, 11)
+        assert pg_host.selected_text == "internal"
+        await pilot.click(pg_host, offset=in_off(11), shift=True, times=2)
+        assert pg_host.selection == InputSelection(3, 11)
+        assert app.screen.selections == {}
+
+        help_text = app.screen.query_one("#postgres-setup-help", Static)
+        help_origin = help_text.content_region.offset
+        await pilot.click(offset=(help_origin.x, help_origin.y))
+        await pilot.click(offset=(help_origin.x + 10, help_origin.y), shift=True)
+        assert app.screen.get_selected_text() == "Queries run"
+
+
+@async_test
 async def test_source_menu_does_not_swallow_editor_or_run_clicks(parquet_source, d1_source):
     session = Session({parquet_source.id: parquet_source, d1_source.id: d1_source})
     app = DataPugApp(session)

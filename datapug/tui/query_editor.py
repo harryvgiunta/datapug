@@ -1166,6 +1166,12 @@ class QueryTextArea(DraftTextArea):
             style = self.get_component_rich_style(f"query--{severity}", partial=True)
         return Strip.join((strip.crop(0, column), Strip([Segment(mark, style)], 1), strip.crop(column + 1)))
 
+    def shift_select_mouse_down(self, event: events.MouseEvent) -> bool:
+        self.dismiss_feedback_hover()
+        if self._block_ghost_click(event):
+            return False
+        return super().shift_select_mouse_down(event)
+
     async def _on_mouse_down(self, event: events.MouseDown) -> None:
         self.dismiss_feedback_hover()
         self._pressed_hunk = self._hit_apply(event) if event.button == 1 else None

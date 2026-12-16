@@ -29,10 +29,13 @@ def test_terminal_clicks_select_text_and_navigate_explorer(parquet_source, monke
         stdin = stack.enter_context(os.fdopen(read_fd))
         terminal = stack.enter_context(os.fdopen(write_fd, "wb", buffering=0))
 
+        written: list[str] = []
+
         class TerminalOutput(StringIO):
             shift_capture = False
 
             def write(self, data):
+                written.append(data)
                 # This terminal advertises in-band resizing but delivers cell mouse
                 # coordinates. Enabling 2048 produces an immediate pixel-size report.
                 if program == "ghostty" and "\x1b[?2048$p" in data:
@@ -124,3 +127,30 @@ def test_terminal_clicks_select_text_and_navigate_explorer(parquet_source, monke
             assert not console.shift_capture
 
         asyncio.run(exercise())
+        output = "".join(written)
+        assert "\x1b[>1s" in output and "\x1b[>0s" in output
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX terminal driver")
+def test_posix_driver_requests_and_resets_shift_escape(monkeypatch):
+    from textual.app import App
+
+    from datapug.tui.ghostty import DataPugPosixDriver
+
+    for var in ("TERM_PROGRAM", "GHOSTTY_RESOURCES_DIR"):
+        monkeypatch.delenv(var, raising=False)
+    monkeypatch.setenv("TERM", "xterm-256color")
+    assert DataPugApp(Session()).get_driver_class() is DataPugPosixDriver
+
+    async def exercise():
+        written: list[str] = []
+        driver = DataPugPosixDriver(App(), mouse=True)
+        driver.write = written.append  # type: ignore[method-assign]
+        driver.flush = lambda: None  # type: ignore[method-assign]
+        driver._enable_mouse_support()
+        assert "\x1b[>1s" in "".join(written)
+        written.clear()
+        driver._disable_mouse_support()
+        assert "\x1b[>0s" in "".join(written)
+
+    asyncio.run(exercise())
