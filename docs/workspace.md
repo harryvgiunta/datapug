@@ -68,7 +68,12 @@ While the full Lineage graph is in front, **F10** cannot run a statement from th
 | **Shift+F7** / **F7** | Fold or expand the section at the caret / all sections. **F7** expands if any section is folded. |
 | **Ctrl+Shift+F** | [Format the selection or whole draft](#format-sql). |
 
-Click once to place the caret, twice to select a word bounded by whitespace (`orders.order_id` stays together), or three times to select the logical line, including indentation but not its newline. Drag to select any range. **Enter** carries indentation to the next line.
+Click once to place the caret, twice to select a word bounded by whitespace (`orders.order_id` stays together), or three times to select the logical line, including indentation but not its newline. **Enter** carries indentation to the next line.
+
+Drag to select a range, or click one end and **Shift+click** the other. Further Shift+clicks move the second end, even across lines. **Option+click** (**Alt+click**) also extends a selection in editors and text fields when your terminal keeps Shift for itself.
+
+- **WezTerm:** To send Shift+click to applications, set `config.bypass_mouse_reporting_modifiers = 'SHIFT|ALT'` before `return config` in `~/.wezterm.lua` and reload the configuration. Use **Shift+Option** for [terminal selection](https://wezterm.org/config/lua/config/bypass_mouse_reporting_modifiers.html) instead.
+- **Ghostty:** Leave [`mouse-shift-capture`](https://ghostty.org/docs/config/reference#mouse-shift-capture) at its default so DataPug can request Shift+click. The value `never` blocks the request.
 
 Fold arrows beside line numbers also toggle sections. Folding changes only the view: Find reveals hidden matches, and copying or running a selection includes folded lines.
 

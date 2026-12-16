@@ -782,6 +782,10 @@ class DataPugApp(App):
                 # before Textual queues MouseDown on the title/grip, or MouseMove/MouseUp will
                 # route to the editor or results grid and leave query results stuck.
                 target = self.screen.get_focusable_widget_at(*event.screen_offset)
+                # WezTerm reserves Shift for terminal selection by default. Route
+                # Option/Alt alone through the same press logic, only over text.
+                if event.meta and not event.shift and not event.ctrl and isinstance(target, (DraftTextArea, Input)):
+                    event.shift, event.meta = True, False
                 if isinstance(target, PaneSplitter) and target.can_drag:
                     target.capture_mouse()
                 elif event.shift and not event.ctrl and not event.meta and self._shift_select_input(event):
