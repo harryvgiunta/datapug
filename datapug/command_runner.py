@@ -714,9 +714,15 @@ def resolve_dbt_command_context(
     )
 
 
-def _terminal_dbt_target(spec: CommandSpec, ctx: ResolvedCommandContext, overrides: Mapping[str, str]) -> DbtTarget | None:
+def _terminal_dbt_target(
+    spec: CommandSpec,
+    ctx: ResolvedCommandContext,
+    overrides: Mapping[str, str],
+    *,
+    dbt_args: tuple[str, ...] | None = None,
+) -> DbtTarget | None:
     """Resolve the output dbt will use, not just the workspace default shown in the dialog."""
-    args = spec.argv[1:]
+    args = spec.argv[1:] if dbt_args is None else dbt_args
     if not args or args[0] in {"--version", "-v", "-V", "--help", "-h", "deps", "clean", "init"}:
         return None
 
@@ -808,13 +814,21 @@ def apply_dbt_runtime_to_spec(
             and (not os.altsep or os.altsep not in exe)
             and exe.casefold() in {"dbt", "dbt.exe"}
         )
-        if is_bare_dbt:
-            if ctx.runtime_error:
+        is_uv_dbt = (
+            len(argv) >= 3
+            and os.sep not in exe
+            and (not os.altsep or os.altsep not in exe)
+            and exe.casefold() in {"uv", "uv.exe"}
+            and argv[1].casefold() == "run"
+            and argv[2].casefold() in {"dbt", "dbt.exe"}
+        )
+        if is_bare_dbt or is_uv_dbt:
+            if is_bare_dbt and ctx.runtime_error:
                 raise CommandRunnerError(ctx.runtime_error)
-            if ctx.dbt_env:
+            if is_bare_dbt and ctx.dbt_env:
                 merged_overrides.update(ctx.dbt_env)
                 merged_overrides["UV_WORKING_DIR"] = str(spec.cwd)
-            if ctx.dbt_env_unset:
+            if is_bare_dbt and ctx.dbt_env_unset:
                 merged_unset = tuple(dict.fromkeys((*merged_unset, *ctx.dbt_env_unset)))
             # A task may override only one spelling. Guard and launch the same
             # destination for both older Core and DBT_ENGINE_* aware versions.
@@ -833,12 +847,14 @@ def apply_dbt_runtime_to_spec(
                         break
             if guard is not None:
                 merged_overrides["PYTHON_DOTENV_DISABLED"] = "1"
-                target = _terminal_dbt_target(spec, ctx, merged_overrides)
+                if is_uv_dbt:
+                    merged_overrides["UV_NO_ENV_FILE"] = "1"
+                target = _terminal_dbt_target(spec, ctx, merged_overrides, dbt_args=argv[3:] if is_uv_dbt else None)
                 try:
                     guard(target)
                 except DbtError as exc:
                     raise CommandRunnerError(str(exc)) from None
-            if ctx.runtime_argv:
+            if is_bare_dbt and ctx.runtime_argv:
                 argv = (*ctx.runtime_argv, *argv[1:])
     if argv == tuple(spec.argv) and merged_overrides == dict(spec.env_overrides or {}) and merged_unset == spec.env_unset:
         return spec

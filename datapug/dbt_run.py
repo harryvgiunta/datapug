@@ -754,7 +754,8 @@ def prepare_dbt_run(home: str, path: str, revision: str, settings: DbtTargetSett
                     compile_report: bool = False, full_refresh: bool = False, threads: int | None = None,
                     fail_fast: bool = False, store_failures: bool = False,
                     indirect_selection: IndirectSelection | None = None,
-                    macro_name: str = "", macro_args: str = "") -> DbtRun:
+                    macro_name: str = "", macro_args: str = "",
+                    allow_unselected: bool = False) -> DbtRun:
     if cte_name is not None and command != "show-query":
         raise DbtError("A highlighted CTE can only be used with an authored query preview.")
     if threads is not None and (type(threads) is not int or not 1 <= threads <= 64):
@@ -873,6 +874,8 @@ def prepare_dbt_run(home: str, path: str, revision: str, settings: DbtTargetSett
         model_path = path
     elif command in {"seed", "snapshot"} and not path and not revision:
         pass  # Standalone seed/snapshot executes all seeds/snapshots in the project.
+    elif allow_unselected and command in {"run", "build", "test"} and not path and not revision:
+        pass  # Explicit full-project CLI invocation (e.g. `dbt run` / `dbt build` / `dbt test`).
     elif command not in {"debug", "compile-project", "parse", "source-freshness", "run-operation"} and (command != "show" or path or revision):
         if command in {"seed", "snapshot"}:
             _check_source(project, path, revision)
