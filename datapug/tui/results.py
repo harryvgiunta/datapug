@@ -15,6 +15,7 @@ from pathlib import Path
 from typing import Literal
 from weakref import ref
 
+from rich.cells import cell_len, chop_cells
 from rich.measure import Measurement
 from rich.style import Style
 from rich.text import Text
@@ -28,7 +29,8 @@ from textual.geometry import Size
 from textual.message import Message
 from textual.screen import ModalScreen
 from textual.suggester import Suggester
-from textual.widgets import Button, DataTable, DirectoryTree, Input, RadioButton, RadioSet, Select, Static, Switch, TabPane, Tree
+from textual.widget import Widget
+from textual.widgets import Button, DataTable, DirectoryTree, Input, Log, RadioButton, RadioSet, Select, Static, Switch, TabPane, Tree
 
 from datapug.export import ExportFormat, export_file
 
@@ -256,6 +258,70 @@ class _FindBuffer(ModalScreen[str | None]):
         self.dismiss(None)
 
 
+class _CellView(Vertical):
+    """A transient sibling of the line-rendered table, confined to its viewport."""
+
+    BINDINGS = [
+        Binding("escape,enter", "close", "Close value", show=False),
+        Binding("ctrl+c,super+c", "copy_value", "Copy value", show=False),
+    ]
+    DEFAULT_CSS = """
+    _CellView {
+        position: absolute; layer: overlay; background: $surface;
+        Horizontal { height: 1; background: $primary; color: $text-primary; }
+        Static { width: 1fr; padding: 0 1; text-style: bold; text-wrap: nowrap; text-overflow: ellipsis; }
+        .cell-close { width: 3; min-width: 3; height: 1; padding: 0; }
+        Log { height: 1fr; padding: 0 1; overflow: hidden auto; scrollbar-size-vertical: 1; }
+    }
+    """
+
+    def __init__(self, table: ResultsTable, parent: Widget, cell: Coordinate) -> None:
+        self._table = table
+        value = table.raw_rows[cell.row][cell.column]
+        self._raw = "" if value is None else str(value)
+        text = "NULL" if value is None else self._raw
+        title = f"{table.raw_columns[cell.column]} · Row {table.page_offset + cell.row + 1:,}"
+        self._body = Log(auto_scroll=False)
+        super().__init__(Horizontal(Static(title, markup=False),
+                                    Button("×", classes="cell-close", compact=True, tooltip="Close value")),
+                         self._body, classes="cell-view")
+
+        area = table.scrollable_content_region
+        anchor = table._get_cell_region(cell).translate(area.offset - table.scroll_offset)
+        width = min(area.width, 100, max(32, cell_len(title[:100]) + 5, cell_len(text[:100]) + 3))
+        # Wrap once at terminal cell boundaries. Log paints only visible lines,
+        # including for a single unbroken JSON string much larger than the grid.
+        self._lines = [part for line in text.splitlines()
+                       for part in (chop_cells(line.expandtabs(), max(2, width - 3)) or ["\n"])]
+        height = min(18, area.height, 1 + max(1, len(self._lines)))
+        left = max(area.x, min(anchor.x, area.right - width))
+        if anchor.bottom + height <= area.bottom:
+            top = anchor.bottom
+        elif anchor.y - height >= area.y:
+            top = anchor.y - height
+        else:
+            top = max(area.y, min(anchor.y, area.bottom - height))
+        self.styles.offset = (left - parent.content_region.x, top - parent.content_region.y)
+        self.styles.width = width
+        self.styles.height = height
+
+    def on_mount(self) -> None:
+        self._body.write_lines(self._lines)
+        self._lines.clear()
+        self._body.focus(scroll_visible=False)
+
+    def action_copy_value(self) -> None:
+        self.app.copy_to_clipboard(self._raw)
+
+    @on(Button.Pressed, ".cell-close")
+    def action_close(self) -> None:
+        self._table._close_cell_view()
+
+    def on_descendant_blur(self) -> None:
+        if not self.has_focus_within and self._table._cell_view is self:
+            self._table._close_cell_view()
+
+
 class ResultsTable(DataTable):
     """Buffered cell ranges, whole-row selection, and column resizing."""
 
@@ -282,6 +348,7 @@ class ResultsTable(DataTable):
     }
     """
     BINDINGS = [
+        Binding("enter", "inspect_cell", "Show full cell value", show=False, id="results_inspect_cell"),
         Binding("alt+left", "narrow_column", "Narrow column", show=False, id="results_narrow_column"),
         Binding("alt+right", "widen_column", "Widen column", show=False, id="results_widen_column"),
         Binding("ctrl+left", "app.result_page(-1)", "Previous page", show=False, id="results_prev_page"),
@@ -311,6 +378,7 @@ class ResultsTable(DataTable):
         self.pinned = False
         self._find_text = ""
         self._buffer_revision = 0
+        self._cell_view: _CellView | None = None
         self.selected_rows: set[int] = set()
         self._cell_bounds: tuple[int, int, int, int] | None = None
         self._range_anchor: Coordinate | None = None
@@ -318,7 +386,7 @@ class ResultsTable(DataTable):
         self._extending = False
         self._dragging = False
         super().__init__(*args, **kwargs)
-        self.tooltip = "Drag / Shift+arrows select · Ctrl+C copy · Alt+←/→ col · Alt+↑/↓ pane"
+        self.tooltip = "Double-click for full value · Drag / Shift+arrows select · Ctrl+C copy · Alt+←/→ col · Alt+↑/↓ pane"
         self._selection_caption()
 
     @property
@@ -337,6 +405,7 @@ class ResultsTable(DataTable):
 
     def show_result(self, outcome: RunOutcome) -> None:
         """Replace the grid and its raw buffer, resetting selection and cursor."""
+        self._close_cell_view()
         self.clear(columns=True)
         self._find_text = ""
         self._buffer_revision += 1
@@ -573,6 +642,29 @@ class ResultsTable(DataTable):
         # collapse a dragged range or move the cursor a second time.
         event.prevent_default()
         event.stop()
+
+        if event.button == 1 and event.chain == 2 and not (event.shift or event.ctrl or event.meta):
+            cell = self._mouse_cell(event)
+            if cell == self.cursor_coordinate == self._range_anchor:
+                self.action_inspect_cell()
+
+    def action_inspect_cell(self) -> None:
+        cell = self.cursor_coordinate
+        parent = self.parent
+        if self._cell_view is not None or not self.is_valid_coordinate(cell) or not isinstance(parent, Widget):
+            return
+        self._cell_view = _CellView(self, parent, cell)
+        parent.mount(self._cell_view)
+
+    @on(events.Resize)
+    @on(events.Hide)
+    def _close_cell_view(self) -> None:
+        view = self._cell_view
+        if view is not None:
+            self._cell_view = None
+            if view.has_focus_within and self.is_on_screen:
+                self.focus(scroll_visible=False)
+            view.remove()
 
     def _selected_indices(self) -> tuple[list[int] | range, range]:
         if self._cell_bounds is not None:

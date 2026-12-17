@@ -62,6 +62,7 @@ The footer's **Char**, line and column positions start at 1. Tabs and line endin
 1. In an unpinned read result, choose **Previous** or **Next**. Each page reads only that statement again, without rerunning the script or adding history. Your `LIMIT` and `OFFSET` still apply.
 2. For repeatable ordering, use a unique `ORDER BY`. Pages are not a snapshot: concurrent changes can shift rows. A small page does not make a sort, aggregate or deep offset cheap.
 3. To find text, focus the grid and press **Ctrl+F**. **F3** and **Shift+F3** move between matching cells in the current buffer; they do not fetch another page.
+4. Double-click a cell or press **Enter** to see its whole value inside the grid. Scroll long text or JSON with the mouse wheel or **Page Up/Down**. **Ctrl+C** copies the original value. **Esc** closes the viewer and returns to the cell.
 
 When a Results tab shows an error instead of rows, **Copy** copies the full displayed error. An empty result without an error leaves the clipboard unchanged.
 

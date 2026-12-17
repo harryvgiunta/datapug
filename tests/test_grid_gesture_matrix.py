@@ -4,7 +4,7 @@ from __future__ import annotations
 import csv
 import io
 
-from textual.widgets import Button, Input, RadioButton, Static, TabbedContent
+from textual.widgets import Button, Input, Log, RadioButton, Static, TabbedContent
 
 from datapug.tui.app import DataPugApp
 from datapug.tui.results import MIN_COLUMN_WIDTH, PlanTree, ResultsTable
@@ -26,6 +26,41 @@ async def run(app, pilot, sql):
 async def copied(app, pilot, key='ctrl+c'):
     await pilot.press(key)
     return list(csv.reader(io.StringIO(app.clipboard, newline=''), delimiter='\t'))
+
+
+@async_test
+async def test_double_click_large_json_scrolls_inside_result_and_preserves_grid(parquet_source):
+    session = Session({parquet_source.id: parquet_source})
+    app = DataPugApp(session)
+    sql = """SELECT id, ('{"key":"' || repeat('abcdefghij', 12000) || 'end-marker"}')::JSON AS payload
+             FROM data WHERE id = 1"""
+    async with app.run_test(size=(114, 36)) as pilot:
+        grid = await run(app, pilot, sql)
+        raw = grid.raw_rows[0][1]
+        assert len(raw) > 100_000
+        width = grid.ordered_columns[1].get_render_width(grid)
+        screen = app.screen
+        await pilot.click(grid, offset=cell_offset(grid, 0, 1), times=2)
+        view = app.query_one('.cell-view')
+        body = view.query_one(Log)
+        assert app.screen is screen and grid.region.contains_region(view.region)
+        assert body.has_focus and body.max_scroll_y > 0
+        assert body.render_line(0).text.startswith('{"key":"')
+        await pilot.press('end')
+        await pilot.wait_for_animation()
+        assert body.scroll_y == body.max_scroll_y
+        assert 'end-marker' in ''.join(body.render_line(i).text.rstrip() for i in range(body.size.height))
+        await pilot.press('ctrl+c', 'escape')
+        assert app.clipboard == raw and not app.query('.cell-view')
+        assert grid.has_focus and grid.selection_size == (1, 1) and grid.cursor_coordinate == (0, 1)
+        assert grid.ordered_columns[1].get_render_width(grid) == width
+        await pilot.click('#results-pin')
+        pinned = app.query_one('#result-tabs', TabbedContent).active_pane.query_one(ResultsTable)
+        await pilot.click(pinned, offset=cell_offset(pinned, 0, 0), times=2)
+        assert app.query_one('.cell-view Log', Log).render_line(0).text.strip() == '1'
+        await pilot.click(pinned, offset=cell_offset(pinned, 0, 1))
+        assert not app.query('.cell-view') and pinned.has_focus
+        assert [entry.doc for entry in session.history] == [sql]
 
 
 @async_test

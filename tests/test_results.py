@@ -14,7 +14,7 @@ from zipfile import ZipFile
 from textual.app import App, ComposeResult
 import duckdb
 import pytest
-from textual.widgets import Button, Input, RadioButton, Select, Static
+from textual.widgets import Button, Input, Log, RadioButton, Select, Static
 
 from datapug.tui.results import DEFAULT_COLUMN_CAP, ExportModal, ResultsTable
 from datapug.tui.session import PREVIEW_ROW_CAP, RunOutcome, Session
@@ -171,6 +171,40 @@ def cell_offset(table, row, column):
                 return x + table.content_region.x - table.region.x, y + table.content_region.y - table.region.y
             x += segment.cell_length
     raise AssertionError(f"Cell {row}, {column} is not visible")
+
+
+def test_cell_view_opens_only_for_data_and_closes_on_replacement():
+    result = RunOutcome(ok=True, columns=["[name]", "value"], rows=[["first\n\n[bold]界", None], ["next", ""]], total=2)
+
+    async def scenario(app, pilot, table):
+        for row, column in [(-1, -1), (-1, 0), (0, -1)]:
+            await pilot.click(table, offset=cell_offset(table, row, column), times=2)
+            assert not app.query(".cell-view")
+        target = cell_offset(table, 0, 0)
+        await pilot.click(table, offset=target, times=2, button=3)
+        await pilot.click(table, offset=target, times=2, shift=True)
+        assert not app.query(".cell-view")
+        await pilot.click(table, offset=target)
+        assert not app.query(".cell-view")
+        await pilot.click(table, offset=target, times=2)
+        view = app.query_one(".cell-view")
+        assert table.region.contains_region(view.region)
+        assert list(view.query_one(Log).lines) == ["first", "", "[bold]界"]
+        await pilot.press("ctrl+c")
+        assert app.clipboard == result.rows[0][0]
+        await pilot.click(".cell-close")
+        assert not app.query(".cell-view") and table.has_focus
+        await pilot.press("right", "enter")
+        assert app.query_one(".cell-view Log", Log).render_line(0).text.strip() == "NULL"
+        await pilot.press("ctrl+c")
+        assert app.clipboard == ""
+        table.show_result(RunOutcome(ok=True, columns=["replacement"], rows=[[7]], total=1))
+        await pilot.pause()
+        assert table.has_focus and not app.query(".cell-view")
+        await pilot.press("ctrl+c")
+        assert app.clipboard == "7"
+
+    run_grid(scenario, result)
 
 
 def test_cell_range_reverses_and_copies_only_highlighted_fields():
