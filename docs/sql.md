@@ -62,15 +62,20 @@ The footer's **Char**, line and column positions start at 1. Tabs and line endin
 1. In an unpinned read result, choose **Previous** or **Next**. Each page reads only that statement again, without rerunning the script or adding history. Your `LIMIT` and `OFFSET` still apply.
 2. For repeatable ordering, use a unique `ORDER BY`. Pages are not a snapshot: concurrent changes can shift rows. A small page does not make a sort, aggregate or deep offset cheap.
 3. To find text, focus the grid and press **Ctrl+F**. **F3** and **Shift+F3** move between matching cells in the current buffer; they do not fetch another page.
+4. Double-click a cell or press **Enter** to see its whole value inside the grid. Scroll long text or JSON with the mouse wheel or **Page Up/Down**. **Ctrl+C** copies the original value. **Esc** closes the viewer and returns to the cell.
 
 When a Results tab shows an error instead of rows, **Copy** copies the full displayed error. An empty result without an error leaves the clipboard unchanged.
 
+Choose **Export…** or run **\export**. Enter a filename in **Export to**, or choose **Browse…** and **Use folder**. A relative name uses the current working directory. Use `~` for your home folder and **Right** to accept a suggested folder. The format adds its extension if you omit it. Changing the destination, scope, format or headings cancels any pending overwrite confirmation.
+
+**Format** defaults to UTF-8 CSV. Excel writes an `.xlsx` workbook; formula-like text stays literal. **Headings** is on by default. Turn it off to omit the first row of column names in CSV and Excel. Parquet stores names in its schema, so turning headings off uses `column_1`, `column_2` and so on. NULL stays null in Parquet and becomes an empty cell in CSV and Excel.
+
 | To take data out | Choose |
 | --- | --- |
-| Copy from the displayed grid | Copy one cell for its value alone; multiple cells include column headers and use tabs. **Alt+Left/Right** resizes the focused column; copying and exporting keep the full value. |
-| Save only the highlighted rectangle | **CSV… → Selected cells** includes only marked rows and fields, with headers. This is the default for a rectangle or column selection. |
-| Save captured rows without rerunning SQL | **Selected rows** includes **all columns** of the marked rows. **Buffered page** includes all fetched rows and fields, or just headers if no rows were returned. |
-| Save the entire read to CSV | **Full result** reruns the original query from the beginning with its `LIMIT`/`OFFSET`. Requires an unpinned pageable result on its original available connection outside a transaction. |
+| Copy from the displayed grid | Copy one cell for its value alone; multiple cells include column headers and use tabs. Drag the **│** at the right edge of a column header, or press **Alt+Left/Right** to resize the focused column. Copying and exporting keep the full value. |
+| Save the entire read | **Full result** is the default whenever available, even with a selection. It reruns the original statement with its `LIMIT`/`OFFSET`. Requires an unpinned pageable result on its original idle connection outside a transaction. |
+| Save only the highlighted rectangle | **Selected cells** includes only marked rows and fields. |
+| Save captured rows without rerunning SQL | **Selected rows** includes **all columns** of the marked rows. **Buffered page** includes all fetched rows and fields. If a full export is unavailable, the selection or buffered page is the default. |
 
 PostgreSQL and DuckDB fetch full exports in batches. D1 uses separate bounded pages, so changes during export can move rows.
 

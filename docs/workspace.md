@@ -13,7 +13,7 @@ After the last page closes, the editor shows **No files open**, even if you swit
 
 ## Keep or close a result
 
-1. Run a native SQL batch with **Ctrl+Enter** or **F5**. Each statement gets a tab (**Results 1**, **Results 2**, …) with its row count and timing after a successful run. You can select cells, copy them or export results as CSV. In a project-only SQLite workspace, use **Ctrl+Enter** to preview the query without building a model; **F5** performs the selected toolbar action.
+1. Run a native SQL batch with **Ctrl+Enter** or **F5**. Each statement gets a tab (**Results 1**, **Results 2**, …) with its row count and timing after a successful run. You can select cells, copy them or export results to CSV, Parquet or Excel. In a project-only SQLite workspace, use **Ctrl+Enter** to preview the query without building a model; **F5** performs the selected toolbar action.
 2. Choose **Keep snapshot** (**Keep** in narrow windows) before running again. On **Results 1** this creates a separate snapshot; on another result, it keeps that tab. Look for **◆**. The next run replaces unpinned results.
 3. To remove just the selected result, choose **Close tab** (**Tab ×** in narrow windows) or press **Ctrl+W**. To hide output *without losing tabs*, choose **Hide output** (**Hide** in narrow windows) or press **Esc** with results focused. Esc clears a grid selection first. Type `\results` in the editor to reopen output.
 

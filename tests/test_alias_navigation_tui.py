@@ -228,6 +228,49 @@ def test_catalog_alias_and_no_jump_without_a_current_target(tmp_path, d1_source,
     asyncio.run(scenario())
 
 
+def test_full_relation_hover_and_highlight_with_broken_sql(tmp_path, parquet_source):
+    home = project(tmp_path)
+    put(home, 'models/upstream.sql', 'select 1 as model_key')
+    put(home, 'models/sources.yml', '''sources:
+  - name: raw
+    tables:
+      - name: orders
+        columns: [{name: source_key, data_type: bigint}]
+''')
+    ref = "{{ ref('upstream') }}"
+    source = "{{ source('raw', 'orders') }}"
+    sql = f'select * from {ref} m\njoin {source} s on true\njoin main.data d on true\nwhere ('
+    put(home, 'models/report.sql', sql)
+    app = DataPugApp(Session({parquet_source.id: parquet_source}, data_dir=tmp_path / 'workspace'))
+
+    async def scenario():
+        async with app.run_test(size=(150, 55)) as pilot:
+            await open_home(app, pilot, home)
+            app.open_dbt_file(str(home), 'models/report.sql')
+            await feedback_ready(app, pilot)
+            editor = app.editor
+            popup = editor.parent.query_one(RelationHover)
+            assert editor._dbt_diagnostics
+            table = app.session.schema.table_by_name('main.data', dialect='duckdb')
+            for token, field in [(ref, 'model_key: integer'), (source, 'source_key: bigint'),
+                                 ('main.data', table.columns[0].name)]:
+                start = sql.index(token)
+                editor.move_cursor((0, 0))
+                await pilot.hover(editor, offset=cell(editor, start + 4))
+                await pilot.pause()
+                assert popup.display and field in popup._body.content.plain
+                await pilot.press('escape')
+                editor.move_cursor(editor.document.get_location_from_index(start + len(token)))
+                editor.move_cursor(editor.document.get_location_from_index(start), select=True)
+                await pilot.pause()
+                assert editor.selected_text == token and editor.has_focus
+                assert popup.display and field in popup._body.content.plain
+                await pilot.press('escape')
+            assert editor.text == sql and not app.session.history
+
+    asyncio.run(scenario())
+
+
 def test_indexed_model_and_source_aliases_revalidate_destination(tmp_path, parquet_source, monkeypatch):
     home = project(tmp_path)
     report_path, model_path, source_path = 'models/report.sql', 'models/upstream.sql', 'models/sources.yml'

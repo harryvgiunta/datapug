@@ -1,10 +1,15 @@
 """Input conventions shared by the workspace's multiline draft editors."""
 from dataclasses import dataclass
 import re
+from weakref import WeakKeyDictionary
 
 from textual import events
+from textual.actions import SkipAction
 from textual.binding import Binding
-from textual.geometry import Region
+from textual.geometry import Offset, Region
+from textual.screen import Screen
+from textual.selection import SelectEnd, SelectStart, SelectState
+from textual.widget import Widget
 from textual.widgets import Input, Static, TextArea
 from textual.widgets.input import Selection as InputSelection
 from textual.widgets.text_area import Document, Edit, EditResult, Location, Selection
@@ -30,12 +35,111 @@ class _IndentEdit(Edit):
 def shift_select_input(widget: Input, event: events.MouseDown, region: Region) -> bool:
     if not widget.has_focus or widget.loading or widget.disabled:
         return False
-    offset_x = event.screen_x - region.x - widget.gutter.left
+    offset_x = int(event.screen_x) - region.x - widget.gutter.left
     widget._pause_blink(visible=True)
     widget.selection = InputSelection(widget.selection.start, widget._cell_offset_to_index(offset_x))
     widget._selecting = True
     widget.capture_mouse()
     return True
+
+
+def shift_select_text_area(widget: "DraftTextArea", event: events.MouseDown, region: Region) -> bool:
+    if widget.loading or widget.disabled:
+        return False
+    return widget.shift_select_mouse_down(event._apply_offset(-region.x, -region.y))
+
+
+@dataclass(frozen=True, slots=True)
+class _ScreenAnchor:
+    screen_offset: Offset
+    start: SelectStart
+
+
+class ScreenShiftSelect:
+    """Track click anchors so Shift+Click extends Screen selections on Static text surfaces."""
+
+    def __init__(self) -> None:
+        self._anchors: WeakKeyDictionary[Screen, _ScreenAnchor] = WeakKeyDictionary()
+
+    def clear(self, screen: Screen) -> None:
+        self._anchors.pop(screen, None)
+
+    @staticmethod
+    def _selectable(screen: Screen, widget: Widget | None) -> bool:
+        return bool(
+            widget is not None
+            and widget.allow_select
+            and screen.allow_select
+            and screen.app.ALLOW_SELECT
+            and not widget.has_class("-textual-system")
+            and not isinstance(widget, (TextArea, Input))
+        )
+
+    @staticmethod
+    def _anchor(container: Widget, event: events.MouseDown, widget: Widget, offset: Offset) -> _ScreenAnchor:
+        return _ScreenAnchor(
+            event.screen_offset,
+            SelectStart(
+                container,
+                event.screen_offset - container.region.offset,
+                container.region.offset,
+                container.scroll_offset,
+                content_widget=widget,
+                content_offset=offset,
+            ),
+        )
+
+    def record_plain_down(self, screen: Screen, event: events.MouseDown) -> None:
+        select_widget, select_offset = screen.get_widget_and_offset_at(event.x, event.y)
+        if select_widget is not None and select_widget.has_class("-textual-system"):
+            return  # Preserve anchor across scrollbar drags between click and Shift+Click.
+        if (
+            self._selectable(screen, select_widget)
+            and select_offset is not None
+            and select_widget is not None
+            and isinstance(select_widget.parent, Widget)
+        ):
+            self._anchors[screen] = self._anchor(select_widget.parent, event, select_widget, select_offset)
+        else:
+            self._anchors.pop(screen, None)
+
+    def extend_shift_down(self, screen: Screen, event: events.MouseDown) -> bool:
+        select_widget, select_offset = screen.get_widget_and_offset_at(event.x, event.y)
+        if not self._selectable(screen, select_widget) or select_widget is None:
+            return False
+        if select_offset is not None and isinstance(select_widget.parent, Widget):
+            end_container = select_widget.parent
+            end_widget: Widget | None = select_widget
+            end_offset: Offset | None = select_offset
+        else:
+            end_container = select_widget
+            end_widget = None
+            end_offset = None
+        anchor = self._anchors.get(screen)
+        anchor_widget = anchor.start.content_widget if anchor is not None else None
+        same_surface = (
+            anchor is not None
+            and anchor.start.container.is_attached
+            and anchor_widget is not None
+            and anchor_widget.is_attached
+            and (
+                end_widget is anchor_widget
+                or (end_container is anchor.start.container and not isinstance(end_container, Screen))
+            )
+        )
+        if not same_surface or anchor is None:
+            if end_widget is not None and end_offset is not None:
+                self._anchors[screen] = self._anchor(end_container, event, end_widget, end_offset)
+            else:
+                self._anchors.pop(screen, None)
+            return False
+        state = SelectState(anchor.screen_offset, start=anchor.start).update_end(
+            event.screen_offset,
+            SelectEnd(end_container, end_widget, end_offset),
+        )
+        screen._mouse_down_offset = None
+        screen._select_state = state
+        return True
 
 
 def _next_indent(column: int, profile: FormattingProfile, tab_width: int) -> str:
@@ -128,6 +232,9 @@ class _Snippet:
 
 
 class DraftTextArea(TextArea):
+    # Editors manage their own selection, drag, Shift+Click and copy; disable Textual's
+    # Screen-level overlay selection so double Shift+Click cannot select-all at Screen level.
+    ALLOW_SELECT = False
     _snippet: _Snippet | None = None
 
     BINDINGS = [
@@ -235,10 +342,14 @@ class DraftTextArea(TextArea):
                     event.prevent_default()
                     self._replace_via_keyboard("\n" + indent[0], *self.selection)
 
-    async def _on_mouse_down(self, event: events.MouseDown) -> None:
-        if event.button != 1 or not event.shift or event.ctrl or event.meta:
-            return
-        event.prevent_default()
+    def action_copy(self) -> None:
+        if self.screen.selections:
+            # A Screen selection on a Static text surface is strictly newer than any
+            # TextArea selection (which clears Screen selections on change).
+            raise SkipAction()
+        super().action_copy()
+
+    def shift_select_mouse_down(self, event: events.MouseEvent) -> bool:
         target = self.get_target_document_location(event)
         self._selecting = True
         self.selection = Selection(self.selection.start, target)
@@ -246,6 +357,13 @@ class DraftTextArea(TextArea):
         self.capture_mouse()
         self._pause_blink(visible=False)
         self.history.checkpoint()
+        return True
+
+    async def _on_mouse_down(self, event: events.MouseDown) -> None:
+        if event.button != 1 or not event.shift or event.ctrl or event.meta:
+            return
+        event.prevent_default()
+        self.shift_select_mouse_down(event)
 
     def on_click(self, event: events.Click) -> None:
         if event.button != 1 or event.chain not in (2, 3) or event.shift or event.ctrl or event.meta:

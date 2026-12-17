@@ -613,6 +613,47 @@ def test_native_feedback_publishes_without_dbt_or_network(tmp_path, d1_source, d
     asyncio.run(scenario())
 
 
+@pytest.mark.parametrize('suffix', ['WHERE (', 'WHERE id =', '{% if enabled %}', '{{ unfinished( }}'])
+def test_broken_draft_keeps_literal_relation_schemas(tmp_path, suffix):
+    home = project(tmp_path)
+    put(home, 'models/upstream.sql', 'select 42 as model_id')
+    put(home, 'models/sources.yml', '''sources:
+  - name: landing
+    schema: raw
+    tables:
+      - name: orders
+        columns: [{name: order_id}]
+''')
+    index = DbtIndex(DbtFiles(home), {}, dialect='postgres')
+    orders = TableDef('raw.orders', columns=(ColumnDef('order_id', 'integer'), ColumnDef('amount', 'numeric')))
+    buyers = TableDef('"Sales"."Buyers"', columns=(ColumnDef('buyer_id', 'bigint'),))
+    schema = SchemaContext((orders, buyers))
+    ref, source = "ref('demo', 'upstream')", "source('landing', 'orders')"
+    text = (f"select * from {{{{ {ref} }}}} u\r\njoin {{{{ {source} }}}} o on true\r\n"
+            f'join {buyers.name} b on true {suffix}')
+    result = analyze_file(index, 'models/report.sql', text, 'postgres', schema)
+    assert result.diagnostics and not (result.complete or result.stars or result.columns or result.uses)
+    for name, columns in [(ref, (ColumnDef('model_id', 'integer'),)), (source, orders.columns), (buyers.name, buyers.columns)]:
+        start = text.index(name)
+        hit, = [h for h in result.hovers if (h.start, h.end) == (start, start + len(name))]
+        assert hit.fields == columns
+        if name != buyers.name:
+            assert hit.resource_key in index.resources
+
+
+@pytest.mark.parametrize('dialect', ['postgres', 'duckdb', 'sqlite'])
+def test_native_schema_hover_survives_unparsed_sql_without_guessing_column_paths(dialect):
+    table = TableDef('raw.orders', columns=(ColumnDef('order_id', 'integer'),))
+    sql = ("select raw.orders, 'from raw.orders' /* join raw.orders */ from raw.orders as raw "
+           "join wrong.orders o on true join raw.orders() f on true where (")
+    result = analyze_native_sql(sql, dialect, SchemaContext((table,)))
+    assert result.diagnostics and not result.stars and not result.complete
+    start = sql.index('raw.orders as')
+    assert [(h.start, h.end, h.fields) for h in result.hovers if h.fields] == [
+        (start, start + len(table.name), table.columns),
+    ]
+
+
 def test_relation_hover_scrolls_and_traces_exact_model_and_source(tmp_path, parquet_source):
     home = project(tmp_path)
     fields = ''.join(f'          - name: field_{i:02}\n            data_type: INTEGER\n' for i in range(55))

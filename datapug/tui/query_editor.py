@@ -893,6 +893,8 @@ class QueryTextArea(DraftTextArea):
         def matches(item: Insight) -> bool:
             if field_end is not None and item.column_reference_start is not None:
                 return field_end == item.end and start in (item.start, item.column_reference_start)
+            if field_end is not None and (item.resource_key or item.fields) and not item.alias:
+                return item.start <= start < field_end <= item.end
             return (item.start <= start < item.end and end <= item.end
                     and (field_end is None or bool(item.alias) or item.definition is not None or item.missing_source is not None))
 
@@ -1165,6 +1167,12 @@ class QueryTextArea(DraftTextArea):
             severity = "error" if any(kind == "error" for _, _, kind in diagnostic) else "warning"
             style = self.get_component_rich_style(f"query--{severity}", partial=True)
         return Strip.join((strip.crop(0, column), Strip([Segment(mark, style)], 1), strip.crop(column + 1)))
+
+    def shift_select_mouse_down(self, event: events.MouseEvent) -> bool:
+        self.dismiss_feedback_hover()
+        if self._block_ghost_click(event):
+            return False
+        return super().shift_select_mouse_down(event)
 
     async def _on_mouse_down(self, event: events.MouseDown) -> None:
         self.dismiss_feedback_hover()

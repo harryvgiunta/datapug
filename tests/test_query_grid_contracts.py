@@ -405,6 +405,7 @@ async def test_failed_page_keeps_copyable_selection_and_modal_cannot_dispatch_dr
         modal = app.screen
         target = tmp_path / "last-good.csv"
         modal.query_one("#export-path", Input).value = str(target)
+        await pilot.click("#export-selected")
         before = len(d1_harness.requests)
         await pilot.press("f5", "shift+f5", "ctrl+shift+f5", "ctrl+shift+enter", "ctrl+enter")
         assert app.screen is modal and not target.exists()

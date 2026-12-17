@@ -14,6 +14,9 @@ from textual.drivers.windows_driver import WindowsDriver
 from textual.message import Message
 
 
+_MODIFIER_VK_CODES = frozenset({0x10, 0x11, 0x12, 0x14, 0xA0, 0xA1, 0xA2, 0xA3, 0xA4, 0xA5})
+
+
 def _key_text(record) -> str:
     if not record.bKeyDown or record.dwControlKeyState and record.wVirtualKeyCode == 0:
         return ""
@@ -26,6 +29,8 @@ def _key_text(record) -> str:
         ctrl = bool(state & 0x0C)
         if shift or alt or ctrl:
             return f"\x1b[13;{1 + shift + 2 * alt + 4 * ctrl}u"
+    if char == "\x00" and record.wVirtualKeyCode in _MODIFIER_VK_CODES:
+        return ""
     return char
 
 
@@ -64,6 +69,18 @@ class _EventMonitor(win32.EventMonitor):
 
 
 class DataPugWindowsDriver(WindowsDriver):
+    def _enable_mouse_support(self) -> None:
+        super()._enable_mouse_support()
+        if self._mouse:
+            # Request xterm XTSHIFTESCAPE so compatible terminals pass Shift+Click through.
+            self.write("\x1b[>1s")
+            self.flush()
+
+    def _disable_mouse_support(self) -> None:
+        if self._mouse:
+            self.write("\x1b[>0s")
+        super()._disable_mouse_support()
+
     def start_application_mode(self) -> None:
         # Same lifecycle as WindowsDriver, with the modifier-preserving monitor.
         loop = asyncio.get_running_loop()

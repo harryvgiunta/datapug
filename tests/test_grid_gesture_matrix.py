@@ -4,7 +4,7 @@ from __future__ import annotations
 import csv
 import io
 
-from textual.widgets import Button, Input, RadioButton, Static, TabbedContent
+from textual.widgets import Button, Input, Log, RadioButton, Static, TabbedContent
 
 from datapug.tui.app import DataPugApp
 from datapug.tui.results import MIN_COLUMN_WIDTH, PlanTree, ResultsTable
@@ -26,6 +26,41 @@ async def run(app, pilot, sql):
 async def copied(app, pilot, key='ctrl+c'):
     await pilot.press(key)
     return list(csv.reader(io.StringIO(app.clipboard, newline=''), delimiter='\t'))
+
+
+@async_test
+async def test_double_click_large_json_scrolls_inside_result_and_preserves_grid(parquet_source):
+    session = Session({parquet_source.id: parquet_source})
+    app = DataPugApp(session)
+    sql = """SELECT id, ('{"key":"' || repeat('abcdefghij', 12000) || 'end-marker"}')::JSON AS payload
+             FROM data WHERE id = 1"""
+    async with app.run_test(size=(114, 36)) as pilot:
+        grid = await run(app, pilot, sql)
+        raw = grid.raw_rows[0][1]
+        assert len(raw) > 100_000
+        width = grid.ordered_columns[1].get_render_width(grid)
+        screen = app.screen
+        await pilot.click(grid, offset=cell_offset(grid, 0, 1), times=2)
+        view = app.query_one('.cell-view')
+        body = view.query_one(Log)
+        assert app.screen is screen and grid.region.contains_region(view.region)
+        assert body.has_focus and body.max_scroll_y > 0
+        assert body.render_line(0).text.startswith('{"key":"')
+        await pilot.press('end')
+        await pilot.wait_for_animation()
+        assert body.scroll_y == body.max_scroll_y
+        assert 'end-marker' in ''.join(body.render_line(i).text.rstrip() for i in range(body.size.height))
+        await pilot.press('ctrl+c', 'escape')
+        assert app.clipboard == raw and not app.query('.cell-view')
+        assert grid.has_focus and grid.selection_size == (1, 1) and grid.cursor_coordinate == (0, 1)
+        assert grid.ordered_columns[1].get_render_width(grid) == width
+        await pilot.click('#results-pin')
+        pinned = app.query_one('#result-tabs', TabbedContent).active_pane.query_one(ResultsTable)
+        await pilot.click(pinned, offset=cell_offset(pinned, 0, 0), times=2)
+        assert app.query_one('.cell-view Log', Log).render_line(0).text.strip() == '1'
+        await pilot.click(pinned, offset=cell_offset(pinned, 0, 1))
+        assert not app.query('.cell-view') and pinned.has_focus
+        assert [entry.doc for entry in session.history] == [sql]
 
 
 @async_test
@@ -53,6 +88,65 @@ async def test_grid_pointer_corner_nonprimary_click_and_row_header_toggles(parqu
         await pilot.mouse_up(grid, offset=cell_offset(grid, -1, 0))
         assert await copied(app, pilot) == [header, *rows] and app.mouse_captured is None
         assert [entry.doc for entry in session.history] == ['SELECT id, label FROM data ORDER BY id']
+
+
+@async_test
+async def test_drag_header_divider_preserves_selection_and_tracks_original_column(parquet_source):
+    app = DataPugApp(Session({parquet_source.id: parquet_source}))
+    async with app.run_test(size=(145, 42)) as pilot:
+        grid = await run(app, pilot, 'SELECT id AS "識別番号", label FROM data ORDER BY id')
+        grid.focus()
+        await pilot.press('right', 'shift+down')
+        selection = await copied(app, pilot)
+        assert selection == [['label'], ['alpha'], ['beta']]
+        first, second = grid.ordered_columns
+        original = first.get_render_width(grid)
+        other = second.get_render_width(grid)
+        x, y = cell_offset(grid, -1, 1)
+        grip = (x - 1, y)
+        assert grid.render_line(0).crop(x - 1, x).text == '│'
+        await pilot.mouse_down(grid, offset=grip)
+        await pilot.hover(grid, offset=(x + 6, y + 1))
+        assert first.get_render_width(grid) == original + 7
+        assert cell_offset(grid, 0, 1)[0] == x + 7
+        await pilot.hover(grid, offset=(0, y))
+        assert first.get_render_width(grid) == MIN_COLUMN_WIDTH + 2 * grid.cell_padding
+        await pilot.mouse_up(grid, offset=(x + 2, y + 1))
+        assert first.get_render_width(grid) == original + 3
+        assert second.get_render_width(grid) == other and app.mouse_captured is None
+        assert grid.cursor_coordinate == (1, 1) and await copied(app, pilot) == selection
+        await pilot.click(grid, offset=cell_offset(grid, -1, 0))
+        assert await copied(app, pilot) == [['識別番号'], ['1'], ['2'], ['3']]
+
+
+@async_test
+async def test_drag_scrolled_pinned_column_and_empty_header(parquet_source):
+    app = DataPugApp(Session({parquet_source.id: parquet_source}))
+    async with app.run_test(size=(110, 36)) as pilot:
+        fields = ', '.join(f'id AS field_{i}' for i in range(18))
+        original = await run(app, pilot, f'SELECT {fields} FROM data')
+        await pilot.click('#results-pin')
+        grid = app.query_one('#result-tabs', TabbedContent).active_pane.query_one(ResultsTable)
+        grid.focus()
+        await pilot.press('end')
+        await pilot.wait_for_animation()
+        assert grid.scroll_x > 0
+        x, y = cell_offset(grid, -1, 17)
+        before = grid.ordered_columns[16].get_render_width(grid)
+        await pilot.mouse_down(grid, offset=(x - 1, y))
+        await pilot.mouse_up(grid, offset=(x - 5, y))
+        assert grid.ordered_columns[16].get_render_width(grid) == before - 4
+        assert original.ordered_columns[16].get_render_width(original) == before
+        assert grid.cursor_column == 17 and app.mouse_captured is None
+        await pilot.click('#results-close')
+        grid = await run(app, pilot, 'SELECT label FROM data WHERE false')
+        assert grid.row_count == 0
+        width = grid.ordered_columns[0].get_render_width(grid)
+        x, y = cell_offset(grid, -1, 0)
+        await pilot.mouse_down(grid, offset=(x + width - 1, y))
+        await pilot.mouse_up(grid, offset=(x + width + 4, y))
+        assert grid.ordered_columns[0].get_render_width(grid) == width + 5
+        assert grid.selection_size == (0, 0) and app.mouse_captured is None
 
 
 @async_test
@@ -137,7 +231,7 @@ async def test_find_cancel_and_absent_match_keep_exact_range_and_never_query(d1_
 
 
 @async_test
-async def test_export_rectangle_defaults_to_cells_and_scope_change_revokes_overwrite(tmp_path, parquet_source):
+async def test_export_full_with_rectangle_and_scope_change_revokes_overwrite(tmp_path, parquet_source):
     app = DataPugApp(Session({parquet_source.id: parquet_source}))
     async with app.run_test(size=(132, 36)) as pilot:
         grid = await run(app, pilot, 'SELECT id, label FROM data ORDER BY id')
@@ -153,26 +247,36 @@ async def test_export_rectangle_defaults_to_cells_and_scope_change_revokes_overw
         rows = modal.query_one('#export-selected', RadioButton)
         overwrite = modal.query_one('#export-overwrite', Button)
         modal.query_one('#export-save', Button).active_effect_duration = 0
-        assert cells.value and destination.has_focus
-        assert 'label' in str(modal.query_one('#export-summary', Static).content)
+        full = modal.query_one('#export-full', RadioButton)
+        assert full.value and destination.has_focus
+        assert not modal.query_one('#export-summary').display
         for size in ((132, 36), (80, 24), (52, 18)):
             if size != (132, 36):
                 await pilot.resize_terminal(*size)
                 await pilot.pause()
             choices = list(modal.query(RadioButton))
             assert [choice.id for choice in choices if choice.is_on_screen] == [
-                'export-cells', 'export-selected', 'export-all', 'export-full',
+                'export-full', 'export-cells', 'export-selected', 'export-all',
             ]
-            assert all(choice.region.height == 1 for choice in [destination, *choices])
-            assert modal.query_one('#export-dialog').region.height <= 15
+            assert all(choice.region.height == 1 for choice in choices)
+            dialog = modal.query_one('#export-dialog')
+            assert destination.content_size.width >= 25
+            for control in ('path', 'browse', 'format', 'headings', 'headings-state', 'save', 'cancel'):
+                widget = modal.query_one('#export-' + control)
+                assert widget.is_on_screen and dialog.region.contains_region(widget.region)
+            label = modal.query_one('#export-format #label')
+            assert modal.get_widget_at(*label.region.center)[0] is label
+            assert 'CSV' in label.render_line(0).text
             painted = [choice.render_line(0).text.strip() for choice in choices]
             assert [line[0] for line in painted] == ['●', '○', '○', '○']
             assert len({line.index('·') for line in painted}) == 1
-            assert 'Selected cells · label' in painted[0]
-            assert 'Selected rows · all 2 fields' in ' '.join(painted[1].split())
-            assert 'reruns query' in painted[3]
+            assert 'reruns query' in painted[0]
+            assert 'Selected cells · label' in painted[1]
+            assert 'Selected rows · all 2 fields' in ' '.join(painted[2].split())
         # Moving the keyboard cursor alone must not broaden the file.
-        await pilot.press('tab', 'down')
+        await pilot.press('tab', 'tab', 'down', 'space')
+        assert cells.value and 'label' in str(modal.query_one('#export-summary', Static).content)
+        await pilot.press('down')
         assert cells.render_line(0).text.startswith('●') and rows.render_line(0).text.startswith('○')
         await pilot.press('space')
         assert cells.render_line(0).text.startswith('○') and rows.render_line(0).text.startswith('●')

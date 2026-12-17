@@ -1060,6 +1060,7 @@ SettingsScreen {
 #workspace-dbt-label { width: auto; height: 1; margin-right: 2; }
 
 #formatting-settings Select.-textual-compact > SelectCurrent { border: none; }
+#export-format > SelectCurrent { height: 1; border: none !important; padding: 0 1; background: $panel; }
 
 #settings-menu {
     height: 1fr;

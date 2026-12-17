@@ -14,9 +14,10 @@ import pytest
 
 from datapug.engine import (
     POSTGRES_VERSION, EngineError, add_parquet_source, add_postgres_source,
-    cancel_source, close_source, column_values, execute_sql, export_query_csv, load,
+    cancel_source, close_source, column_values, execute_sql, export_query, load,
     refresh_source_schema, sample_rows, transaction_open,
 )
+from datapug.export import CsvWriter
 from datapug.sql import relation_name
 
 
@@ -262,7 +263,7 @@ def test_full_csv_crosses_preview_cap_but_respects_query_window(request, fixture
     query = ("SELECT n, CASE WHEN n = 2 THEN 'café, \"ok\"' END AS label "
              "FROM generate_series(1, 15000) AS s(n) ORDER BY n LIMIT 10240 OFFSET 1")
     output = io.StringIO(newline="")
-    assert export_query_csv(source, query, output) == 10240
+    assert export_query(source, query, CsvWriter(output)) == 10240
     output.seek(0)
     records = csv.reader(output)
     assert next(records) == ["n", "label"]
@@ -374,7 +375,7 @@ def test_postgres_run_does_not_evaluate_the_unfetched_tail(postgres_source):
     failed = session.result_page(first, 1)
     assert "SQLSTATE 22012" in failed.error  # Row 52 is demanded only on Next.
     with pytest.raises(EngineError, match="SQLSTATE 22012"):
-        session.export_result_csv(first.page, io.StringIO())
+        session.export_result(first.page, CsvWriter(io.StringIO()))
     assert not transaction_open(postgres_source)
     assert [entry.doc for entry in session.history] == [sql]
     assert session.run("SELECT 42").rows == [[42]]
