@@ -2,7 +2,7 @@
 
 ![Luna, the SQL-text pug from the DataPug opening screen](assets/intro-pug.svg)
 
-DataPug is a keyboard-first terminal workspace for dbt and native SQL. Work with PostgreSQL, Cloudflare D1, or a local Parquet file.
+DataPug is a keyboard-first terminal workspace for dbt and native SQL. [Connect a data source](docs/install.md#connect-a-source) or [open an existing dbt project](docs/dbt-projects.md#open-an-existing-project).
 
 ## Open a project
 
@@ -13,7 +13,7 @@ uv tool install --python 3.13 git+https://github.com/harryvgiunta/datapug.git
 datapug .
 ```
 
-No project yet? Run `datapug --setup` and choose **Try DataPug** to [download a local SQLite example](docs/examples.md#sqlite-dbt-example). No database credentials needed. Or [use the standalone Pagila dbt template](https://github.com/harryvgiunta/pagila-analytics/generate), clone your copy and run `datapug .` inside it. To open DataPug without a project, run `datapug` without the dot.
+No project yet? Run `datapug --setup` and choose **Try DataPug** to [download a dbt project that uses local SQLite](docs/examples.md#sqlite-dbt-example). No database credentials needed. Or [use the standalone Pagila dbt template](https://github.com/harryvgiunta/pagila-analytics/generate), clone your copy and run `datapug .` inside it. To open DataPug without a project, run `datapug` without the dot.
 
 DataPug checks for [updates](docs/install.md#upgrade-datapug) on startup. To install one now, close DataPug and run `datapug upgrade`. You can also enable automatic updates in **Settings → General**.
 
