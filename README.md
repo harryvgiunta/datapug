@@ -13,9 +13,17 @@ uv tool install --python 3.13 git+https://github.com/harryvgiunta/datapug.git
 datapug .
 ```
 
-No project yet? Run `datapug --setup` and choose **Try DataPug** to [download a dbt project that uses local SQLite](docs/examples.md#sqlite-dbt-example). No database credentials needed. Or [use the standalone Pagila dbt template](https://github.com/harryvgiunta/pagila-analytics/generate), clone your copy and run `datapug .` inside it. To open DataPug without a project, run `datapug` without the dot.
+To start without a project, run `datapug` without the dot. To start from a template, [create a Pagila dbt project](https://github.com/harryvgiunta/pagila-analytics/generate), clone your copy and run `datapug .` inside it.
 
 DataPug checks for [updates](docs/install.md#upgrade-datapug) on startup. To install one now, close DataPug and run `datapug upgrade`. You can also enable automatic updates in **Settings → General**.
+
+## Local SQLite
+
+**Standalone files (planned):** The goal is to open an existing `.db`, `.sqlite` or `.sqlite3` file from **Add data source** (`Ctrl+O`), browse its schema and run SQL with SQLite IntelliSense. This option isn't available yet. [Cloudflare D1](docs/sql.md#cloudflare-d1) connects to a remote database, not a file on your machine.
+
+**Existing SQLite dbt project:** Run `datapug .` in the folder containing `dbt_project.yml`. Check the [SQLite target in Project Home](docs/dbt-projects.md#choose-the-dbt-profile-target-and-runtime), browse **Schema**, then press **Ctrl+N** for a query and **Ctrl+Enter** to preview up to 100 rows.
+
+**Try SQLite without an account:** Run `datapug --setup` and choose **Try DataPug** to [download the local SQLite example](docs/examples.md#sqlite-dbt-example). The first query may use `uv` to download Python and `dbt-sqlite`.
 
 ## What do you want to do?
 
