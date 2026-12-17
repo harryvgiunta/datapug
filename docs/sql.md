@@ -72,7 +72,7 @@ Choose **Export…** or run **\export**. Enter a filename in **Export to**, or c
 
 | To take data out | Choose |
 | --- | --- |
-| Copy from the displayed grid | Copy one cell for its value alone; multiple cells include column headers and use tabs. **Alt+Left/Right** resizes the focused column; copying and exporting keep the full value. |
+| Copy from the displayed grid | Copy one cell for its value alone; multiple cells include column headers and use tabs. Drag the **│** at the right edge of a column header, or press **Alt+Left/Right** to resize the focused column. Copying and exporting keep the full value. |
 | Save the entire read | **Full result** is the default whenever available, even with a selection. It reruns the original statement with its `LIMIT`/`OFFSET`. Requires an unpinned pageable result on its original idle connection outside a transaction. |
 | Save only the highlighted rectangle | **Selected cells** includes only marked rows and fields. |
 | Save captured rows without rerunning SQL | **Selected rows** includes **all columns** of the marked rows. **Buffered page** includes all fetched rows and fields. If a full export is unavailable, the selection or buffered page is the default. |

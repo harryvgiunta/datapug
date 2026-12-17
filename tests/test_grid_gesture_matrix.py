@@ -91,6 +91,65 @@ async def test_grid_pointer_corner_nonprimary_click_and_row_header_toggles(parqu
 
 
 @async_test
+async def test_drag_header_divider_preserves_selection_and_tracks_original_column(parquet_source):
+    app = DataPugApp(Session({parquet_source.id: parquet_source}))
+    async with app.run_test(size=(145, 42)) as pilot:
+        grid = await run(app, pilot, 'SELECT id AS "識別番号", label FROM data ORDER BY id')
+        grid.focus()
+        await pilot.press('right', 'shift+down')
+        selection = await copied(app, pilot)
+        assert selection == [['label'], ['alpha'], ['beta']]
+        first, second = grid.ordered_columns
+        original = first.get_render_width(grid)
+        other = second.get_render_width(grid)
+        x, y = cell_offset(grid, -1, 1)
+        grip = (x - 1, y)
+        assert grid.render_line(0).crop(x - 1, x).text == '│'
+        await pilot.mouse_down(grid, offset=grip)
+        await pilot.hover(grid, offset=(x + 6, y + 1))
+        assert first.get_render_width(grid) == original + 7
+        assert cell_offset(grid, 0, 1)[0] == x + 7
+        await pilot.hover(grid, offset=(0, y))
+        assert first.get_render_width(grid) == MIN_COLUMN_WIDTH + 2 * grid.cell_padding
+        await pilot.mouse_up(grid, offset=(x + 2, y + 1))
+        assert first.get_render_width(grid) == original + 3
+        assert second.get_render_width(grid) == other and app.mouse_captured is None
+        assert grid.cursor_coordinate == (1, 1) and await copied(app, pilot) == selection
+        await pilot.click(grid, offset=cell_offset(grid, -1, 0))
+        assert await copied(app, pilot) == [['識別番号'], ['1'], ['2'], ['3']]
+
+
+@async_test
+async def test_drag_scrolled_pinned_column_and_empty_header(parquet_source):
+    app = DataPugApp(Session({parquet_source.id: parquet_source}))
+    async with app.run_test(size=(110, 36)) as pilot:
+        fields = ', '.join(f'id AS field_{i}' for i in range(18))
+        original = await run(app, pilot, f'SELECT {fields} FROM data')
+        await pilot.click('#results-pin')
+        grid = app.query_one('#result-tabs', TabbedContent).active_pane.query_one(ResultsTable)
+        grid.focus()
+        await pilot.press('end')
+        await pilot.wait_for_animation()
+        assert grid.scroll_x > 0
+        x, y = cell_offset(grid, -1, 17)
+        before = grid.ordered_columns[16].get_render_width(grid)
+        await pilot.mouse_down(grid, offset=(x - 1, y))
+        await pilot.mouse_up(grid, offset=(x - 5, y))
+        assert grid.ordered_columns[16].get_render_width(grid) == before - 4
+        assert original.ordered_columns[16].get_render_width(original) == before
+        assert grid.cursor_column == 17 and app.mouse_captured is None
+        await pilot.click('#results-close')
+        grid = await run(app, pilot, 'SELECT label FROM data WHERE false')
+        assert grid.row_count == 0
+        width = grid.ordered_columns[0].get_render_width(grid)
+        x, y = cell_offset(grid, -1, 0)
+        await pilot.mouse_down(grid, offset=(x + width - 1, y))
+        await pilot.mouse_up(grid, offset=(x + width + 4, y))
+        assert grid.ordered_columns[0].get_render_width(grid) == width + 5
+        assert grid.selection_size == (0, 0) and app.mouse_captured is None
+
+
+@async_test
 async def test_grid_keyboard_navigation_stays_inside_native_buffer_through_layout_changes(parquet_source):
     session = Session({parquet_source.id: parquet_source})
     session.update_settings(default_rows=64)

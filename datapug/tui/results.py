@@ -17,6 +17,7 @@ from weakref import ref
 
 from rich.cells import cell_len, chop_cells
 from rich.measure import Measurement
+from rich.segment import Segment
 from rich.style import Style
 from rich.text import Text
 from textual import events, on
@@ -322,6 +323,13 @@ class _CellView(Vertical):
             self._table._close_cell_view()
 
 
+@dataclass(frozen=True)
+class _ColumnDrag:
+    index: int
+    start_x: int
+    width: int
+
+
 class ResultsTable(DataTable):
     """Buffered cell ranges, whole-row selection, and column resizing."""
 
@@ -335,6 +343,7 @@ class ResultsTable(DataTable):
         def control(self) -> ResultsTable:
             return self.table
 
+    _GRIP_STYLE = Style(bold=True, meta={"column_grip": True})
     COMPONENT_CLASSES = DataTable.COMPONENT_CLASSES | {"results--selected-row"}
     DEFAULT_CSS = """
     ResultsTable {
@@ -384,9 +393,10 @@ class ResultsTable(DataTable):
         self._range_anchor: Coordinate | None = None
         self._selection_mode: Literal["cell", "row", "column"] = "cell"
         self._extending = False
-        self._dragging = False
+        self._dragging: _ColumnDrag | Literal["selection"] | None = None
         super().__init__(*args, **kwargs)
-        self.tooltip = "Double-click for full value · Drag / Shift+arrows select · Ctrl+C copy · Alt+←/→ col · Alt+↑/↓ pane"
+        self.tooltip = ("Drag a header divider to resize · Double-click for full value\n"
+                        "Drag / Shift+arrows select · Ctrl+C copy · Alt+←/→ col · Alt+↑/↓ pane")
         self._selection_caption()
 
     @property
@@ -504,7 +514,14 @@ class ResultsTable(DataTable):
         if selected:
             base_style += self.get_component_rich_style("results--selected-row")
             hover = False
-        return super()._render_cell(row_index, column_index, base_style, width, cursor, hover)
+        lines = super()._render_cell(row_index, column_index, base_style, width, cursor, hover)
+        if row_index != -1 or column_index < 0 or not self.cell_padding:
+            return lines
+        # Replace only the trailing padding. The grip's hit target scrolls and
+        # clips with the rendered header, including after wide Unicode labels.
+        header = Segment.adjust_line_length(lines[0], width - 1)
+        header.append(Segment("│", (lines[0][-1].style or base_style) + self._GRIP_STYLE))
+        return [header, *lines[1:]]
 
     def watch_cursor_coordinate(self, old_coordinate: Coordinate, new_coordinate: Coordinate) -> None:
         super().watch_cursor_coordinate(old_coordinate, new_coordinate)
@@ -591,13 +608,20 @@ class ResultsTable(DataTable):
 
     async def _on_mouse_down(self, event: events.MouseDown) -> None:
         event.prevent_default()
-        if event.button != 1 or not self.raw_rows:
+        if event.button != 1:
             return
         cell = self._mouse_cell(event)
         if cell is None:
             return
         event.stop()
         self.focus()
+        if event.style.meta.get("column_grip") and not (event.shift or event.ctrl or event.meta):
+            width = self.ordered_columns[cell.column].get_render_width(self)
+            self._dragging = _ColumnDrag(cell.column, event.screen_x, width)
+            self.capture_mouse()
+            return
+        if not self.raw_rows:
+            return
         if cell.row == -1 and cell.column == -1:
             self.action_select_all_rows()
             return
@@ -611,14 +635,17 @@ class ResultsTable(DataTable):
             self.action_toggle_row()
             return
         self._select_to(target)
-        self._dragging = True
+        self._dragging = "selection"
         self.capture_mouse()
 
     def _on_mouse_move(self, event: events.MouseMove) -> None:
-        if not self._dragging:
+        if self._dragging is None:
             return
         event.prevent_default()
         event.stop()
+        if isinstance(self._dragging, _ColumnDrag):
+            self._drag_column(self._dragging, event.screen_x)
+            return
         cell = self._mouse_cell(event)
         if cell is not None:
             self._select_to(cell)
@@ -627,14 +654,17 @@ class ResultsTable(DataTable):
     @on(events.Hide)
     @on(events.Unmount)
     def _end_drag(self) -> None:
-        if self._dragging:
-            self._dragging = False
-            self.release_mouse()
+        if self._dragging is not None:
+            self._dragging = None
+            if self.app.mouse_captured is self:
+                self.release_mouse()
 
     async def _on_mouse_up(self, event: events.MouseUp) -> None:
         event.prevent_default()
-        if self._dragging:
+        if self._dragging is not None and event.button == 1:
             event.stop()
+            if isinstance(self._dragging, _ColumnDrag):
+                self._drag_column(self._dragging, event.screen_x)
             self._end_drag()
 
     async def _on_click(self, event: events.Click) -> None:
@@ -729,17 +759,26 @@ class ResultsTable(DataTable):
         if not columns:
             return
         index = min(self.cursor_column, len(columns) - 1)
-        column = columns[index]
+        self._set_column_width(index, columns[index].get_render_width(self) + delta)
+
+    def _drag_column(self, drag: _ColumnDrag, x: int) -> None:
+        self._set_column_width(drag.index, drag.width + x - drag.start_x)
+
+    def _set_column_width(self, index: int, render_width: int) -> None:
+        column = self.ordered_columns[index]
         before = column.get_render_width(self)
-        if column.auto_width:
-            column.width = before - 2 * self.cell_padding
-            column.auto_width = False
-        column.width = max(MIN_COLUMN_WIDTH, column.width + delta)
-        after = column.get_render_width(self)
+        if render_width == before:
+            return
+        padding = 2 * self.cell_padding
+        after = max(MIN_COLUMN_WIDTH + padding, render_width)
+        if after == before:
+            return
+        column.width = after - padding
+        column.auto_width = False
         width, height = self.virtual_size
         self.virtual_size = Size(width + after - before, height)
         self._clear_caches()
-        self.refresh_column(index)
+        self.refresh()  # Every column to the right shifted too.
 
 
 def _quantity(n: int, unit: str) -> str:
