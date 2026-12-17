@@ -797,8 +797,6 @@ async def test_paged_d1_read_navigates_grid_not_editor(d1_source, d1_harness, tm
         await pilot.pause()
         destination = tmp_path / "full.csv"
         app.screen.query_one("#export-path", Input).value = str(destination)
-        assert await pilot.click("#export-full")
-        await pilot.pause()
         await pilot.click("#export-save")
         await app.workers.wait_for_complete()
         await pilot.pause()

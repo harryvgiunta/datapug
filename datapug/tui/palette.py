@@ -88,7 +88,7 @@ ACTIONS: tuple[tuple[str, str, str], ...] = (
     ("dbt search & replace", "search and reviewed replace across project files", "dbt-search"),
     ("dbt rename column", "preview an output-column rename", "dbt-rename-column"),
     ("Query to function", "create a function draft from this document", "query-to-fn"),
-    ("Export results", "save selected rows, the buffer or the full query result as CSV", "export-results"),
+    ("Export results", "save the full result, selection or buffer as CSV, Parquet or Excel", "export-results"),
     ("Close all tabs", "close all open tabs and keep drafts in Pages", "close-all-tabs"),
     ("AI", "chat and review an AI-proposed replacement", "ai"),
     ("Terminal command…", "alt+x · run a workspace or terminal command in Runs / shell", "run-command"),

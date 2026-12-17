@@ -7,6 +7,7 @@ import pytest
 from textual.widgets import Input, OptionList, Static
 
 from datapug.engine import DataSource
+from datapug.export import CsvWriter
 from datapug.source_keys import profile_key
 from datapug.tui.app import DataPugApp
 from datapug.tui.session import Session
@@ -68,7 +69,7 @@ def test_manual_run_page_and_export_honor_tighter_budget(postgres_source):
     assert session.result_page(first, 1).rows == [[2, 6000]]
     postgres_source.con.execute("SET statement_timeout TO '1250ms'")
     csv_result = StringIO()
-    assert session.export_result_csv(first.page, csv_result) == 2
+    assert session.export_result(first.page, CsvWriter(csv_result)) == 2
     assert list(csv.reader(csv_result.getvalue().splitlines())) == [["n", "ms"], ["1", "1250"], ["2", "1250"]]
     assert postgres_source.con.execute("SHOW statement_timeout").fetchone() == ("1250ms",)
 

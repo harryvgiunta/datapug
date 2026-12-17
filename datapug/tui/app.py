@@ -1043,8 +1043,8 @@ class DataPugApp(App):
                                          tooltip=binding_tooltip(ResultsTable.BINDINGS, "copy_selection", context="Results table focused"))
                             yield Button("Pin", id="results-pin", compact=True,
                                          tooltip="Keep this result across runs")
-                            yield Button("CSV…", id="results-export", compact=True,
-                                         tooltip="Export this result to CSV")
+                            yield Button("Export…", id="results-export", compact=True,
+                                         tooltip="Export results to CSV, Parquet or Excel")
                             yield Button("Tab ×", id="results-close", compact=True,
                                          tooltip=binding_tooltip(self.BINDINGS, "close_result_tab", context="Results focused"))
                         yield Button("Hide", id="output-close", classes="pane-close",

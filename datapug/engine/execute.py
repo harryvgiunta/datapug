@@ -1,16 +1,15 @@
 """Bounded native execution, guarded result pages and explicit native runs."""
 from __future__ import annotations
 
-import csv
 import json
 import math
 import threading
 from contextlib import nullcontext
 from time import perf_counter
-from typing import TextIO
 from uuid import uuid4
 
 import psycopg
+from datapug.export import ExportError, ResultWriter
 
 from datapug.sql import PgVisibility, SqlError, cte_declarations, lex_sql, quote_identifier, relation_name, relation_parts, statement_spans
 
@@ -194,6 +193,14 @@ def _pg_fetch_page(cursor, sql, cap, offset, *, exhaust, submit):
                 control.execute(f"CLOSE {name}")
 
 
+def _pg_types(con, description):
+    dtypes = []
+    for column in description:
+        info = con.adapters.types.get(column.type_code)
+        dtypes.append(info.name if info is not None else str(column.type_code))
+    return dtypes
+
+
 def _pg_result(con, sql, cap, *, server_cursor, readonly, offset, submit):
     with con.cursor() as cursor:
         if server_cursor:
@@ -206,10 +213,7 @@ def _pg_result(con, sql, cap, *, server_cursor, readonly, offset, submit):
             result = cursor.pgresult
             fields = tuple((result.ftable(i), result.ftablecol(i), result.ftype(i), result.fmod(i))
                            for i in range(len(columns))) if result is not None else ()
-            dtypes = []
-            for column in cursor.description:
-                info = con.adapters.types.get(column.type_code)
-                dtypes.append(info.name if info is not None else str(column.type_code))
+            dtypes = _pg_types(con, cursor.description)
             try:
                 buffered = cursor.fetchmany(cap + 1)
             except Exception:
@@ -255,8 +259,10 @@ def _duck_result(con, sql, cap, statement_type, offset, submit):
     return [], [], [], 0, statement_type
 
 
-def _cursor_to_csv(cursor, writer, batch_size, expired):
-    writer.writerow(column[0] for column in cursor.description)
+def _export_cursor(cursor, writer: ResultWriter, batch_size, expired, pg=None):
+    description = cursor.description
+    dtypes = _pg_types(pg, description) if pg is not None else [str(column[1]) for column in description]
+    writer.start([column[0] for column in description], dtypes)
     count = 0
     while not expired.is_set():
         rows = cursor.fetchmany(batch_size)
@@ -297,9 +303,8 @@ def execute_sql(source: DataSource, sql: str, *, max_rows=10000, readonly=False,
                               offset=offset, page_reads=page_reads)
 
 
-def export_query_csv(source: DataSource, sql: str, output: TextIO, *, d1_page_size=1000, timeout=30.0) -> int:
-    """Write a fresh, guarded read from row one; return the actual CSV data row count."""
-    writer = csv.writer(output)
+def export_query(source: DataSource, sql: str, writer: ResultWriter, *, d1_page_size=1000, timeout=30.0) -> int:
+    """Stream a guarded read from row one; return the number of data rows."""
     if source.kind == "d1-live":
         # HTTP has no cursor. Keep the original response bound and reapply the
         # read-only EXPLAIN guard on every page, including the first.
@@ -309,7 +314,7 @@ def export_query_csv(source: DataSource, sql: str, output: TextIO, *, d1_page_si
             page = execute_sql(source, sql, readonly=True, max_rows=d1_page_size, offset=offset, timeout=timeout)
             if columns is None:
                 columns = page["columns"]
-                writer.writerow(columns)
+                writer.start(columns, page["dtypes"])
             elif columns != page["columns"]:
                 raise EngineError("Result columns changed during export; run the query again")
             rows = page["rows"]
@@ -317,7 +322,7 @@ def export_query_csv(source: DataSource, sql: str, output: TextIO, *, d1_page_si
             offset += len(rows)
             if page["total"] <= len(rows):
                 return offset
-    result = _execute_statement(source, sql, readonly=True, max_rows=1024, timeout=timeout, csv_writer=writer)
+    result = _execute_statement(source, sql, readonly=True, max_rows=1024, timeout=timeout, export_writer=writer)
     return result["total"]
 
 
@@ -338,7 +343,7 @@ def explain_sql(source: DataSource, sql: str, *, timeout=30.0, verbose=False) ->
 
 
 def _execute_statement(source, sql, *, max_rows, readonly, timeout, explain=False, verbose=False, prepare_only=False,
-                       offset=0, page_reads=False, csv_writer=None):
+                       offset=0, page_reads=False, export_writer=None):
     cap = _row_limit(max_rows)
     if type(offset) is not int or not 0 <= offset <= 2**63 - 1 or (offset and not readonly):
         raise EngineError("Page offset must be a nonnegative integer and is only supported for read-only queries")
@@ -468,15 +473,15 @@ def _execute_statement(source, sql, *, max_rows, readonly, timeout, explain=Fals
                 if expired.is_set():
                     raise EngineError("Query deadline exceeded")
                 return {**result, "ms": (perf_counter() - started) * 1000}
-            if csv_writer is not None:
+            if export_writer is not None:
                 if source.kind == "postgres-live":
                     # A named cursor fetches each batch from one server-side result;
                     # fetchmany on a regular psycopg cursor would buffer it in libpq.
                     with source.con.cursor(name=f"datapug_{uuid4().hex}") as cursor:
                         cursor.execute(sql)
-                        count = _cursor_to_csv(cursor, csv_writer, cap, expired)
+                        count = _export_cursor(cursor, export_writer, cap, expired, pg)
                 else:
-                    count = _cursor_to_csv(submit(source.con.sql, sql), csv_writer, cap, expired)
+                    count = _export_cursor(submit(source.con.sql, sql), export_writer, cap, expired)
                 return {"total": count}
             backend_result = {}
             catalog_change = (_pg_catalog_change(first, words, tokens) if pg is not None
@@ -533,7 +538,7 @@ def _execute_statement(source, sql, *, max_rows, readonly, timeout, explain=Fals
                     "ms": (perf_counter() - started) * 1000, "sql": sql,
                     "status": status, "schema_changed": schema_changed, "pageable": pageable,
                     "readonly": own_transaction, "can_observe_values": can_observe_values, **backend_result}
-        except EngineError:
+        except (EngineError, ExportError):
             raise
         except Exception as exc:
             if source.kind == "postgres-live" and _postgres_disconnected(source.con, exc):

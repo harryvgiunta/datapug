@@ -1,4 +1,4 @@
-"""Real result widgets, clipboard payloads and explicitly requested CSV files."""
+"""Real result widgets, clipboard payloads and explicitly requested files."""
 
 from __future__ import annotations
 
@@ -7,9 +7,14 @@ import csv
 import io
 from datetime import date
 from decimal import Decimal
+from pathlib import Path
+from xml.etree import ElementTree
+from zipfile import ZipFile
 
 from textual.app import App, ComposeResult
-from textual.widgets import Button, Input, RadioButton, Static
+import duckdb
+import pytest
+from textual.widgets import Button, Input, RadioButton, Select, Static
 
 from datapug.tui.results import DEFAULT_COLUMN_CAP, ExportModal, ResultsTable
 from datapug.tui.session import PREVIEW_ROW_CAP, RunOutcome, Session
@@ -323,7 +328,7 @@ def test_export_selected_and_all_scopes_use_raw_values(tmp_path):
         table.action_export()
         await pilot.pause()
         modal = app.screen
-        await pilot.press("tab", "down", "space")
+        await pilot.click("#export-all")
         modal.query_one("#export-path", Input).value = str(tmp_path / "all.csv")
         await pilot.pause()
         assert "4 rows × all 3 fields" in str(modal.query_one("#export-summary", Static).content)
@@ -448,10 +453,8 @@ def test_full_export_failing_on_later_page_preserves_destination(tmp_path, d1_so
         table.action_export()
         await pilot.pause()
         modal = app.screen
-        assert modal.query_one("#export-all", RadioButton).value
-        await pilot.click("#export-full")
-        summary = str(modal.query_one("#export-summary", Static).content)
-        assert "LIMIT and OFFSET" in summary and "data may have changed" in summary and "ORDER BY" in summary
+        assert modal.query_one("#export-full", RadioButton).value
+        assert "ORDER BY" in str(modal.query_one("#export-summary", Static).content)
         modal.query_one("#export-path", Input).value = str(destination)
         await pilot.pause()
         await save(pilot, app)
@@ -498,6 +501,155 @@ def test_full_export_checks_original_source_and_busy_state_again_before_writing(
     run_grid(busy, result, session=session)
     run_grid(different_connection, result, session=Session({parquet_source.id: parquet_source}))
     assert len(d1_harness.requests) == requests
+
+
+def test_export_path_completion_browser_and_heading_change_revoke_overwrite(tmp_path):
+    folder = tmp_path / "exports here"
+    folder.mkdir()
+    destination = folder / "results.csv"
+    destination.write_bytes(b"original")
+
+    async def scenario(app, pilot, table):
+        table.action_export()
+        await pilot.pause()
+        modal = app.screen
+        field = modal.query_one("#export-path", Input)
+        field.value = str(tmp_path / "exp")
+        field.cursor_position = len(field.value)
+        await app.workers.wait_for_complete()
+        await pilot.pause()
+        await pilot.press("right")
+        assert Path(field.value) == folder
+        await pilot.click("#export-browse")
+        await pilot.click("#export-up")
+        await pilot.press("escape")
+        assert app.screen is modal and Path(field.value) == folder
+        await pilot.click("#export-browse")
+        await pilot.click("#export-use-folder")
+        assert Path(field.value) == destination
+        await save(pilot, app)
+        assert modal.query_one("#export-overwrite").is_on_screen
+        await pilot.click("#export-headings")
+        assert not modal.query_one("#export-overwrite").display
+        assert destination.read_bytes() == b"original"
+        await save(pilot, app)
+        await save(pilot, app, "#export-overwrite")
+        assert read_csv(destination) == serialized_rows(app.result, range(4))[1:]
+
+    run_grid(scenario)
+
+
+@pytest.mark.parametrize("headings", [True, False])
+def test_parquet_export_full_and_selected_typed_values(tmp_path, parquet_source, headings):
+    session = Session({parquet_source.id: parquet_source})
+    session.update_settings(default_rows=1)
+    result = session.run("SELECT id, label, id::DECIMAL(9,2) AS amount FROM data ORDER BY id")
+    assert result.capped
+
+    async def scenario(app, pilot, table):
+        await pilot.press("right", "shift+right")
+        table.action_export()
+        await pilot.pause()
+        modal = app.screen
+        target = tmp_path / "typed.parquet"
+        field = modal.query_one("#export-path", Input)
+        field.value = str(target.with_suffix(".csv"))
+        modal.query_one("#export-format", Select).focus()
+        await pilot.press("enter", "down", "enter")
+        assert Path(field.value) == target
+        if not headings:
+            await pilot.click("#export-cells")
+            await pilot.click("#export-headings")
+        await save(pilot, app)
+        assert app.screen is not modal and not session.busy
+        with duckdb.connect() as reader:
+            data = reader.read_parquet(str(target))
+            if headings:
+                assert data.columns == ["id", "label", "amount"]
+                assert data.fetchall() == [(1, "alpha", Decimal("1.00")), (2, "beta", Decimal("2.00")),
+                                           (3, None, Decimal("3.00"))]
+            else:
+                assert data.columns == ["column_1", "column_2"]
+                assert data.fetchall() == [("alpha", Decimal("1.00"))]
+
+    run_grid(scenario, result, session=session)
+
+
+def test_parquet_empty_duplicate_columns_and_protected_source(tmp_path, parquet_source):
+    session = Session({parquet_source.id: parquet_source})
+    result = session.run("SELECT id, id FROM data WHERE false")
+
+    async def scenario(app, pilot, table):
+        table.action_export()
+        await pilot.pause()
+        modal = app.screen
+        await pilot.click("#export-all")
+        modal.query_one("#export-format", Select).value = "Parquet"
+        field = modal.query_one("#export-path", Input)
+        field.value = parquet_source.connection_key
+        await save(pilot, app)
+        assert not modal.query_one("#export-overwrite").display
+        assert "open as a source" in str(modal.query_one("#export-message", Static).content)
+        target = tmp_path / "empty.parquet"
+        field.value = str(target)
+        await save(pilot, app)
+        with duckdb.connect() as reader:
+            data = reader.read_parquet(str(target))
+            assert data.columns == ["id", "id_2"] and data.fetchall() == []
+            assert list(map(str, data.types)) == ["BIGINT", "BIGINT"]
+
+    run_grid(scenario, result, session=session)
+
+
+@pytest.mark.parametrize("headings", [True, False])
+def test_excel_export_keeps_literal_text_and_all_pages(tmp_path, d1_source, headings):
+    session = Session({d1_source.id: d1_source})
+    session.update_settings(default_rows=1)
+    result = session.run("SELECT id, '=1+2' AS formula, label FROM records ORDER BY id LIMIT 2")
+
+    async def scenario(app, pilot, table):
+        table.action_export()
+        await pilot.pause()
+        modal = app.screen
+        target = tmp_path / "report.xlsx"
+        field = modal.query_one("#export-path", Input)
+        field.value = str(target.with_suffix(".csv"))
+        Path(field.value).write_bytes(b"original")
+        await save(pilot, app)
+        assert modal.query_one("#export-overwrite").display
+        modal.query_one("#export-format", Select).value = "Excel"
+        await pilot.pause()
+        assert not modal.query_one("#export-overwrite").display
+        assert Path(field.value) == target
+        if not headings:
+            await pilot.click("#export-headings")
+        await save(pilot, app)
+        assert target.with_suffix(".csv").read_bytes() == b"original"
+        with ZipFile(target) as workbook:
+            root = ElementTree.fromstring(workbook.read("xl/worksheets/sheet1.xml"))
+        assert root.find(".//{*}f") is None
+        rows = [["".join(cell.itertext()) for cell in row] for row in root.findall(".//{*}row")]
+        assert rows == ([result.columns] if headings else []) + [["1", "=1+2", "alpha"], ["2", "=1+2", "beta"]]
+
+    run_grid(scenario, result, session=session)
+
+
+def test_excel_oversize_cell_preserves_confirmed_destination(tmp_path):
+    target = tmp_path / "large.xlsx"
+    target.write_bytes(b"original")
+
+    async def scenario(app, pilot, table):
+        table.action_export()
+        await pilot.pause()
+        modal = app.screen
+        modal.query_one("#export-format", Select).value = "Excel"
+        modal.query_one("#export-path", Input).value = str(target)
+        await save(pilot, app)
+        await save(pilot, app, "#export-overwrite")
+        assert "32,767" in str(modal.query_one("#export-message", Static).content)
+        assert target.read_bytes() == b"original"
+
+    run_grid(scenario, RunOutcome(ok=True, columns=["text"], rows=[["a" * 32768]], total=1))
 
 
 def test_no_result_has_no_export_and_copy_does_not_destroy_clipboard():

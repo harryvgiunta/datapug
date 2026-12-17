@@ -137,7 +137,7 @@ async def test_find_cancel_and_absent_match_keep_exact_range_and_never_query(d1_
 
 
 @async_test
-async def test_export_rectangle_defaults_to_cells_and_scope_change_revokes_overwrite(tmp_path, parquet_source):
+async def test_export_full_with_rectangle_and_scope_change_revokes_overwrite(tmp_path, parquet_source):
     app = DataPugApp(Session({parquet_source.id: parquet_source}))
     async with app.run_test(size=(132, 36)) as pilot:
         grid = await run(app, pilot, 'SELECT id, label FROM data ORDER BY id')
@@ -153,26 +153,36 @@ async def test_export_rectangle_defaults_to_cells_and_scope_change_revokes_overw
         rows = modal.query_one('#export-selected', RadioButton)
         overwrite = modal.query_one('#export-overwrite', Button)
         modal.query_one('#export-save', Button).active_effect_duration = 0
-        assert cells.value and destination.has_focus
-        assert 'label' in str(modal.query_one('#export-summary', Static).content)
+        full = modal.query_one('#export-full', RadioButton)
+        assert full.value and destination.has_focus
+        assert not modal.query_one('#export-summary').display
         for size in ((132, 36), (80, 24), (52, 18)):
             if size != (132, 36):
                 await pilot.resize_terminal(*size)
                 await pilot.pause()
             choices = list(modal.query(RadioButton))
             assert [choice.id for choice in choices if choice.is_on_screen] == [
-                'export-cells', 'export-selected', 'export-all', 'export-full',
+                'export-full', 'export-cells', 'export-selected', 'export-all',
             ]
-            assert all(choice.region.height == 1 for choice in [destination, *choices])
-            assert modal.query_one('#export-dialog').region.height <= 15
+            assert all(choice.region.height == 1 for choice in choices)
+            dialog = modal.query_one('#export-dialog')
+            assert destination.content_size.width >= 25
+            for control in ('path', 'browse', 'format', 'headings', 'headings-state', 'save', 'cancel'):
+                widget = modal.query_one('#export-' + control)
+                assert widget.is_on_screen and dialog.region.contains_region(widget.region)
+            label = modal.query_one('#export-format #label')
+            assert modal.get_widget_at(*label.region.center)[0] is label
+            assert 'CSV' in label.render_line(0).text
             painted = [choice.render_line(0).text.strip() for choice in choices]
             assert [line[0] for line in painted] == ['●', '○', '○', '○']
             assert len({line.index('·') for line in painted}) == 1
-            assert 'Selected cells · label' in painted[0]
-            assert 'Selected rows · all 2 fields' in ' '.join(painted[1].split())
-            assert 'reruns query' in painted[3]
+            assert 'reruns query' in painted[0]
+            assert 'Selected cells · label' in painted[1]
+            assert 'Selected rows · all 2 fields' in ' '.join(painted[2].split())
         # Moving the keyboard cursor alone must not broaden the file.
-        await pilot.press('tab', 'down')
+        await pilot.press('tab', 'tab', 'down', 'space')
+        assert cells.value and 'label' in str(modal.query_one('#export-summary', Static).content)
+        await pilot.press('down')
         assert cells.render_line(0).text.startswith('●') and rows.render_line(0).text.startswith('○')
         await pilot.press('space')
         assert cells.render_line(0).text.startswith('○') and rows.render_line(0).text.startswith('●')
