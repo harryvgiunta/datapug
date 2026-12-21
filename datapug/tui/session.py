@@ -26,7 +26,7 @@ from pathlib import Path
 from sys import getsizeof
 from threading import Event, Lock, RLock
 from types import EllipsisType
-from typing import TextIO, TypeGuard
+from typing import TypeGuard
 from uuid import uuid4
 
 from datapug.ai.client import AIConfig, AIUsage, UsageCallback
@@ -45,10 +45,11 @@ from datapug.managed_profile import ManagedProfile, PostgresConnection
 
 from datapug.engine import (
     DataSource, EngineError, add_d1_source, add_parquet_source, add_postgres_source,
-    cancel_source, close_source, column_values, execute_sql, explain_sql, export_query_csv, load,
+    cancel_source, close_source, column_values, execute_sql, explain_sql, export_query, load,
     preflight_source, refresh_source_schema, transaction_open,
 )
 from datapug.engine.result_schema import wildcard_schema_drift
+from datapug.export import ResultWriter
 from datapug.formatting import DEFAULT_FORMATTING, FormattingProfile
 from datapug.repo_formatting import (
     REPO_FORMATTER_MODE_KEYS,
@@ -2935,11 +2936,11 @@ class Session:
     def has_result_source(self, page: ResultPage | None) -> TypeGuard[ResultPage]:
         return page is not None and page.source is self.source and self.source_connected()
 
-    def export_result_csv(self, page: ResultPage, output: TextIO) -> int:
+    def export_result(self, page: ResultPage, writer: ResultWriter) -> int:
         """Export the tab's expanded read, never the editor, script or a replacement source."""
         if not self.has_result_source(page):
             raise EngineError("Full export requires the result's original connection")
-        return export_query_csv(page.source, page.sql, output, d1_page_size=page.size, timeout=self.query_timeout(page.source))
+        return export_query(page.source, page.sql, writer, d1_page_size=page.size, timeout=self.query_timeout(page.source))
 
     def result_page(self, previous: RunOutcome, direction: int) -> RunOutcome:
         """Re-read one page on demand, never the editor, script or a replacement source."""

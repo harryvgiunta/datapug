@@ -1280,7 +1280,7 @@ class QueryTimeoutScreen(ModalScreen[None]):
             yield Static(f"Max query timeout · {self.source.display}", markup=False)
             yield Static(f"Seconds per manual PostgreSQL statement (1–{MAX_QUERY_TIMEOUT:,})")
             yield Input(str(self.session.query_timeout(self.source)), type="integer", id="query-timeout")
-            yield Static("Applies to Run, result pages and full CSV export. Server limits can be shorter.")
+            yield Static("Applies to Run, result pages and full exports. Server limits can be shorter.")
             yield Static("", id="query-time-error", markup=False)
             with Horizontal():
                 yield Button("Save", id="query-time-save", variant="primary")

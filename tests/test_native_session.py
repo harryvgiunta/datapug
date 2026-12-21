@@ -14,6 +14,7 @@ from datapug.credentials import CredentialError
 from datapug.completion.engine import complete
 from datapug.ai.client import AIConfig
 from datapug.engine import EngineError, add_parquet_source, close_source, execute_sql
+from datapug.export import CsvWriter
 from datapug.sql import SQLDocument
 from datapug.tui.connection import build_connection, build_saved_source, saved_source_label
 from datapug.tui.session import RunOutcome, Session
@@ -156,14 +157,14 @@ def test_result_page_uses_only_the_expanded_read_and_original_connection(parquet
     assert last.rows == [[2]] and not last.capped
     assert last.sql == first.sql and session.result_page(last, -1).rows == [[1]]
     csv_output = StringIO(newline="")
-    assert session.export_result_csv(last.page, csv_output) == 2
+    assert session.export_result(last.page, CsvWriter(csv_output)) == 2
     assert csv_output.getvalue().splitlines() == ["id", "1", "2"]
     assert len(session.history) == 2
     session.sources[session.active_id] = replace(parquet_source)
     with pytest.raises(EngineError, match="current connection"):
         session.result_page(first, 1)
     with pytest.raises(EngineError, match="original connection"):
-        session.export_result_csv(last.page, StringIO())
+        session.export_result(last.page, CsvWriter(StringIO()))
 
 
 def test_multiple_native_statements_and_transactions(parquet_source):

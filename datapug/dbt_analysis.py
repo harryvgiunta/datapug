@@ -23,14 +23,14 @@ from sqlglot.tokenizer_core import Token, TokenType
 import yaml
 
 from datapug.dbt import DbtError, _UniqueLoader, _refine_yaml_error, yaml_error_hint
-from datapug.dbt_index import DbtIndex, DbtResource, _calls, _tags, template_calls
+from datapug.dbt_index import DbtCall, DbtIndex, DbtResource, _calls, _tags, template_calls
 from datapug.dbt_jinja import syntax_span
 from datapug.dbt_lint import call_warnings, projection_problems, select_warnings, types_incompatible
 from datapug.dbt_source_edits import MissingSource
 from datapug.dml_diagnostics import dml_binding_problems
 from datapug.sql import (
-    ColumnDef, SchemaContext, SqlError, TableDef, Token as NativeToken, cte_declarations, lex_sql,
-    quote_identifier, relation_parts, statement_spans,
+    ColumnDef, SchemaContext, SqlError, TableDef, Token as NativeToken, _relation_end, _relation_sites,
+    cte_declarations, lex_sql, quote_identifier, relation_parts, statement_spans,
 )
 
 
@@ -441,24 +441,28 @@ def _jinja_problem(text: str, exc: TemplateSyntaxError) -> Diagnostic | None:
 
 def _shadow_sql(
     index: DbtIndex | None, text: str, package: str | None, warnings: _Warnings | None,
-) -> tuple[_Shadow | None, list[Insight], Diagnostic | None]:
+) -> tuple[_Shadow | None, list[tuple[DbtCall, Insight]], Diagnostic | None]:
     shadow = _Shadow(text)
     first_tag = re.search(r"\{[{%#]", text)
     if first_tag is None:
         shadow.append(0, len(text))
         return shadow, [], None
 
+    error = None
     try:
         _DbtParser(_JINJA, text).parse()
     except TemplateSyntaxError as exc:
         # Only complete SQL before the first template tag can still be trusted.
         shadow.append(0, first_tag.start())
         shadow.hide(first_tag.start(), len(text))
-        return shadow, [], _jinja_problem(text, exc)
+        error = _jinja_problem(text, exc)
     except (RecursionError, ValueError):
-        return None, [], None
+        shadow = None
 
-    hovers: list[Insight] = []
+    # The tolerant tag scanner can still identify complete calls on either side
+    # of a broken tag. Do not infer warnings or source edits from broken Jinja.
+    broken = shadow is None or bool(shadow.opaque)
+    hovers: list[tuple[DbtCall, Insight]] = []
     calls: dict[int, tuple[DbtResource | None, Insight]] = {}
     for call in template_calls(text):
         if call.kind not in {"ref", "source"}:
@@ -466,7 +470,9 @@ def _shadow_sql(
         resource = index.resolve(call.kind, call.args, call.kwargs, package=package) if index and not call.dynamic else None
         authored = text[call.start:call.end]
         if resource is not None:
-            insight = _relation_insight(call.start, call.end, resource.label, resource.columns, resource.key)
+            insight = Insight(call.start, call.end, resource.label, resource_key=resource.key)
+        elif broken:
+            continue
         elif call.dynamic:
             insight = Insight(call.start, call.end, f"Dynamic dbt {call.kind} — not resolved offline")
         else:
@@ -478,9 +484,12 @@ def _shadow_sql(
                     and index.missing_source(*call.args)):
                 insight = replace(insight, title=authored, note='Not resolved in the local dbt project',
                                   missing_source=MissingSource(*call.args))
-        hovers.append(insight)
+        if warnings is not None:
+            hovers.append((call, insight))
         if call.standalone and not call.dynamic:
             calls[call.tag_start] = (resource, insight)
+    if shadow is None or broken:
+        return shadow, hovers, error
 
     # The raw lexer gives exact boundaries and models whitespace control. It
     # normalizes newlines, so map CRLF offsets back before copying any bytes.
@@ -1008,7 +1017,6 @@ class _Analysis:
             list[tuple[int, int]],
             dict[tuple[int, int, str, str, str], Diagnostic],
             dict[tuple[int, int], Insight],
-            dict[tuple[int, int], Insight],
         ]] = []
         any_relations = False
         for branch_text, hidden in branches:
@@ -1026,7 +1034,6 @@ class _Analysis:
             parsed_spans: list[tuple[int, int]] = []
             bproblems: dict[tuple[int, int, str, str, str], Diagnostic] = {}
             bhovers: dict[tuple[int, int], Insight] = {}
-            bcall_details: dict[tuple[int, int], Insight] = {}
             cte_ends = _cte_ends(native) if any(t.kind == "word" and t.text.upper() == "WITH" for t in native) else {}
             for start, stop, _, mode in _command_chunks(native, self.dialect):
                 if mode != "parse":
@@ -1063,11 +1070,10 @@ class _Analysis:
                     continue
                 derived_spans = _derived_spans(chunk)
                 local_warnings = _Warnings(text)
-                local_call_details: dict[Insight, Insight] = {}
                 local_hovers: list[Insight] = []
-                query = _Projection(self, bshadow, local_hovers, None, local_call_details, None, None,
+                query = _Projection(self, bshadow, local_hovers, None, None, None,
                                     local_warnings, cte_ends, derived_spans, templated=True)
-                field_query = _FieldProjection(self, bshadow, None, None, {}, None, None, None, cte_ends, derived_spans)
+                field_query = _FieldProjection(self, bshadow, None, None, None, None, None, cte_ends, derived_spans)
                 field_query.insights = local_hovers
                 binding_problems: list[Diagnostic] = []
                 field_query.binding_problems = binding_problems
@@ -1087,9 +1093,7 @@ class _Analysis:
                 for item in local_hovers:
                     if item.column_reference_start is not None:
                         bhovers.setdefault((item.start, item.end), item)
-                for call_hover, enriched in local_call_details.items():
-                    bcall_details[(call_hover.start, call_hover.end)] = enriched
-            branch_records.append((hidden, parsed_spans, bproblems, bhovers, bcall_details))
+            branch_records.append((hidden, parsed_spans, bproblems, bhovers))
 
         if not any_relations or not branch_records:
             return False
@@ -1104,7 +1108,7 @@ class _Analysis:
         existing_hover_starts = {h.start for h in hovers if h.column_reference_start is not None}
         all_diag_keys: dict[tuple[int, int, str, str, str], Diagnostic] = {}
         all_hover_spans: dict[tuple[int, int], Insight] = {}
-        for _, _, bproblems, bhovers, _ in branch_records:
+        for _, _, bproblems, bhovers in branch_records:
             all_diag_keys.update(bproblems)
             for span_key, item in bhovers.items():
                 all_hover_spans.setdefault(span_key, item)
@@ -1137,21 +1141,67 @@ class _Analysis:
                 existing_hover_starts.add(start)
                 added = True
 
-        # Enrich ref/source call hovers with discovered columns when all visible branches agree.
-        for idx, hover in enumerate(hovers):
-            if hover.column_reference_start is not None or not hover.resource_key:
-                continue
-            span_key = (hover.start, hover.end)
-            relevant = [rec for rec in branch_records if visible_in(hover.start, hover.end, rec[0])]
-            if not relevant:
-                continue
-            first = relevant[0][4].get(span_key)
-            if first is not None and all(
-                (other := rec[4].get(span_key)) is not None and other.text == first.text
-                for rec in relevant
-            ):
-                hovers[idx] = first
         return added
+
+    def _call_hovers(self, calls: list[tuple[DbtCall, Insight]]) -> Iterator[Insight]:
+        """Resolve the literal itself, independently of any enclosing SQL or branch."""
+        for call, hint in calls:
+            if self.index is not None and hint.resource_key:
+                resource = self.index.resources[hint.resource_key]
+                shape = self.resource(resource)
+                fields = tuple(f.column for f in shape.fields) or resource.columns
+                note = f"Preview limited to {_MAX_FIELDS} fields." if shape.limited else ""
+                hint = _relation_insight(call.start, call.end, resource.label, fields, resource.key, note)
+                if call.standalone:
+                    yield replace(hint, start=call.tag_start, end=call.tag_end)
+            yield hint
+
+    def _qualified_hovers(self, shadow: _Shadow, tokens: tuple[NativeToken, ...], hovers: list[Insight]) -> None:
+        """Fill missing relation previews only. Never use lexical matches as scope or edit evidence."""
+        text = shadow.original
+        if '.' not in text or not (self.schema.tables or self.index):
+            return
+        if shadow.opaque:
+            # The parser hides entire blocks, including their SQL. Mask only tags
+            # for this scan, retaining newlines, SQL quoting and authored offsets.
+            parts = []
+            pos = 0
+            for tag in _tags(text):
+                parts.extend((text[pos:tag.start], _blank_lines(text[tag.start:tag.end])))
+                pos = tag.end
+            if _JINJA_TAG_OPEN.search(text, pos):
+                return
+            parts.append(text[pos:])
+            tokens = tuple(t for t in lex_sql(''.join(parts), dialect=self.dialect, allow_incomplete=True)
+                           if t.kind not in {'whitespace', 'comment'})
+            if len(tokens) > _MAX_TOKENS:
+                return
+        known = {(h.start, h.end) for h in hovers}
+        sites = set(_relation_sites(tokens, dialect=self.dialect))
+        for i, token in enumerate(tokens):
+            if token.kind not in {'word', 'quoted_identifier'} or i + 2 >= len(tokens) or tokens[i + 1].text != '.':
+                continue
+            # A broken query head or unmatched '(' can leave a FROM/JOIN without a query frame.
+            if i not in sites and i and tokens[i - 1].text != ';' and not (
+                    tokens[i - 1].kind == 'word' and tokens[i - 1].text.upper() in {'FROM', 'JOIN', 'TABLE', 'UPDATE', 'INTO'}):
+                continue
+            stop = _relation_end(tokens, i)
+            if stop == i + 1 or stop < len(tokens) and tokens[stop].text in {'(', '.'}:
+                continue
+            start, end = token.start, tokens[stop - 1].end
+            if not shadow.opaque:
+                start, end = shadow.span(start, end)
+            if (start, end) in known:
+                continue
+            name = text[start:end]
+            identity = self.relation_parts(name)
+            if not identity or len(identity) not in {2, 3}:
+                continue
+            shape, label, _ = self.physical(name, identity, name)
+            if shape.fields:
+                note = f"Preview limited to {_MAX_FIELDS} fields." if shape.limited else ""
+                hovers.append(_relation_insight(start, end, label, tuple(f.column for f in shape.fields),
+                                                shape.resource_key, note))
 
     def sql(self, text: str, *, package: str | None = None, warnings: _Warnings | None = None,
             rewrite: _ColumnRewrite | None = None, project: bool = False,
@@ -1161,14 +1211,14 @@ class _Analysis:
         if self.native and not project:
             shadow = _Shadow(text)
             shadow.append(0, len(text))
-            hovers, error = [], None
+            calls, error = [], None
         else:
-            shadow, hovers, error = _shadow_sql(self.index, text, package, warnings)
+            shadow, calls, error = _shadow_sql(self.index, text, package, warnings)
         if shadow is None or (shadow.opaque and not present):
             if rewrite is not None:
                 raise DbtError('Cannot verify column bindings in dynamic or invalid Jinja.')
             return _Shape(), DbtAnalysis(diagnostics=(error,) if error and present else (),
-                                         hovers=tuple(hovers) if present else (),
+                                         hovers=tuple(self._call_hovers(calls)),
                                          coverage_note="Not analyzed: opaque Jinja prevents offline SQL inspection.")
         if rewrite is not None and shadow.configs:
             names = {name.lower() for name in rewrite.names}
@@ -1180,7 +1230,7 @@ class _Analysis:
         if not sql.strip():
             if rewrite is not None:
                 raise DbtError('Expected one authored SELECT query.')
-            return _Shape(), DbtAnalysis(hovers=tuple(hovers) if present else (),
+            return _Shape(), DbtAnalysis(hovers=tuple(self._call_hovers(calls)),
                                          coverage_note="Not analyzed: no SQL statement.")
         problems: list[Diagnostic] = [error] if error and present else []
         invalid_sql = bool(shadow.opaque)
@@ -1207,7 +1257,7 @@ class _Analysis:
         if len(native) > _MAX_TOKENS:
             if rewrite is not None:
                 raise DbtError('SQL exceeds the column analysis limit.')
-            return _Shape(), DbtAnalysis(diagnostics=tuple(problems), hovers=tuple(hovers) if present else (),
+            return _Shape(), DbtAnalysis(diagnostics=tuple(problems), hovers=tuple(self._call_hovers(calls)),
                                          coverage_note="Not analyzed: SQL exceeds the offline token limit.")
         standalone = not invalid_sql and not any(t.text == ';' for t in native[:-1])
         commands: list[tuple[exp.Expr, list[Token], bool]] = []
@@ -1287,9 +1337,8 @@ class _Analysis:
         limited_bindings = False
         stars: list[StarExpansion] = []
         uses: list[ColumnUse] = []
-        call_details: dict[Insight, Insight] = {}
+        hovers: list[Insight] = []
         cte_ends = _cte_ends(native) if present and any(t.kind == 'word' and t.text.upper() == 'WITH' for t in native) else {}
-        call_sites = {(h.start, h.end) for h in hovers} if invalid_sql else set()
         for statement, tokens, original in commands:
             if present and original:
                 for start, end, message in projection_problems(statement, self.dialect):
@@ -1312,12 +1361,12 @@ class _Analysis:
                     warnings.add(*shadow.span(warning.start, warning.end), warning.message)
             derived_spans = _derived_spans(tokens) if present else {}
             query = _Projection(self, shadow, hovers if present else None, stars if feedback else None,
-                                call_details, uses if feedback else None, rewrite,
+                                uses if feedback else None, rewrite,
                                 warnings if present and original and not dml else None, cte_ends, derived_spans)
             field_query = None
             binding_problems: list[Diagnostic] = []
             if self.collect_fields and not dml and (present or inspected is not None):
-                field_query = _FieldProjection(self, shadow, None, None, {}, None, None, None, cte_ends, derived_spans)
+                field_query = _FieldProjection(self, shadow, None, None, None, None, None, cte_ends, derived_spans)
                 field_query.insights = hovers if present else None
                 if original and (present or self.document):
                     field_query.binding_problems = binding_problems
@@ -1341,8 +1390,6 @@ class _Analysis:
                 limited_bindings = True
             if not dml and not wrapped and not invalid_sql:
                 results.append(result)
-        if call_details:
-            hovers = [call_details.get(hover, hover) for hover in hovers]
         templated_checked = False
         if (present and rewrite is None and not self.native and not self.document
                 and shadow.opaque and error is None):
@@ -1350,8 +1397,10 @@ class _Analysis:
                 text, package, own_resource, problems, hovers, warnings)
         if invalid_sql:
             # Recovery is for inspection, never for lineage or edits.
-            hovers = [h for h in hovers if h.column_reference_start is not None or h.alias or h.definition
-                      or (h.start, h.end) in call_sites]
+            hovers = [h for h in hovers if h.column_reference_start is not None or h.alias or h.definition]
+        if present:
+            self._qualified_hovers(shadow, native, hovers)
+            hovers.extend(self._call_hovers(calls))
         coverage = ''
         if shadow.opaque:
             if templated_checked and not commands:
@@ -1666,12 +1715,11 @@ class _Projection:
 
     def __init__(self, analysis: _Analysis, shadow: _Shadow,
                  hovers: list[Insight] | None, stars: list[StarExpansion] | None,
-                 call_details: dict[Insight, Insight], uses: list[ColumnUse] | None,
+                 uses: list[ColumnUse] | None,
                  rewrite: _ColumnRewrite | None, warnings: _Warnings | None, cte_ends: dict[int, int],
                  derived_spans: dict[int, tuple[int, int]], *, templated: bool = False) -> None:
         self.analysis, self.shadow = analysis, shadow
         self.hovers, self.stars = hovers, stars
-        self.call_details = call_details
         self.cte_ends = cte_ends
         self.derived_spans = derived_spans
         self.uses, self.rewrite = uses, rewrite
@@ -2209,11 +2257,7 @@ class _Projection:
                             if not shape.complete or not names <= known:
                                 raise DbtError(f'Column shape of {resource.label} could not be verified.')
                         label = resource.label
-                        if self.hovers is not None:
-                            fields = tuple(f.column for f in shape.fields)
-                            note = f"Preview limited to {_MAX_FIELDS} fields." if shape.limited else ""
-                            self.call_details[call] = _relation_insight(call.start, call.end, label, fields,
-                                                                       resource.key, note)
+                        table_span = None  # Literal calls have their own authored previews.
                         physical_name = resource.relation or resource.artifact_relation
                         if physical_name:
                             physical = self.analysis.relation_parts(physical_name)

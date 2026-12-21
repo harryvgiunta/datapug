@@ -99,3 +99,24 @@ def test_physical_ctrl_enter_on_focused_run_button_executes_query_not_button(tmp
             assert button_runs == [True] and len(app.session.history) == 2
 
     asyncio.run(scenario())
+
+
+def test_windows_driver_requests_shift_escape_and_ignores_bare_modifier_keys():
+    from datapug.tui.windows import DataPugWindowsDriver, _key_text
+
+    # Bare physical modifier key-downs must not inject stray null bytes (Key('ctrl+@')).
+    for vk in (0x10, 0x11, 0x12, 0xA0, 0xA1):
+        assert _key_text(record(char="\x00", state=0x10, code=vk).Event.KeyEvent) == ""
+
+    async def exercise():
+        written: list[str] = []
+        driver = DataPugWindowsDriver(App(), mouse=True)
+        driver.write = written.append  # type: ignore[method-assign]
+        driver.flush = lambda: None  # type: ignore[method-assign]
+        driver._enable_mouse_support()
+        assert "\x1b[>1s" in "".join(written)
+        written.clear()
+        driver._disable_mouse_support()
+        assert "\x1b[>0s" in "".join(written)
+
+    asyncio.run(exercise())

@@ -8,7 +8,7 @@ DataPug is a free, MIT-licensed terminal SQL workspace in early alpha, built wit
 - Share a small query that exposes a completion or editing problem. Include the caret position.
 - For a guide, lead with the task, show what to select, and say what the reader should see. Use one worked example for a difficult idea, as in the [lineage guide](docs/lineage.md). Preserve old bookmarks when moving instructions.
 
-Check [open issues](https://github.com/harryvgiunta/datapug/issues) before starting. Discuss large changes there first. The supported sources are PostgreSQL, local Parquet through DuckDB, and Cloudflare D1. Don't add a generic adapter, a local SQLite-file source, or the old query DSL.
+Check [open issues](https://github.com/harryvgiunta/datapug/issues) before starting. Discuss large changes there first. Keep Cloudflare D1 on its remote API, without a local fallback. Don't add a generic adapter or bring back the old query DSL.
 
 ## Reporting a bug
 
