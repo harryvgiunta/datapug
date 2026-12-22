@@ -316,6 +316,7 @@ class CommandPalette(OptionList):
                  repo_style_note: Callable[[], str] | None = None,
                  **kwargs) -> None:
         super().__init__(**kwargs)
+        self.add_class("editor-palette")
         self.session = session
         self.source_id = source_id
         self.workspace_actions = workspace_actions

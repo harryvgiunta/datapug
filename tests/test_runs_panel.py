@@ -304,7 +304,10 @@ def test_startup_stays_above_scrolling_output_and_verified_metrics_survive_resta
                 lines = frame()
                 assert log.scroll_y > 0 and 'Processing node 40 of 40…' in lines
                 assert lines[header:header + 2] == ['dbt Core started.', 'Database adapter loaded.']
-                assert lines[header - 1].endswith('Rows reported: 0') and 'Rows: 0 · Time: 125 ms' in lines
+                assert lines[header - 1].endswith('Rows reported: 0')
+                assert 'Success report · 0 rows · 125 ms' in lines
+                listing = app.runs_panel.query_one('#runs-nodes', OptionList)
+                assert listing.virtual_size.height == listing.option_count == 1
             finally:
                 send_node.set()
                 finish.set()
@@ -313,7 +316,9 @@ def test_startup_stays_above_scrolling_output_and_verified_metrics_survive_resta
             lines = frame()
             assert lines[header:header + 2] == ['dbt Core started.', 'Database adapter loaded.']
             assert lines[header - 1] == 'Elapsed: 1m 01s · Rows reported: 1,234'
-            assert 'Rows: 1,230 · Time: 1.25 s' in lines
+            assert 'Success report · 1,230 rows · 1.25 s' in lines
+            listing = app.runs_panel.query_one('#runs-nodes', OptionList)
+            assert listing.virtual_size.height == listing.option_count == 1
             record, = app.runs.records
             saved, = app.runs.store.load(record.workspace, str(root))
             assert saved == record and list(saved.nodes) == [uid] and saved.reported_rows == 1234
@@ -459,5 +464,58 @@ def test_runs_panel_per_failure_fix_and_fix_all_failures_controls():
             assert await pilot.click('#runs-more')
             assert await pilot.click('#runs-fix-all')
             assert app.commands[-1] == ('fix-all', 'parse')
+
+    asyncio.run(scenario())
+
+
+def test_runs_panel_nodes_render_single_line_across_widths_with_full_tooltip():
+    async def scenario():
+        app = _Host()
+        short = RunNode('model.shop.orders', 'success', path='models/orders.sql', row=0, revision='a' * 64,
+                        rows_affected=1230, execution_time=1.25)
+        singular = RunNode('model.shop.one_row', 'success', path='models/one_row.sql', row=0, revision='a' * 64,
+                           rows_affected=1, execution_time=0.05)
+        long_model = RunNode('model.shop.very_long_mart_table_name_for_analytics_reporting', 'success',
+                             path='models/marts/very_long.sql', row=0, revision='a' * 64,
+                             rows_affected=98765, execution_time=12.4)
+        test_pass = RunNode('test.shop.not_null_orders_id.123456789a', 'pass',
+                            path='models/schema.yml', row=4, revision='b' * 64, execution_time=0.05)
+        skipped = RunNode('model.shop.downstream', 'skipped',
+                          'Upstream model failed, skipping downstream build.',
+                          path='models/downstream.sql', row=0, revision='c' * 64)
+        failed = RunNode('test.shop.unique_orders_id.123456789a', 'fail', '1 failure reported.',
+                         path='models/schema.yml', row=10, revision='d' * 64, execution_time=0.2)
+        nodes = [short, singular, long_model, test_pass, skipped, failed]
+        record = replace(_record('live', *nodes), status='failed', finished=1700000014, exit_code=1,
+                         reported_rows=99996)
+
+        async with app.run_test(size=(44, 28)) as pilot:
+            app.query_one(RunsPanel).show_runs([record])
+            await pilot.pause()
+            listing = app.query_one('#runs-nodes', OptionList)
+            assert listing.option_count == len(nodes)
+            assert listing.virtual_size.height == len(nodes)
+            assert listing.max_scroll_x == 0
+
+            lines = [strip.text.strip() for strip in app.screen._compositor.render_strips()]
+            assert 'Success orders · 1,230 rows · 1.25 s' in lines
+            assert 'Success one_row · 1 row · 50 ms' in lines
+            assert 'Pass not_null_orders_id · 50 ms' in lines
+            assert not any('Rows:' in line for line in lines)
+
+            # Hovering a truncated single-line row still exposes full stats and details.
+            await pilot.hover(listing, offset=_cell(app, listing, long_model))
+            await pilot.pause()
+            tip = str(listing.tooltip)
+            assert long_model.unique_id in tip and 'Rows: 98,765 · Time: 12.40 s' in tip
+
+            # Narrower sidebar still keeps strictly 1 line per node with no wrapping or horizontal scroll.
+            await pilot.resize_terminal(28, 28)
+            await pilot.pause()
+            assert listing.virtual_size.height == len(nodes)
+            assert listing.max_scroll_x == 0
+            assert app.query_one('#runs-metrics', Static).region.height == 1
+            assert await pilot.click(listing, offset=_cell(app, listing, long_model), control=True)
+            assert app.opened == [('live', long_model)]
 
     asyncio.run(scenario())

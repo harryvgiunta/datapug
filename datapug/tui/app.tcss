@@ -136,7 +136,7 @@ Select:disabled SelectCurrent .arrow {
 }
 
 Select > SelectOverlay,
-CommandPalette {
+CommandPalette.editor-palette {
     background: $surface;
     color: $foreground;
     border: round $primary 65%;
@@ -158,20 +158,20 @@ Select > SelectOverlay {
 }
 
 Select > SelectOverlay:focus,
-CommandPalette:focus {
+CommandPalette.editor-palette:focus {
     border: round $primary;
     background-tint: transparent;
 }
 
 SelectOverlay > .option-list--option,
-CommandPalette > .option-list--option {
+CommandPalette.editor-palette > .option-list--option {
     padding: 0 1;
     color: $foreground;
     text-style: none;
 }
 
 SelectOverlay > .option-list--option-hover,
-CommandPalette > .option-list--option-hover {
+CommandPalette.editor-palette > .option-list--option-hover {
     background: $primary 12%;
     color: $foreground;
     text-style: none;
@@ -179,23 +179,122 @@ CommandPalette > .option-list--option-hover {
 
 SelectOverlay > .option-list--option-highlighted,
 SelectOverlay:focus > .option-list--option-highlighted,
-CommandPalette > .option-list--option-highlighted,
-CommandPalette:focus > .option-list--option-highlighted {
+CommandPalette.editor-palette > .option-list--option-highlighted,
+CommandPalette.editor-palette:focus > .option-list--option-highlighted {
     background: $primary 24%;
     color: $foreground;
     text-style: bold;
 }
 
 SelectOverlay > .option-list--option-disabled,
-CommandPalette > .option-list--option-disabled {
+CommandPalette.editor-palette > .option-list--option-disabled {
     background: transparent;
     color: $text-disabled;
     text-style: dim;
 }
 
 SelectOverlay > .option-list--separator,
-CommandPalette > .option-list--separator {
+CommandPalette.editor-palette > .option-list--separator {
     color: $foreground 18%;
+}
+
+/* Center Textual's Ctrl+P system CommandPalette as a framed modal dialog. */
+CommandPalette.--textual-command-palette {
+    align: center middle;
+    background: $background 60%;
+}
+
+CommandPalette.--textual-command-palette:ansi {
+    background: transparent;
+}
+
+CommandPalette.--textual-command-palette > Vertical#--container {
+    width: 72;
+    max-width: 92%;
+    height: auto;
+    max-height: 90%;
+    margin: 0;
+    padding: 0;
+    border: round $primary;
+    background: $surface;
+    visibility: visible;
+}
+
+CommandPalette.--textual-command-palette #--input {
+    height: auto;
+    border: none;
+    padding: 0 1;
+    background: $surface;
+}
+
+CommandPalette.--textual-command-palette #--input.--list-visible {
+    border-bottom: solid $foreground 18%;
+}
+
+CommandPalette.--textual-command-palette SearchIcon {
+    margin: 0 1 0 0;
+    height: 1;
+    color: $primary;
+}
+
+CommandPalette.--textual-command-palette CommandInput,
+CommandPalette.--textual-command-palette CommandInput:focus {
+    border: none;
+    height: 1;
+    padding: 0;
+    background: transparent;
+    background-tint: 0%;
+}
+
+CommandPalette.--textual-command-palette #--results {
+    overlay: none;
+    height: auto;
+}
+
+CommandPalette.--textual-command-palette CommandList {
+    border: none;
+    height: auto;
+    max-height: 55vh;
+    background: $surface;
+    scrollbar-size-vertical: 1;
+    scrollbar-background: $surface;
+    scrollbar-background-hover: $surface;
+    scrollbar-background-active: $surface;
+    scrollbar-color: $primary 35%;
+    scrollbar-color-hover: $primary 60%;
+    scrollbar-color-active: $primary;
+    scrollbar-corner-color: $surface;
+}
+
+CommandPalette.--textual-command-palette CommandList:focus {
+    border: none;
+}
+
+CommandPalette.--textual-command-palette CommandList > .option-list--option {
+    padding: 0 1;
+    color: $foreground;
+    text-style: bold;
+}
+
+CommandPalette.--textual-command-palette CommandList > .option-list--option-hover {
+    background: $primary 12%;
+    color: $foreground;
+}
+
+CommandPalette.--textual-command-palette CommandList > .option-list--option-highlighted {
+    background: $primary 24%;
+    color: $foreground;
+    text-style: bold;
+}
+
+CommandPalette.--textual-command-palette LoadingIndicator {
+    display: none;
+    border: none;
+    height: 1;
+}
+
+CommandPalette.--textual-command-palette LoadingIndicator.--visible {
+    display: block;
 }
 
 /* Accent the resting button's outline and label, not its rectangular backing. */
@@ -749,7 +848,7 @@ LineageCodePopup, LineageDiffPopup {
     background: $surface;
 }
 
-CommandPalette {
+CommandPalette.editor-palette {
     layer: overlay;
     position: absolute;
     /* The palette re-places itself under the caret on every keystroke; these
@@ -762,7 +861,7 @@ CommandPalette {
     display: none;
 }
 
-CommandPalette.open {
+CommandPalette.editor-palette.open {
     display: block;
 }
 

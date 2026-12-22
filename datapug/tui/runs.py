@@ -78,6 +78,16 @@ def _node_stats(node: RunNode) -> str:
     return f'Rows: {rows} · Time: {duration}'
 
 
+def _node_inline_stats(node: RunNode) -> str:
+    parts: list[str] = []
+    if node.rows_affected is not None:
+        unit = 'row' if node.rows_affected == 1 else 'rows'
+        parts.append(f'{node.rows_affected:,} {unit}')
+    if node.execution_time is not None:
+        parts.append(_duration(node.execution_time))
+    return ' · '.join(parts)
+
+
 def _is_failed_test(node: RunNode) -> bool:
     return node.unique_id.startswith(('test.', 'unit_test.')) and is_failed_node_status(node.status)
 
@@ -209,12 +219,16 @@ class RunsPanel(Vertical):
     RunsPanel #runs-history SelectCurrent Static { height: 1; text-wrap: nowrap; text-overflow: ellipsis; }
     RunsPanel #runs-history:focus SelectCurrent { background: $primary 18%; }
     RunsPanel #runs-summary { height: auto; max-height: 3; padding: 0 1; color: $text-muted; }
-    RunsPanel #runs-metrics, RunsPanel #runs-startup { height: auto; padding: 0 1; color: $text-muted; }
+    RunsPanel #runs-metrics { height: 1; padding: 0 1; color: $text-muted; text-wrap: nowrap; text-overflow: ellipsis; }
+    RunsPanel #runs-startup { height: auto; padding: 0 1; color: $text-muted; }
     RunsPanel #runs-startup { background: $background; }
     RunsPanel #runs-messages { height: auto; max-height: 4; padding: 0 1; background: $background; color: $text-muted; scrollbar-size-vertical: 1; }
     RunsPanel #runs-messages.solo { height: 1fr; max-height: 100%; }
-    RunsPanel #runs-nodes { height: 1fr; padding: 0; border: none; background: $surface; scrollbar-size: 1 1; }
-    RunsPanel #runs-nodes > .option-list--option { padding: 0 1; }
+    RunsPanel #runs-nodes {
+        height: 1fr; padding: 0; border: none; background: $surface; scrollbar-size: 1 1;
+        overflow-x: hidden; text-wrap: nowrap; text-overflow: ellipsis;
+    }
+    RunsPanel #runs-nodes > .option-list--option { padding: 0 1; text-wrap: nowrap; text-overflow: ellipsis; }
     RunsPanel #runs-nodes > .option-list--option-highlighted { background: $primary 16%; color: $text; }
     RunsPanel #runs-nodes:focus > .option-list--option-highlighted { background: $primary 32%; }
     RunsPanel #runs-error-detail {
@@ -415,13 +429,19 @@ class RunsPanel(Vertical):
 
     def _prompt(self, node: RunNode) -> Text:
         text = self._status(node.status)
-        text.append('  ' + _name(node.unique_id))
-        if not _is_problem_node(node) and (node.rows_affected is not None or node.execution_time is not None):
-            text.append('\n  ' + _node_stats(node), style='dim')
-        # The selected problem has one description, not another copy in every list row.
-        if node.reason and not _is_problem_node(node):
-            detail = ' '.join(node.reason.split())
-            text.append('\n  ' + (detail if len(detail) <= 160 else detail[:159] + '…'), style='dim')
+        text.append(' ' + _name(node.unique_id))
+        if not _is_problem_node(node):
+            details: list[str] = []
+            if stats := _node_inline_stats(node):
+                details.append(stats)
+            # The selected problem has one description, not another copy in every list row.
+            if node.reason:
+                detail = ' '.join(node.reason.split())
+                details.append(detail if len(detail) <= 160 else detail[:159] + '…')
+            if details:
+                text.append(' · ' + ' · '.join(details), style='dim')
+        text.no_wrap = True
+        text.overflow = 'ellipsis'
         return text
 
     def _upsert(self, listing: _Nodes, node: RunNode, *, fixable: bool = False) -> None:
@@ -446,6 +466,7 @@ class RunsPanel(Vertical):
         metrics = self.query_one('#runs-metrics', Static)
         if metrics.content != text:
             metrics.update(text)
+            metrics.tooltip = Content(text)
 
     def automatic_refresh(self) -> None:
         if self.is_on_screen and self._config is None and (record := self._records.get(self._selected or '')):
