@@ -4,8 +4,8 @@ from __future__ import annotations
 import pytest
 from textual.widgets import Button, Input, OptionList, Select, Static, TextArea
 
-from datapug.dbt import DbtError
-from datapug.dbt_exposures import (
+from datapug_dbt.dbt import DbtError
+from datapug_dbt.dbt_exposures import (
     ExposureSpec,
     apply_exposure_plan,
     available_exposure_dependencies,
@@ -16,10 +16,10 @@ from datapug.dbt_exposures import (
     validate_exposure,
     validate_index_exposures,
 )
-from datapug.dbt_files import DbtFiles
-from datapug.dbt_index import DbtIndex
+from datapug_dbt.dbt_files import DbtFiles
+from datapug_dbt.dbt_index import DbtIndex
 from datapug.tui.app import DataPugApp
-from datapug.tui.dbt_exposures import ExposureEditorScreen, ExposuresManagerScreen
+from datapug_dbt.tui.dbt_exposures import ExposureEditorScreen, ExposuresManagerScreen
 from datapug.tui.session import Session
 from tests.test_dbt_exchange import project, put
 from tests.test_native_tui import async_test
@@ -360,8 +360,8 @@ def test_exposure_selector_references_detect_structured_yaml_without_comments(tm
 
 
 def test_exposure_edit_append_and_delete_preserve_following_models_section(tmp_path):
-    from datapug.dbt_exposures import dependency_expression
-    from datapug.dbt_index import DbtResource
+    from datapug_dbt.dbt_exposures import dependency_expression
+    from datapug_dbt.dbt_index import DbtResource
 
     root = project(tmp_path)
     put(root, "models/fct_orders.sql", "select 1 as order_id\n")
@@ -468,7 +468,7 @@ async def test_tui_exposure_refuses_dirty_target_yaml_draft(tmp_path):
 def test_exposure_same_project_path_respects_filesystem_case_semantics(tmp_path, monkeypatch):
     import os
     from pathlib import Path
-    from datapug.tui.dbt_exposures import _same_project_path
+    from datapug_dbt.tui.dbt_exposures import _same_project_path
 
     root = _exposure_project(tmp_path)
     assert _same_project_path(root, "models/exposures.yml", "models/exposures.yml") is True

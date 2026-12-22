@@ -6,7 +6,7 @@ import pytest
 import yaml
 from textual.widgets import Button, Static, TextArea, Tree
 
-from datapug.tui import dbt_maintenance as maintenance
+from datapug_dbt.tui import dbt_maintenance as maintenance
 from datapug.tui.app import DataPugApp
 from datapug.tui.session import Session
 from tests.test_dbt_exchange import project, put

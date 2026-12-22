@@ -3,8 +3,8 @@ from __future__ import annotations
 
 import pytest
 
-from datapug.tui.yaml_settings import settings_rows
-from datapug.yaml_form import YamlFormDocument
+from datapug_dbt.tui.yaml_settings import settings_rows
+from datapug_dbt.yaml_form import YamlFormDocument
 
 
 def _sheet(doc, filename="schema.yml"):

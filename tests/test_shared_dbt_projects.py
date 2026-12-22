@@ -6,8 +6,8 @@ from pathlib import Path
 
 import pytest
 
-from datapug.dbt import DbtError
-from datapug.dbt_profiles import DbtTarget, DbtTargetSettings
+from datapug_dbt.dbt import DbtError
+from datapug_dbt.dbt_profiles import DbtTarget, DbtTargetSettings
 from datapug.source_keys import profile_key
 from datapug.storage import WorkspaceStore
 from datapug.tui.session import DbtProjectConfig, Session

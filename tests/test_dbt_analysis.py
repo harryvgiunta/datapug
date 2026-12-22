@@ -8,16 +8,16 @@ from rich.text import Text
 from textual import events
 from textual.widgets import OptionList, Tree
 
-from datapug.dbt_analysis import analyze_file, analyze_native_sql, documentation_projection
-from datapug.dbt_column_rename import plan_column_rename
-from datapug.dbt_files import DbtFiles
-from datapug.dbt_index import DbtIndex
-from datapug.dbt_rename import apply_rename
+from datapug_dbt.dbt_analysis import analyze_file, analyze_native_sql, documentation_projection
+from datapug_dbt.dbt_column_rename import plan_column_rename
+from datapug_dbt.dbt_files import DbtFiles
+from datapug_dbt.dbt_index import DbtIndex
+from datapug_dbt.dbt_rename import apply_rename
 from datapug.engine import refresh_source_schema
 from datapug.sql import ColumnDef, RoutineDef, SchemaContext, TableDef
 from datapug.tui.app import DataPugApp
-from datapug.tui.dbt_authoring import DbtProblems
-from datapug.tui.dbt_model_completion import complete_dbt
+from datapug_dbt.tui.dbt_authoring import DbtProblems
+from datapug_dbt.tui.dbt_model_completion import complete_dbt
 from datapug.tui.query_editor import RelationHover
 from datapug.tui.session import Session
 from tests.test_dbt_exchange import manifest, node, project, put, source
@@ -740,7 +740,7 @@ def test_hover_f12_and_ctrl_click_share_indexed_local_definitions(tmp_path, parq
     sql = ("select * from {{ ref('colors') }}\nunion all select * from {{ ref('orders', v=1) }}\n"
            "union all select * from {{ ref('ignored') }}\n")
     put(home, report, sql)
-    monkeypatch.setattr('datapug.dbt.render_template', lambda *a, **k: pytest.fail('Navigation rendered project Jinja'))
+    monkeypatch.setattr('datapug_dbt.dbt.render_template', lambda *a, **k: pytest.fail('Navigation rendered project Jinja'))
     app = DataPugApp(Session({parquet_source.id: parquet_source}, data_dir=tmp_path / 'workspace'))
 
     async def scenario():

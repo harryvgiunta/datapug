@@ -7,20 +7,20 @@ from pathlib import Path
 
 from textual.widgets import Button, Checkbox, Input, OptionList, Select, Static
 
-from datapug import dbt_run
+from datapug_dbt import dbt_run
 from datapug.tui.app import DataPugApp
-from datapug.tui.workspace_runs import RunNode, RunRecord
-from datapug.tui.dbt import (
+from datapug_dbt.tui.workspace_runs import RunNode, RunRecord
+from datapug_dbt.tui.dbt import (
     DbtColumnTestScreen,
     DbtDeleteFileScreen,
     DbtMoveScreen,
     DbtRenameScreen,
 )
-from datapug.tui.dbt_exposures import ExposureEditorScreen
-from datapug.tui.dbt_unit_tests import UnitTestEditor
-from datapug.tui.lineage_canvas import LineageCanvas
-from datapug.tui.lineage_dispatch import build_graph_action_target
-from datapug.tui.lineage_workspace import (
+from datapug_dbt.tui.dbt_exposures import ExposureEditorScreen
+from datapug_dbt.tui.dbt_unit_tests import UnitTestEditor
+from datapug_dbt.tui.lineage_canvas import LineageCanvas
+from datapug_dbt.tui.lineage_dispatch import build_graph_action_target
+from datapug_dbt.tui.lineage_workspace import (
     GraphExecutionScopeScreen,
     LineageActions,
     LineageEvidenceScreen,
@@ -420,7 +420,7 @@ async def test_phase5_and_6_execution_scope_modal_evidence_inspector_and_influen
 @async_test
 async def test_create_uses_clicked_node_or_its_explicit_selection_including_hidden(tmp_path):
     from textual.widgets import TextArea
-    from datapug.tui.dbt import DbtCreateScreen
+    from datapug_dbt.tui.dbt import DbtCreateScreen
 
     root = _continuity_project(tmp_path)
     app = DataPugApp(Session(dbt_root=root, data_dir=tmp_path / 'data'))
@@ -490,7 +490,7 @@ async def test_create_uses_clicked_node_or_its_explicit_selection_including_hidd
 @async_test
 async def test_phase8_lineage_contextual_actions_rename_column_freshness_and_downstream_model(tmp_path, monkeypatch):
     from textual.widgets import TextArea
-    from datapug.tui.dbt import DbtCreateScreen
+    from datapug_dbt.tui.dbt import DbtCreateScreen
 
     root = _continuity_project(tmp_path)
     monkeypatch.setenv("DBT_PROFILES_DIR", str(root))
@@ -541,7 +541,7 @@ async def test_phase8_lineage_contextual_actions_rename_column_freshness_and_dow
         assert "{{ ref('stg_orders') }}" in created_sql and "{{ ref('fct_orders') }}" in created_sql
 
         # Reserved SQL keyword model name gets a quoted CTE identifier.
-        from datapug.tui.lineage_dispatch import _format_cte_alias
+        from datapug_dbt.tui.lineage_dispatch import _format_cte_alias
         assert _format_cte_alias("order") == '"order"'
         assert _format_cte_alias("select") == '"select"'
         assert _format_cte_alias("stg_orders") == "stg_orders"

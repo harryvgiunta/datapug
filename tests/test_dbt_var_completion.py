@@ -5,8 +5,8 @@ import asyncio
 
 import pytest
 
-from datapug.dbt_files import DbtFiles
-from datapug.dbt_index import DbtIndex
+from datapug_dbt.dbt_files import DbtFiles
+from datapug_dbt.dbt_index import DbtIndex
 from datapug.tui.app import DataPugApp
 from tests.test_dbt_analysis import feedback_ready
 from tests.test_dbt_argument_completion import accept, offer

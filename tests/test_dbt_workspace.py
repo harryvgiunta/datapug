@@ -14,18 +14,18 @@ from textual.widgets import Button, Input, OptionList, Static, TabbedContent, Te
 from datapug.ai import client
 from datapug.ai.client import AIConfig
 from tests.omp_test_support import finish_chat, install_omp, script_steps
-from datapug.dbt import DbtError
-from datapug.dbt_analysis import analyze_file
-from datapug.dbt_files import DbtFiles
-from datapug.dbt_index import DbtIndex
-from datapug.dbt_profiles import DbtTargetSettings
-from datapug.dbt_rename import apply_rename, plan_rename
+from datapug_dbt.dbt import DbtError
+from datapug_dbt.dbt_analysis import analyze_file
+from datapug_dbt.dbt_files import DbtFiles
+from datapug_dbt.dbt_index import DbtIndex
+from datapug_dbt.dbt_profiles import DbtTargetSettings
+from datapug_dbt.dbt_rename import apply_rename, plan_rename
 from datapug.engine import DataSource
 from datapug.sql import SchemaContext
 from datapug.tui.app import DataPugApp
-from datapug.tui.dbt import DbtExplorer, DbtRunScreen
+from datapug_dbt.tui.dbt import DbtExplorer, DbtRunScreen
 from datapug.tui.session import Session
-from datapug.tui.yaml_sheet import YamlSheet
+from datapug_dbt.tui.yaml_sheet import YamlSheet
 from tests.test_dbt_exchange import manifest, node, project, put, source
 from tests.toolbar_support import assert_empty_editor, choose_action
 

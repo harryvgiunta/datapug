@@ -1,7 +1,7 @@
 """Editor errors for a fixed select list versus the actual engine's bind decisions."""
 import pytest
 
-from datapug.dbt_analysis import analyze_native_sql
+from datapug_dbt.dbt_analysis import analyze_native_sql
 from datapug.engine import EngineError, execute_sql
 from datapug.sql import SchemaContext
 from datapug.tui.session import Session

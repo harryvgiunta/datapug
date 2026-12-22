@@ -7,9 +7,9 @@ import pytest
 from textual.widgets import Static
 
 from benchmarks.dream_triage import fixture, score
-from datapug import dbt_run
+from datapug_dbt import dbt_run
 from datapug.ai import client
-from datapug.dbt_profiles import postgres_profile_output, postgres_route
+from datapug_dbt.dbt_profiles import postgres_profile_output, postgres_route
 from datapug.dreams import DreamStore, RETENTION_US
 from datapug.tui.app import DataPugApp
 from datapug.tui.dreams import DreamScreen

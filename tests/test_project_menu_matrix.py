@@ -4,7 +4,7 @@ from textual.widgets import Button, OptionList, Static, TabbedContent, TextArea,
 from datapug.tui.app import DataPugApp
 from datapug.tui.results import ResultsTable
 from datapug.tui.session import Session
-from datapug.tui.yaml_sheet import YamlSheet
+from datapug_dbt.tui.yaml_sheet import YamlSheet
 from tests.test_dbt_commands_tui import choose_project_item
 from tests.test_dbt_exchange import project, put
 from tests.test_dbt_workspace import tree_node
@@ -186,7 +186,7 @@ async def test_tree_only_actions_preserve_unlinked_draft_and_refresh_external_fi
 async def test_manifest_recovery_compile_needs_approval_and_refresh_rereads_files(tmp_path, monkeypatch):
     import asyncio
 
-    from datapug.dbt_run import prepare_dbt_run
+    from datapug_dbt.dbt_run import prepare_dbt_run
     from tests.test_problems_workflow import click_problem
 
     root = project(tmp_path, extra={"profile": "demo", "config-version": 2, "version": "1.0.0"})

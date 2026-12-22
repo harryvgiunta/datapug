@@ -1,9 +1,9 @@
 """Deleting a test file must not remove shared YAML, fixtures, or concurrent edits."""
 import pytest
 
-from datapug.dbt import DbtError
-from datapug.dbt_delete import apply_file_delete, deletable_files, plan_file_delete
-from datapug.dbt_files import DbtFiles
+from datapug_dbt.dbt import DbtError
+from datapug_dbt.dbt_delete import apply_file_delete, deletable_files, plan_file_delete
+from datapug_dbt.dbt_files import DbtFiles
 from tests.test_dbt_exchange import project, put
 
 
@@ -109,7 +109,7 @@ def test_test_delete_revalidates_review_and_preserves_concurrent_files(tmp_path,
 def test_unit_yaml_picker_is_bounded_but_known_path_remains_deletable(tmp_path, monkeypatch):
     root = project(tmp_path)
     target = put(root, "models/unit.yml", UNIT_YAML)
-    monkeypatch.setattr("datapug.dbt_delete._TEST_YAML_CHAR_LIMIT", 1)
+    monkeypatch.setattr("datapug_dbt.dbt_delete._TEST_YAML_CHAR_LIMIT", 1)
     files = DbtFiles(root)
     with pytest.raises(DbtError, match="size limit"):
         deletable_files(files, kind="test")

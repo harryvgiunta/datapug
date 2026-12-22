@@ -7,7 +7,7 @@ import yaml
 from textual.widgets import Input
 
 from datapug.tui.app import DataPugApp
-from datapug.tui.dbt import DBTScreen
+from datapug_dbt.tui.dbt import DBTScreen
 from datapug.tui.query_editor import RelationHover
 from datapug.tui.session import Session
 from tests.test_alias_navigation_tui import cell

@@ -5,13 +5,13 @@ import pytest
 import yaml
 from textual.widgets import Button, Static, TextArea
 
-from datapug.dbt import DbtError
-from datapug.dbt_files import file_revision
-from datapug.dbt_profiles import DbtTargetSettings
+from datapug_dbt.dbt import DbtError
+from datapug_dbt.dbt_files import file_revision
+from datapug_dbt.dbt_profiles import DbtTargetSettings
 from datapug.formatting import DEFAULT_FORMATTING
 from datapug.sql import SchemaContext
 from datapug.tui.app import DataPugApp
-from datapug.tui.dbt_maintenance_plan import LinkedInput, build_maintenance_plan
+from datapug_dbt.tui.dbt_maintenance_plan import LinkedInput, build_maintenance_plan
 from datapug.tui.session import Session
 from tests.test_dbt_exchange import project, put
 from tests.test_dbt_workspace import open_home, select, workspace

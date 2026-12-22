@@ -25,7 +25,7 @@ from uuid import NAMESPACE_URL, UUID, uuid4, uuid5
 
 import yaml
 
-from datapug.dbt_run import _WindowsJob
+from datapug.process import _WindowsJob
 from datapug.omp_bundle import OMP_VERSION, OMP_VERSION_TUPLE, OmpBundleError, is_bundled_omp, managed_omp
 
 MIN_OMP_VERSION = (19, 0, 0)

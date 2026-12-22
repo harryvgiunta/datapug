@@ -16,11 +16,12 @@ from textual.screen import ModalScreen
 from textual.widgets import Button, OptionList, Static
 from textual.widgets.option_list import Option
 
+from typing import TYPE_CHECKING, Any
+
 from datapug.ai import client
-from datapug.dbt import DbtError
-from datapug.dbt_files import DbtFiles
-from datapug.dbt_profiles import PostgresRoute, postgres_route
 from datapug.dreams import Card, DreamStore, Ticket, View
+from datapug.extensions import get_dbt_extension
+from datapug.fs import ProjectError as DbtError, open_project_files
 from datapug.schema_cache import physical_target
 
 if TYPE_CHECKING:
@@ -33,7 +34,7 @@ class _Capture:
     identity: tuple[str, ...]
     epoch: int
     ticket: Ticket
-    route: PostgresRoute | None
+    route: Any | None
 
 
 class DreamInbox:
@@ -59,16 +60,21 @@ class DreamInbox:
             return ()
         return (ide._workspace_key, native, os.path.normcase(home), target.protection_key, target.profile_revision.hex())
 
-    def _resolved(self) -> tuple[tuple[str, ...], PostgresRoute | None]:
+    def _resolved(self) -> tuple[tuple[str, ...], Any | None]:
         basis = self._basis()
         session = self.ide.session
         if not basis or not session.dbt_enabled or not session.dbt_project_dir:
             return basis, None
+        dbt_ext = get_dbt_extension()
+        if dbt_ext is None:
+            return (), None
         try:
-            project = DbtFiles(session.dbt_project_dir)
+            project: Any = open_project_files(session.dbt_project_dir)
+            if project is None:
+                return (), None
             target = session.dbt_target_settings(str(project.root)).resolve(project.root, project.config)
             if target is not None and target == self.ide._destination_target:
-                route = postgres_route(target, os.environ)
+                route = dbt_ext.postgres_route(target, os.environ)
                 if route is not None:
                     return (*basis, route.host, route.port, route.database, route.user, route.schema, route.sslmode), route
         except (DbtError, OSError):

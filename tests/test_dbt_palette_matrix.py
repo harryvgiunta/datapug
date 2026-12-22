@@ -314,7 +314,7 @@ async def test_analysis_command_navigates_to_its_authored_evidence(tmp_path, act
             while not app.dbt_authoring.current:
                 await pilot.pause()
         if action == "dbt-lineage":
-            from datapug.tui.lineage_inspector import DbtLineage, LineageRow
+            from datapug_dbt.tui.lineage_inspector import DbtLineage, LineageRow
             inspector = app.query_one(DbtLineage)
             assert inspector.is_on_screen and inspector.path == 'models/subject.sql'
             row = next(r for r in inspector.query_one('#lineage-upstream-rows').query(LineageRow) if r.label == 'up')

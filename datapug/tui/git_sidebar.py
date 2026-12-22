@@ -12,8 +12,8 @@ from textual.containers import Horizontal, Vertical
 from textual.content import Content
 from textual.widgets import Button, Input, OptionList, Static
 
-from datapug.dbt import DbtError
-from datapug.dbt_git import (
+from datapug.fs import ProjectError as DbtError
+from datapug.git import (
     GitChange,
     GitOpResult,
     GitStatus,

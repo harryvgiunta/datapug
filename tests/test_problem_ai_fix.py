@@ -10,7 +10,7 @@ from textual.widgets import Input, OptionList, TextArea
 from datapug.ai import client
 from datapug.diff_state import DiffMode
 from datapug.tui.app import DataPugApp
-from datapug.tui.dbt import DbtCreateScreen
+from datapug_dbt.tui.dbt import DbtCreateScreen
 from datapug.tui.session import Session
 from tests.omp_test_support import DEFAULT_TEST_AI, finish_chat, install_omp, script_steps
 from tests.test_ai_client import completed, stream_response
@@ -74,7 +74,7 @@ async def test_fix_problem_uses_diagnostic_repair_skill_and_opens_shadow_git_rev
 @run_async
 async def test_dbt_create_screen_add_with_ai_populates_draft_without_writing(tmp_path, monkeypatch):
     from pathlib import Path
-    from datapug.dbt_create import ArtifactFolder
+    from datapug_dbt.dbt_create import ArtifactFolder
 
     home = project(tmp_path)
     put(home, "models/orders.sql", "select 1 as id, 10 as amount\n")

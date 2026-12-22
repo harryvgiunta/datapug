@@ -3,8 +3,8 @@ import pytest
 from textual.widgets import Button, OptionList, Static
 
 from datapug.tui.app import DataPugApp
-from datapug.tui.dbt import DbtDeleteFileScreen
-from datapug.tui.lineage_workspace import LineageActions
+from datapug_dbt.tui.dbt import DbtDeleteFileScreen
+from datapug_dbt.tui.lineage_workspace import LineageActions
 from datapug.tui.session import Session
 from tests.test_dbt_analysis import feedback_ready
 from tests.test_dbt_commands_tui import choose_project_item

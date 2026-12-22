@@ -9,7 +9,7 @@ from pathlib import Path
 import pytest
 import yaml
 
-from datapug.dbt import DbtError, DbtProject
+from datapug_dbt.dbt import DbtError, DbtProject
 
 
 def project(tmp_path: Path, *, model_path: str = "models", extra: dict | None = None) -> Path:
@@ -108,7 +108,7 @@ def test_query_conversion_resolves_active_database_and_preserves_cte_scope(tmp_p
 
 
 def test_target_artifacts_cannot_cross_workspaces_on_the_same_database(tmp_path):
-    from datapug.dbt_profiles import DbtTargetSettings
+    from datapug_dbt.dbt_profiles import DbtTargetSettings
 
     root = project(tmp_path, extra={"profile": "demo"})
     profiles = put(tmp_path, "private/profiles.yml", """demo:
@@ -179,8 +179,8 @@ def test_query_conversion_uses_the_root_source_and_refuses_shadowed_relations(tm
 
 
 def test_authored_source_and_dependency_manifest_resolve_identically_in_editor_and_run(tmp_path):
-    from datapug.dbt_files import DbtFiles
-    from datapug.dbt_index import DbtIndex
+    from datapug_dbt.dbt_files import DbtFiles
+    from datapug_dbt.dbt_index import DbtIndex
 
     root = project(tmp_path)
     source(root)
@@ -210,8 +210,8 @@ def test_authored_source_and_dependency_manifest_resolve_identically_in_editor_a
 
 
 def test_source_with_database_metadata_never_implies_a_local_relation(tmp_path):
-    from datapug.dbt_files import DbtFiles
-    from datapug.dbt_index import DbtIndex
+    from datapug_dbt.dbt_files import DbtFiles
+    from datapug_dbt.dbt_index import DbtIndex
 
     root = project(tmp_path)
     entry = node("orders", "raw.orders", package_name="other", database="remote",
@@ -398,9 +398,9 @@ def test_jinja_loop_budget_covers_iterations_that_emit_nothing(tmp_path):
     "{% macro capture() %}12345678{% endmacro %}{% set hidden = capture() %}",
 ])
 def test_intermediate_jinja_buffers_require_dbt_compilation(tmp_path, monkeypatch, block):
-    from datapug.dbt import DbtCompileRequired
+    from datapug_dbt.dbt import DbtCompileRequired
 
-    monkeypatch.setattr("datapug.dbt_jinja._MAX_SQL", 32)
+    monkeypatch.setattr("datapug_dbt.dbt_jinja._MAX_SQL", 32)
     dbt = DbtProject(project(tmp_path))
     with pytest.raises(DbtCompileRequired, match="Buffered Jinja blocks"):
         dbt.render_query(block + "select 1", database="")
@@ -510,7 +510,7 @@ def test_multiple_model_metadata_entries_refused(tmp_path):
 def test_modal_saves_project_home_without_editing_query(tmp_path, parquet_source):
     from textual.widgets import Button, Input
     from datapug.tui.app import DataPugApp
-    from datapug.tui.dbt import DBTScreen
+    from datapug_dbt.tui.dbt import DBTScreen
     from datapug.tui.session import Session
     root = project(tmp_path)
     put(root, "models/simple.sql", "select 42 AS answer")

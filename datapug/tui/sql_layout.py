@@ -12,7 +12,11 @@ from datapug.sql import SqlError, Token, cte_declarations, lex_sql, line_column,
 from datapug.tui.sql_style import _JOIN_PREFIX, formatting_head, style_tokens
 
 
-class SqlFormatError(ValueError):
+class FormatError(ValueError):
+    """Base error for offline SQL and template formatters."""
+
+
+class SqlFormatError(FormatError):
     """A source-free SQL formatting diagnostic suitable for display in the editor."""
 
     def __init__(self, message: str, *, offset: int | None = None, reason: str = "") -> None:

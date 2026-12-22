@@ -7,15 +7,15 @@ from dataclasses import replace
 import pytest
 from textual.widgets import Button, Static, TextArea
 
-from datapug import dbt_run as dbt
-from datapug.dbt_investigation import Sample
-from datapug.dbt_profiles import route_fingerprint
-from datapug.dbt_revalidation import inspect_historical_run, read_local_dbt_log
-from datapug.run_history import RunHistory, RunNode, RunRecord
+from datapug_dbt import dbt_run as dbt
+from datapug_dbt.dbt_investigation import Sample
+from datapug_dbt.dbt_profiles import route_fingerprint
+from datapug_dbt.dbt_revalidation import inspect_historical_run, read_local_dbt_log
+from datapug_dbt.run_history import RunHistory, RunNode, RunRecord
 from datapug.tui.app import DataPugApp
-from datapug.tui.dbt_investigation import CapturedEvidence, InvestigationScreen, RunRevalidateScreen
+from datapug_dbt.tui.dbt_investigation import CapturedEvidence, InvestigationScreen, RunRevalidateScreen
 from datapug.tui.session import Session
-from datapug.tui.workspace_runs import _Held
+from datapug_dbt.tui.workspace_runs import _Held
 from tests.test_dbt_investigation import TEST_ID, open_report, report
 from tests.test_native_tui import async_test
 

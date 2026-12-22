@@ -4,7 +4,7 @@ from __future__ import annotations
 import asyncio
 from functools import wraps
 
-from datapug import dbt_run
+from datapug_dbt import dbt_run
 from datapug.diff_state import DiffMode
 from datapug.tui.app import DataPugApp
 from datapug.tui.session import Session

@@ -5,11 +5,11 @@ import asyncio
 
 from textual.widgets import Button, Input, OptionList, Static, TextArea
 
-from datapug import dbt_run
-from datapug.dbt_analysis import DbtAnalysis
-from datapug.dbt_lineage import LineageGraph
+from datapug_dbt import dbt_run
+from datapug_dbt.dbt_analysis import DbtAnalysis
+from datapug_dbt.dbt_lineage import LineageGraph
 from datapug.tui.app import DataPugApp
-from datapug.tui.lineage_workspace import GraphExecutionScopeScreen
+from datapug_dbt.tui.lineage_workspace import GraphExecutionScopeScreen
 from datapug.tui.session import Session
 from tests.test_dbt_analysis import feedback_ready
 from tests.test_dbt_exchange import project, put

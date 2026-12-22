@@ -772,9 +772,9 @@ def test_packed_objects_and_packed_refs_work_transparently_including_oversized_b
 
 def test_ai_review_operations_scale_in_o1_git_subprocesses(tmp_path, monkeypatch):
     """Multi-file AI turn, diff, accept, revert, and lineage analysis must not spawn O(N) git processes."""
-    from datapug.dbt_files import DbtFiles
-    from datapug.dbt_index import DbtIndex
-    from datapug.lineage_diff import analyze_lineage_diff
+    from datapug_dbt.dbt_files import DbtFiles
+    from datapug_dbt.dbt_index import DbtIndex
+    from datapug_dbt.lineage_diff import analyze_lineage_diff
 
     repo = _init_repo(tmp_path / "repo")
     cache = tmp_path / "cache"

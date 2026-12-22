@@ -32,9 +32,9 @@ from datapug.sql import (
     parse_sql,
     validate_function,
 )
+from datapug.extensions import get_dbt_extension
 from .catalog import index_metadata
 from .client import CredentialEcho, reject_credentials
-from .dbt_validation import DbtJinjaError, validate_dbt_sql
 from .omp_rpc import HostToolResult, HostToolSpec
 
 SCHEMA_PAGE_LIMIT = 262_144
@@ -654,10 +654,12 @@ class HostToolBroker:
                 return {"valid": False, "error": str(exc), "scope": "lexical/template-only"}
             return {"valid": True, "scope": "lexical/template-only", "prepared": False}
         if args.get("dbt_file") or ("{{" in sql or "{%" in sql):
-            try:
-                validate_dbt_sql(sql, self.source.dialect, dbt_file=bool(args.get("dbt_file", True)))
-            except DbtJinjaError as exc:
-                return {"valid": False, "error": str(exc), "scope": "dbt-jinja-offline"}
+            dbt_ext = get_dbt_extension()
+            if dbt_ext is None:
+                return {"valid": False, "error": "dbt Jinja validation requires the datapug-dbt extension.", "scope": "dbt-jinja-offline"}
+            error = dbt_ext.validate_dbt_sql_error(sql, self.source.dialect, dbt_file=bool(args.get("dbt_file", True)))
+            if error is not None:
+                return {"valid": False, "error": error, "scope": "dbt-jinja-offline"}
             return {"valid": True, "scope": "dbt-jinja-offline", "prepared": False}
         doc = parse_sql(sql, self._current_functions(), dialect=self.source.dialect)
         if doc.errors:

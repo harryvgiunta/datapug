@@ -6,8 +6,8 @@ from types import SimpleNamespace
 import pytest
 import yaml
 
-from datapug.dbt import DbtError
-from datapug.dbt_profiles import (
+from datapug_dbt.dbt import DbtError
+from datapug_dbt.dbt_profiles import (
     DbtTargetSettings, diagnose_postgres_route, postgres_connection, postgres_password, postgres_password_hint,
     postgres_profile_output, postgres_route, route_fingerprint, verify_postgres_route,
 )
@@ -126,7 +126,7 @@ def test_tui_dbt_screen_check_setup_diagnostics_and_run_debug_button(tmp_path, m
     import asyncio
     from textual.widgets import Button, Input, Static
     from datapug.tui.app import DataPugApp
-    from datapug.tui.dbt import DBTScreen, DbtRunScreen
+    from datapug_dbt.tui.dbt import DBTScreen, DbtRunScreen
     from datapug.tui.session import Session
 
     root = tmp_path / "proj"
@@ -215,7 +215,7 @@ def test_empty_env_var_refuses_instead_of_falling_back_to_default(tmp_path):
 
 
 def test_windows_env_casing_matches_plain_dict_and_os_environ_and_route_fingerprint(tmp_path, monkeypatch):
-    import datapug.dbt_profiles as dbt_profiles
+    import datapug_dbt.dbt_profiles as dbt_profiles
 
     output = {
         "type": "postgres",
@@ -334,7 +334,7 @@ def test_password_env_default_is_private_and_present_empty_does_not_fall_back(tm
 
 def test_windows_password_lookup_is_lazy_even_for_unmarked_shared_variables(tmp_path, monkeypatch):
     from collections.abc import Mapping
-    import datapug.dbt_profiles as profiles
+    import datapug_dbt.dbt_profiles as profiles
 
     class Guarded(Mapping):
         def __iter__(self):

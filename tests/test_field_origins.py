@@ -1,9 +1,9 @@
 """Token-level field inspection is a display proof, not a navigation or rename binding."""
 import pytest
 
-from datapug.dbt_analysis import analyze_file, analyze_native_sql
-from datapug.dbt_files import DbtFiles
-from datapug.dbt_index import DbtIndex
+from datapug_dbt.dbt_analysis import analyze_file, analyze_native_sql
+from datapug_dbt.dbt_files import DbtFiles
+from datapug_dbt.dbt_index import DbtIndex
 from datapug.sql import ColumnDef, SchemaContext, TableDef
 from tests.test_dbt_exchange import project, put
 

@@ -6,7 +6,7 @@ from textual.widgets import Button, OptionList, Static
 
 from datapug.keybindings import DEFAULT_COMPLETION_KEYS
 from datapug.tui.app import DataPugApp
-from datapug.tui.dbt import DbtDeleteFileScreen, DbtDeleteFolderScreen
+from datapug_dbt.tui.dbt import DbtDeleteFileScreen, DbtDeleteFolderScreen
 from datapug.tui.settings import binding_rows
 from tests.test_dbt_commands_tui import choose_project_item
 from tests.test_dbt_exchange import project, put, source

@@ -4,7 +4,7 @@ from uuid import uuid4
 import pytest
 
 from datapug.completion.engine import complete
-from datapug.dbt_analysis import analyze_native_sql
+from datapug_dbt.dbt_analysis import analyze_native_sql
 from datapug.engine import EngineError, transaction_open
 from datapug.schema_cache import capture_schema
 from datapug.sql import ColumnDef, PgVisibility, SchemaContext, TableDef, quote_identifier, relation_name

@@ -4,9 +4,9 @@ import asyncio
 import pytest
 from textual.widgets import Button, Input, OptionList, Select, Static
 
-from datapug.dbt_files import DbtFiles
-from datapug.dbt_move import apply_file_move, plan_file_move
-from datapug.dbt_run import DbtNodeResult, DbtRun, DbtRunResult, DbtRuntime
+from datapug_dbt.dbt_files import DbtFiles
+from datapug_dbt.dbt_move import apply_file_move, plan_file_move
+from datapug_dbt.dbt_run import DbtNodeResult, DbtRun, DbtRunResult, DbtRuntime
 from datapug.tui.app import DataPugApp
 from datapug.tui.session import Session
 from tests.test_dbt_exchange import project, put, source
@@ -260,7 +260,7 @@ async def test_move_picker_prunes_ignored_subtree_before_entry_limit(tmp_path, m
     async with app.run_test(size=(140, 48)) as pilot:
         tree = await open_home(app, pilot, root)
         await select(tree, pilot, ("file", visible))
-        monkeypatch.setattr("datapug.dbt_files._TREE_LIMIT", 8)
+        monkeypatch.setattr("datapug_dbt.dbt_files._TREE_LIMIT", 8)
         await select(tree, pilot, ("action", "dbt-move-model"))
         assert app.screen.query_one(Select).value == visible
 

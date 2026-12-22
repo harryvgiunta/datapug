@@ -13,13 +13,13 @@ import yaml
 from textual.widgets import Input, OptionList, Select, TabbedContent, Tree
 
 from tests.omp_test_support import broker_call
-from datapug.dbt_edits import DbtDraft
-from datapug.dbt_files import DbtFile, DbtFiles
+from datapug_dbt.dbt_edits import DbtDraft
+from datapug_dbt.dbt_files import DbtFile, DbtFiles
 from datapug.sql import relation_name
 from datapug.tui import app as app_module
 from datapug.tui.app import DataPugApp
-from datapug.tui.dbt import DbtRemoveProjectScreen
-from datapug.tui.dbt_setup import DbtSetupScreen
+from datapug_dbt.tui.dbt import DbtRemoveProjectScreen
+from datapug_dbt.tui.dbt_setup import DbtSetupScreen
 from datapug.tui.session import Session
 from datapug.tui.setup_guide import ExampleProject
 from tests.toolbar_support import choose_run_mode

@@ -2,8 +2,8 @@
 import pytest
 from textual.widgets import OptionList, Static
 
-from datapug.dbt_files import DbtFiles
-from datapug.project_tools import CheckedFile, ToolFinding, ToolReport
+from datapug_dbt.dbt_files import DbtFiles
+from datapug_dbt.project_tools import CheckedFile, ToolFinding, ToolReport
 from datapug.tui.app import DataPugApp
 from datapug.tui.problems import ProblemsPanel
 from datapug.tui.session import Session

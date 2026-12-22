@@ -6,7 +6,7 @@ from threading import Event
 import pytest
 from textual.widgets import Static
 
-from datapug.dbt_run import dbt_artifact_current, dbt_artifact_revision
+from datapug_dbt.dbt_run import dbt_artifact_current, dbt_artifact_revision
 from datapug.tui.app import DataPugApp, _CompiledDbt
 from datapug.tui.session import Session
 from tests.test_dbt_investigation import MODEL, report

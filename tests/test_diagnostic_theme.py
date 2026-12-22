@@ -5,7 +5,7 @@ from textual.app import App, ComposeResult
 from textual.widgets import OptionList
 from textual.widgets.text_area import Selection
 
-from datapug.dbt_analysis import Diagnostic
+from datapug_dbt.dbt_analysis import Diagnostic
 from datapug.themes import CUSTOM_THEMES, DATAPUG_DARK
 from datapug.tui.app import DataPugApp
 from datapug.tui.query_editor import QueryTextArea

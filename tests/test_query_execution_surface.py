@@ -11,11 +11,11 @@ from threading import Event
 import pytest
 from textual.widgets import Button, Static
 
-from datapug import dbt_run
-from datapug.dbt_files import DbtFiles
-from datapug.dbt_run import prepare_dbt_query_preview, prepare_dbt_run
+from datapug_dbt import dbt_run
+from datapug_dbt.dbt_files import DbtFiles
+from datapug_dbt.dbt_run import prepare_dbt_query_preview, prepare_dbt_run
 from datapug.tui.app import DataPugApp
-from datapug.tui.dbt import DbtRunScreen
+from datapug_dbt.tui.dbt import DbtRunScreen
 from datapug.tui.results import ResultsTable
 from datapug.tui.session import Session
 from tests.test_execution_destinations import settle, sqlite_project

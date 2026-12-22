@@ -23,22 +23,9 @@ from textual.message import Message
 from textual.screen import ModalScreen
 from textual.widgets import Button, Checkbox, DataTable, Input, Select, Static, TabbedContent, TabPane
 
-from datapug.dbt import DbtError
-from datapug.dbt_files import DbtFiles, file_revision
-from datapug.dbt_index import DbtIndex
-from datapug.dbt_profiles import DbtTarget, DbtTargetSettings
-from datapug.dbt_run import prepare_dbt_run
-from datapug.dbt_selector import DbtBuildPlan, SelectorScope, generate_dbt_build_plan
 from datapug.diff_state import DiffMode, DiffStateManager, file_diff_to_inline_changes
-from datapug.lineage_diff import (
-    ColumnDiff,
-    LineageImpactReport,
-    NodeDiffStatus,
-    NodeImpact,
-    ReviewSelection,
-    _load_manifest_json,
-    analyze_lineage_diff,
-)
+from datapug.extensions import get_dbt_extension
+from datapug.fs import ProjectError as DbtError, file_revision, open_project_files
 from datapug.shadow_git import (
     AITurnRecord,
     DiffHunk,
@@ -50,13 +37,23 @@ from datapug.shadow_git import (
     ShadowGitError,
     initialize_git_repository,
 )
-from datapug.yaml_review import EntryKey
 
-from .dbt import DbtDialog
+from .dialogs import FloatingHeader, ModalDialog as DbtDialog
 from .review_controls import ReviewButton
 
 if TYPE_CHECKING:
     from .app import DataPugApp
+
+ColumnDiff = Any
+DbtBuildPlan = Any
+DbtIndex = Any
+DbtTarget = Any
+DbtTargetSettings = Any
+EntryKey = Any
+LineageImpactReport = Any
+NodeImpact = Any
+ReviewSelection = Any
+SelectorScope = Any
 
 
 def render_file_diff_text(
@@ -689,18 +686,24 @@ class DbtBuildSelectorScreen(ModalScreen[DbtBuildPlan | None]):
         index: DbtIndex | None = None,
         default_state_path: str = "",
         can_run: bool = True,
-        scope: SelectorScope = SelectorScope.DOWNSTREAM,
+        scope: Any = None,
         preview_reason: str = "",
         target: DbtTarget | None = None,
         target_settings: DbtTargetSettings | None = None,
     ) -> None:
         super().__init__()
+        dbt_ext = get_dbt_extension()
+        if dbt_ext is None:
+            raise DbtError("dbt build selector requires the datapug-dbt extension.")
+        sel_mod = dbt_ext.dbt_selector_module()
+        lin_mod = dbt_ext.lineage_diff_module()
+        self._sel_mod = sel_mod
         self._state = state
         self._report = report
         self._index = index
         self._target = target
         self._target_settings = target_settings
-        self._scope = scope
+        self._scope = sel_mod.SelectorScope.DOWNSTREAM if scope is None else scope
         self._preview_reason = preview_reason
         self._defer = False
         self._state_path = default_state_path
@@ -708,7 +711,7 @@ class DbtBuildSelectorScreen(ModalScreen[DbtBuildPlan | None]):
         proj_file = state.workspace / "dbt_project.yml"
         proj_text = proj_file.read_text(encoding="utf-8", errors="replace") if proj_file.is_file() else None
         self._manifest = (
-            _load_manifest_json(
+            lin_mod._load_manifest_json(
                 state.workspace,
                 proj_text,
                 target=target,
@@ -716,7 +719,7 @@ class DbtBuildSelectorScreen(ModalScreen[DbtBuildPlan | None]):
             )
             or {}
         )
-        self.plan: DbtBuildPlan = generate_dbt_build_plan(
+        self.plan: DbtBuildPlan = sel_mod.generate_dbt_build_plan(
             state, report=report, index=index, scope=self._scope, defer=self._defer, state_path=self._state_path,
             manifest=self._manifest, target=target, target_settings=target_settings,
         )
@@ -748,7 +751,8 @@ class DbtBuildSelectorScreen(ModalScreen[DbtBuildPlan | None]):
         self._refresh_plan()
 
     def _refresh_plan(self) -> None:
-        self.plan = generate_dbt_build_plan(
+        SelectorScope = self._sel_mod.SelectorScope
+        self.plan = self._sel_mod.generate_dbt_build_plan(
             self._state,
             report=self._report,
             index=self._index,
@@ -786,17 +790,17 @@ class DbtBuildSelectorScreen(ModalScreen[DbtBuildPlan | None]):
 
     @on(Button.Pressed, "#scope-changed")
     def _set_changed(self) -> None:
-        self._scope = SelectorScope.CHANGED_ONLY
+        self._scope = self._sel_mod.SelectorScope.CHANGED_ONLY
         self._refresh_plan()
 
     @on(Button.Pressed, "#scope-downstream")
     def _set_downstream(self) -> None:
-        self._scope = SelectorScope.DOWNSTREAM
+        self._scope = self._sel_mod.SelectorScope.DOWNSTREAM
         self._refresh_plan()
 
     @on(Button.Pressed, "#scope-both")
     def _set_both(self) -> None:
-        self._scope = SelectorScope.BOTH
+        self._scope = self._sel_mod.SelectorScope.BOTH
         self._refresh_plan()
 
     @on(Checkbox.Changed, "#selector-defer")
@@ -1085,8 +1089,6 @@ class LineageDiffPopup(Vertical, can_focus=True):
         self.display = False
 
     def compose(self) -> ComposeResult:
-        from .lineage_workspace import FloatingHeader
-
         with FloatingHeader("#lineage-diff-popup", id="lineage-diff-header", classes="lineage-floating-header"):
             yield Static("", id="lineage-diff-title", classes="lineage-floating-title", markup=False)
             yield Static("", id="lineage-diff-mode", classes="lineage-floating-badge", markup=False)
@@ -1121,7 +1123,7 @@ class LineageDiffPopup(Vertical, can_focus=True):
             if impact
             else f"Impact Overview · {report.summary_text()}"
         )
-        if impact and impact.status == NodeDiffStatus.UNCHANGED and impact.file_diff:
+        if impact and getattr(impact.status, "value", impact.status) == "unchanged" and impact.file_diff:
             title_text = f"File diff · {impact.path}"
         self.query_one("#lineage-diff-title", Static).update(title_text)
         mode_text = ("ON DISK · AI REVIEW · Before AI → working tree" if report.mode == DiffMode.AI_REVIEW
@@ -1215,7 +1217,7 @@ class LineageDiffPopup(Vertical, can_focus=True):
                 callers = ", ".join(mc.caller_names) if mc.caller_names else "callers unresolved (full build advised)"
                 lines.append(f"  • {', '.join(mc.macro_names)} ({mc.path}) → {callers}")
             lines.append("")
-        downstream = [n for n in report.node_impacts.values() if n.status == NodeDiffStatus.DOWNSTREAM_IMPACTED]
+        downstream = [n for n in report.node_impacts.values() if getattr(n.status, "value", n.status) == "downstream_impacted"]
         if downstream:
             lines.append(f"Downstream Impacted Nodes ({len(downstream)}):")
             for dn in sorted(downstream, key=lambda item: item.name):
@@ -1949,8 +1951,11 @@ class DiffController:
                 target_settings = ide.session.dbt_target_settings(home)
 
                 def compute(manager: DiffStateManager) -> LineageImpactReport | None:
+                    dbt_ext = get_dbt_extension()
+                    if dbt_ext is None:
+                        return None
                     manager.refresh(drafts=drafts)
-                    report = analyze_lineage_diff(
+                    report = dbt_ext.lineage_diff_module().analyze_lineage_diff(
                         manager,
                         index=index,
                         graph=graph,
@@ -2008,7 +2013,9 @@ class DiffController:
                     continue
             # TextArea can normalize CRLF at load time when disk matches authored bytes.
             if not draft.edited_preview:
-                disk = DbtFiles(home).read(path, missing=True)
+                proj = open_project_files(home, require_project=True)
+                assert proj is not None
+                disk = proj.read(path, missing=True)
                 if disk.revision and disk.text.replace("\r\n", "\n") == draft.authored.replace("\r\n", "\n"):
                     continue
             raise DbtError(f"{path} has an unsaved draft. Resolve it before reverting. Nothing was reverted.")
@@ -2037,7 +2044,8 @@ class DiffController:
         if not paths:
             return
         ide = self.ide
-        project = DbtFiles(home)
+        project = open_project_files(home, require_project=True)
+        assert project is not None
         target_set = set(paths)
         pages = list(ide.session.workspace["pages"])
         updated_pages = False
@@ -2065,7 +2073,7 @@ class DiffController:
         """Stage kept AI-edited paths in Git immediately without leaving AI Review blocked."""
         if not paths:
             return ""
-        from datapug.dbt_git import git_stage_path, git_status
+        from datapug.git import git_stage_path, git_status
 
         try:
             status = git_status(home)
@@ -2265,10 +2273,14 @@ class DiffController:
         graph = self.ide.lineage.graph
         index = graph.index if graph is not None else self.ide.dbt_authoring._index
         target_settings = self.ide.session.dbt_target_settings(home)
+        dbt_ext = get_dbt_extension()
+        if dbt_ext is None:
+            self.impact_report = None
+            return None
         try:
             if refresh_diffs or (mgr.mode == DiffMode.GIT_DIFF and drafts):
                 mgr.refresh(drafts=drafts)
-            report = analyze_lineage_diff(
+            report = dbt_ext.lineage_diff_module().analyze_lineage_diff(
                 mgr,
                 index=index,
                 graph=graph,
@@ -2527,6 +2539,12 @@ class DiffController:
         )
 
     def open_dbt_build_selector(self, *, review: ReviewSelection | None = None) -> None:
+        dbt_ext = get_dbt_extension()
+        if dbt_ext is None:
+            self.ide._set_status("dbt build selection requires the datapug-dbt extension.")
+            return
+        sel_mod = dbt_ext.dbt_selector_module()
+        lin_mod = dbt_ext.lineage_diff_module()
         lineage = self.ide.lineage
         if lineage.visible and not lineage.project_action_allowed():
             return
@@ -2542,7 +2560,7 @@ class DiffController:
         try:
             if review is None:
                 mgr.refresh(drafts=drafts)
-            report = analyze_lineage_diff(
+            report = lin_mod.analyze_lineage_diff(
                 mgr,
                 index=index,
                 graph=graph,
@@ -2572,7 +2590,7 @@ class DiffController:
             settings = self.ide.session.dbt_target_settings(home)
             runtime = self.ide.session.dbt_runtime_path
             self.ide._launch_dbt(
-                lambda values: prepare_dbt_run(
+                lambda values: dbt_ext.prepare_dbt_run(
                     home, "", "", settings, "build",
                     select=plan.select_arg,
                     defer=plan.defer,
@@ -2589,7 +2607,7 @@ class DiffController:
                 report,
                 index=index,
                 can_run=self.ide.session.dbt_enabled,
-                scope=SelectorScope.CHANGED_ONLY if review else SelectorScope.DOWNSTREAM,
+                scope=sel_mod.SelectorScope.CHANGED_ONLY if review else sel_mod.SelectorScope.DOWNSTREAM,
                 preview_reason=preview_reason,
                 target_settings=target_settings,
             ),

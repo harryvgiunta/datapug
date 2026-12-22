@@ -7,8 +7,8 @@ from typing import Any
 
 from datapug import credentials
 from datapug.credentials import CredentialError
-from datapug.dbt_files import file_revision
-from datapug.dbt_run_status import RunFailureItem, RunFixRequest
+from datapug_dbt.dbt_files import file_revision
+from datapug_dbt.dbt_run_status import RunFailureItem, RunFixRequest
 from datapug.diff_state import DiffMode
 from datapug.tui.app import DataPugApp
 from datapug.tui.session import Session

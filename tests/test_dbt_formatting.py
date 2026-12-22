@@ -6,7 +6,7 @@ from dataclasses import replace
 import pytest
 
 from datapug.formatting import DEFAULT_FORMATTING
-from datapug.tui.dbt_layout import DbtFormatError, dbt_layout_edits
+from datapug_dbt.tui.dbt_layout import DbtFormatError, dbt_layout_edits
 from datapug.tui.sql_layout import format_sql
 
 

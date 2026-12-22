@@ -11,8 +11,8 @@ from datapug.engine import close_source
 from datapug.storage import SettingsStore
 from datapug.tui.add_source import AddSourceModal
 from datapug.tui.app import DataPugApp
-from datapug.tui.dbt import DBTScreen
-from datapug.tui.dbt_setup import DbtSetupScreen, OpenDbtProject
+from datapug_dbt.tui.dbt import DBTScreen
+from datapug_dbt.tui.dbt_setup import DbtSetupScreen, OpenDbtProject
 from datapug.tui.session import Session
 from datapug.tui.settings import AIProviderScreen, DefaultRowsScreen, SettingsScreen
 from datapug.tui.setup_guide import ExampleProject, SetupGuide

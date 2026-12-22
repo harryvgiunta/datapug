@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 from bisect import bisect_right
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Literal
 
 from psycopg.pq import TransactionStatus
 from textual import events, on
@@ -16,7 +16,6 @@ from textual.widgets import Button, OptionList, Static
 from textual.widgets._select import SelectOverlay
 from textual.widgets.option_list import Option
 
-from datapug.dbt_run import MODEL_RUN_SCOPES, DbtModelCommand
 from datapug.keybindings import key_label
 from datapug.sql import SqlError, lex_sql, statement_spans
 
@@ -25,6 +24,17 @@ from .query_activity import QueryRunButton
 if TYPE_CHECKING:
     from .app import DataPugApp
 
+DbtModelCommand = Literal[
+    "run", "build", "test", "seed", "snapshot", "source-freshness", "run-operation",
+    "run-with-deps", "run-with-descendants", "run-with-both",
+]
+MODEL_RUN_SCOPES: dict[str, str] = {
+    "run": "Run model",
+    "run-with-deps": "Model + predecessors (ancestors)",
+    "run-with-descendants": "Model + successors (descendants)",
+    "run-with-both": "Model + predecessors & successors",
+}
+
 
 DBT_TARGET_BINDING = Binding("alt+e", "dbt_target", "Switch dbt target", show=False, id="app_dbt_target")
 _PG_TRANSACTION = {
@@ -32,10 +42,10 @@ _PG_TRANSACTION = {
     TransactionStatus.INERROR: "TX FAILED", TransactionStatus.ACTIVE: "TX active",
     TransactionStatus.UNKNOWN: "TX unknown",
 }
-MODEL_COMMANDS: dict[DbtModelCommand, str] = {
+MODEL_COMMANDS: dict[str, str] = {
     **MODEL_RUN_SCOPES, "build": "Build model and tests", "test": "Test model",
 }
-MODEL_MODES: dict[str, DbtModelCommand] = {f"dbt-{command}": command for command in MODEL_COMMANDS}
+MODEL_MODES: dict[str, str] = {f"dbt-{command}": command for command in MODEL_COMMANDS}
 PROJECT_MODES = ("dbt-seed", "dbt-snapshot", "dbt-source-freshness", "dbt-run-operation",
                  "dbt-compile-project", "dbt-debug")
 

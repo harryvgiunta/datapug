@@ -3,10 +3,10 @@ import json
 
 import pytest
 
-from datapug._dbt_doc_discovery import discover_sources
-from datapug.dbt_files import DbtFiles
-from datapug.dbt_index import DbtIndex
-from datapug.dbt_profiles import DbtTarget
+from datapug_dbt._dbt_doc_discovery import discover_sources
+from datapug_dbt.dbt_files import DbtFiles
+from datapug_dbt.dbt_index import DbtIndex
+from datapug_dbt.dbt_profiles import DbtTarget
 from datapug.sql import PgVisibility, SchemaContext, TableDef
 from tests.test_dbt_exchange import project, put
 

@@ -12,7 +12,7 @@ from typing import Any
 
 from datapug.ai.client import AIConfig
 from datapug.ai.host_tools import HostToolBroker
-from datapug.dbt_run import find_dbt_runtime
+from datapug_dbt.dbt_run import find_dbt_runtime
 from datapug.tui.session import Session
 
 DEFAULT_TEST_AI = AIConfig("https://provider.invalid/v1", "test-model", "test-secret-key")

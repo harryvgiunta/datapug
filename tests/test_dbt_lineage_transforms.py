@@ -1,9 +1,9 @@
 """Transformations annotate value edges without changing rename authority."""
 import pytest
 
-from datapug.dbt_analysis import analyze_file, documentation_projection
-from datapug.dbt_files import DbtFiles
-from datapug.dbt_index import DbtIndex
+from datapug_dbt.dbt_analysis import analyze_file, documentation_projection
+from datapug_dbt.dbt_files import DbtFiles
+from datapug_dbt.dbt_index import DbtIndex
 from datapug.sql import SchemaContext
 from tests.test_dbt_exchange import project, put
 

@@ -13,16 +13,16 @@ import pytest
 import yaml
 from textual.widgets import Button, DataTable, Input, OptionList, Static
 
-from datapug import dbt_run as dbt
-from datapug.dbt import DbtError
-from datapug.dbt_files import DbtFiles
-from datapug.dbt_investigation import Capture, Sample, guarded_query, read_sample, review_summary, verify_inputs, verify_target
-from datapug.dbt_profiles import DbtTargetSettings, postgres_route
-from datapug.dbt_setup import _profile
+from datapug_dbt import dbt_run as dbt
+from datapug_dbt.dbt import DbtError
+from datapug_dbt.dbt_files import DbtFiles
+from datapug_dbt.dbt_investigation import Capture, Sample, guarded_query, read_sample, review_summary, verify_inputs, verify_target
+from datapug_dbt.dbt_profiles import DbtTargetSettings, postgres_route
+from datapug_dbt.dbt_setup import _profile
 from datapug.engine import DataSource, execute_sql
 from datapug.sql import relation_name
 from datapug.tui.app import DataPugApp
-from datapug.tui.dbt_investigation import InvestigationScreen
+from datapug_dbt.tui.dbt_investigation import InvestigationScreen
 from datapug.tui.session import Session
 from tests.test_dbt_run import _CURRENT, _MANIFEST_SCHEMA, _RESULTS_SCHEMA, _event
 from tests.test_native_engine import postgres_source
@@ -225,8 +225,8 @@ async def open_report(pilot, app, run, result):
 
 
 def test_open_stage_requires_exact_source_not_a_name_in_compiled_output(tmp_path):
-    from datapug.dbt_files import file_revision
-    from datapug.tui.dbt_investigation import CapturedEvidence, ModelVisit
+    from datapug_dbt.dbt_files import file_revision
+    from datapug_dbt.tui.dbt_investigation import CapturedEvidence, ModelVisit
 
     _, _, evidence, _ = report(tmp_path)
     sql = "-- base is also mentioned here\nwith\n  base as (select 1 as id)\nselect * from base"

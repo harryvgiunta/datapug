@@ -8,12 +8,12 @@ import yaml
 from textual.widgets import Checkbox, Input, OptionList, Select, Static, TabbedContent
 
 from datapug.ai import client
-from datapug.dbt import DbtError
-from datapug.dbt_setup import plan_scaffold, write_scaffold
+from datapug_dbt.dbt import DbtError
+from datapug_dbt.dbt_setup import plan_scaffold, write_scaffold
 from datapug.engine import close_source
 from datapug.tui.add_source import AddSourceModal
 from datapug.tui.app import DataPugApp
-from datapug.tui.dbt_setup import DbtSetupScreen
+from datapug_dbt.tui.dbt_setup import DbtSetupScreen
 from datapug.tui.session import Session
 from datapug.tui.settings import AIProviderScreen
 from tests.d1_support import ACCOUNT_ID, API_TOKEN, DATABASE_ID, DATABASE_NAME

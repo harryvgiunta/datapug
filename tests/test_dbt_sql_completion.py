@@ -5,11 +5,11 @@ import asyncio
 
 import pytest
 
-from datapug.dbt_files import DbtFiles
-from datapug.dbt_index import DbtIndex
+from datapug_dbt.dbt_files import DbtFiles
+from datapug_dbt.dbt_index import DbtIndex
 from datapug.sql import ColumnDef, ForeignKey, SchemaContext, TableDef
 from datapug.tui.app import DataPugApp
-from datapug.tui.dbt_completion import complete_dbt_sql
+from datapug_dbt.tui.dbt_completion import complete_dbt_sql
 from tests.test_dbt_analysis import feedback_ready
 from tests.test_dbt_exchange import manifest, node, project, put
 from tests.test_dbt_workspace import open_home, workspace
@@ -429,7 +429,7 @@ def test_relation_menu_uses_resolvable_qualified_versioned_calls(tmp_path):
 
 
 def test_literal_names_round_trip_through_the_index(tmp_path):
-    from datapug.dbt_index import template_calls
+    from datapug_dbt.dbt_index import template_calls
 
     root = project(tmp_path)
     put(root, 'models/sources.yml', '''sources:

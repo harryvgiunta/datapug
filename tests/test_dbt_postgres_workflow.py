@@ -19,9 +19,9 @@ from textual.widgets.text_area import Selection
 
 from datapug.engine import add_postgres_source, close_source
 from datapug.tui.app import DataPugApp
-from datapug.tui.dbt import DbtRunOptionsForm
-from datapug.tui.dbt_investigation import InvestigationScreen
-from datapug.tui.dbt_setup import DbtSetupScreen
+from datapug_dbt.tui.dbt import DbtRunOptionsForm
+from datapug_dbt.tui.dbt_investigation import InvestigationScreen
+from datapug_dbt.tui.dbt_setup import DbtSetupScreen
 from datapug.tui.session import Session
 from datapug.tui.settings import AIProviderScreen
 from tests.test_dbt_analysis import feedback_ready

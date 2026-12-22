@@ -1,0 +1,61 @@
+/* Official datapug-dbt extension stylesheet (loaded via DataPugExtension.css_paths). */
+
+LineageActions { background: transparent; }
+LineageAIPromptScreen { background: $background 55%; }
+DbtBuildSelectorScreen { background: $background 60%; }
+
+DbtExplorer { height: 1fr; }
+.dbt-explorer-actions { height: 1; }
+.dbt-explorer-actions Button { min-width: 0; margin-right: 1; }
+#dbt-tree { height: 1fr; background: $surface; }
+#dbt-explorer-status { max-height: 4; height: auto; color: $text-muted; }
+#dbt-panels, #dbt-panels ContentSwitcher, #dbt-panels TabPane, DbtLineage, DbtProblems { height: 1fr; padding: 0; }
+#dbt-problems-list { height: 1fr; background: $surface; }
+.dbt-panel-status { max-height: 4; height: auto; color: $text-muted; }
+
+#lineage-canvas { layer: default; }
+LineageCodePopup, LineageDiffPopup {
+    layer: overlay;
+    position: absolute;
+    display: none;
+    border: round $accent;
+    background: $surface;
+}
+#lineage-diff-mode { max-width: 30%; text-wrap: nowrap; text-overflow: ellipsis; }
+#lineage-diff-tabs {
+    height: 1fr;
+}
+#lineage-diff-columns-table {
+    height: 1fr;
+}
+#lineage-diff-columns-empty {
+    padding: 1;
+    color: $text-muted;
+}
+#lineage-diff-impact-scroll {
+    height: 1fr;
+    padding: 0 1;
+}
+#lineage-show-code {
+    height: 1fr;
+    border: none;
+    background: $surface;
+}
+#dbt-compiled-pane {
+    display: none;
+    height: 1fr;
+    width: 1fr;
+    min-width: 0;
+    border-left: solid $primary;
+}
+#dbt-compiled-status { height: 1; padding: 0 1; text-wrap: nowrap; text-overflow: ellipsis; }
+#dbt-compiled-sql { height: 1fr; border: none; }
+#dbt-compiled-actions { height: 1; scrollbar-size-horizontal: 0; }
+#dbt-compiled-actions Button { min-width: 0; height: 1; padding: 0; line-pad: initial; margin-right: 1; }
+#dbt-preview-model { width: 13; }
+#dbt-preview-cte { width: 11; }
+#dbt-close-compiled { dock: right; width: 5; }
+
+#assistant-slot > #runs-panel { display: none; }
+#runs-history > SelectCurrent { height: 1; border: none !important; padding: 0 1; }
+#runs-history > SelectCurrent #label { text-wrap: nowrap; text-overflow: ellipsis; }

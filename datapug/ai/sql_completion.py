@@ -201,9 +201,11 @@ async def complete_sql(config: AIConfig, request: CompletionRequest, *,
     packet = _request_data(request)
     guide = _GUIDE + "\n" + SQL_ALIAS_GUIDANCE
     if request.dbt_enabled:
-        from .dbt_validation import JINJA_GUIDANCE
+        from datapug.extensions import get_dbt_extension
 
-        guide += "\nFor a dbt edit only: " + JINJA_GUIDANCE
+        dbt_ext = get_dbt_extension()
+        if dbt_ext is not None and (jinja_note := dbt_ext.jinja_guidance()):
+            guide += "\nFor a dbt edit only: " + jinja_note
         if request.repo_style_note:
             guide += "\n" + request.repo_style_note
     messages = [{"role": "system", "content": guide},
@@ -222,11 +224,12 @@ async def complete_sql(config: AIConfig, request: CompletionRequest, *,
     for item in suggestions:
         reject_credentials((item.insert, item.detail), secrets)
         if request.dbt_enabled:
-            from .dbt_validation import DbtJinjaError, validate_dbt_sql
+            from datapug.extensions import get_dbt_extension
 
+            dbt_ext = get_dbt_extension()
             sql = request.document[:request.start] + item.insert + request.document[request.end:]
-            try:
-                validate_dbt_sql(sql, request.dialect, dbt_file=request.dbt_file)
-            except DbtJinjaError as exc:
-                raise InvalidDbtCompletion(str(exc)) from None
+            if dbt_ext is not None:
+                error = dbt_ext.validate_dbt_sql_error(sql, request.dialect, dbt_file=request.dbt_file)
+                if error is not None:
+                    raise InvalidDbtCompletion(error) from None
     return suggestions

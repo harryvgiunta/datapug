@@ -4,16 +4,22 @@
 
 DataPug is a keyboard-first terminal workspace for dbt and native SQL. [Connect a data source](docs/install.md#connect-a-source) or [open an existing dbt project](docs/dbt-projects.md#open-an-existing-project).
 
-## Open a project
+## Install
 
-Install [uv](https://docs.astral.sh/uv/), then run these commands from your dbt project directory:
+Install [uv](https://docs.astral.sh/uv/), then choose either the lightweight core SQL IDE or add the official **`datapug-dbt`** extension:
 
 ```sh
+# Lightweight core SQL IDE (PostgreSQL, Cloudflare D1, Parquet, Git, AI — no dbt bundle)
 uv tool install --python 3.13 git+https://github.com/harryvgiunta/datapug.git
-datapug .
+
+# Core IDE + official datapug-dbt extension (Explorer, Jinja, Runs, Lineage, YAML sheet, dbt AI skills)
+uv tool install --python 3.13 git+https://github.com/harryvgiunta/datapug.git \
+  --with "git+https://github.com/harryvgiunta/datapug.git#subdirectory=packages/datapug-dbt"
 ```
 
-To start without a project, run `datapug` without the dot. To start from a template, [create a Pagila dbt project](https://github.com/harryvgiunta/pagila-analytics/generate), clone your copy and run `datapug .` inside it.
+`datapug-dbt` uses your project's existing `dbt` or `uv run dbt` runtime by default. To also bundle `dbt-core` and `dbt-postgres`, install the `[postgres]` extra on `datapug-dbt`. Set `DATAPUG_DISABLE_EXTENSIONS=1` to launch core-only without uninstalling extensions.
+
+From a dbt project directory, run `datapug .` to open it. To start without a project, run `datapug` without the dot. To start from a template, [create a Pagila dbt project](https://github.com/harryvgiunta/pagila-analytics/generate), clone your copy and run `datapug .` inside it.
 
 DataPug checks for [updates](docs/install.md#upgrade-datapug) on startup. To install one now, close DataPug and run `datapug upgrade`. You can also enable automatic updates in **Settings → General**.
 

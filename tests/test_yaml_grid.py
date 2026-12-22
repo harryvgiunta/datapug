@@ -7,8 +7,8 @@ from textual.widgets import Input, OptionList, TextArea
 
 from datapug.tui.app import DataPugApp
 from datapug.tui.session import Session
-from datapug.tui.yaml_form import YamlForm
-from datapug.tui.yaml_sheet import YamlSheet
+from datapug_dbt.tui.yaml_form import YamlForm
+from datapug_dbt.tui.yaml_sheet import YamlSheet
 from tests.test_dbt_exchange import project, put
 from tests.test_dbt_workspace import open_home, select
 from tests.test_native_tui import async_test

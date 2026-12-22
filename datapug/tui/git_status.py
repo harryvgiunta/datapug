@@ -20,8 +20,8 @@ from textual.strip import Strip
 from textual.widgets import Button, Input, OptionList, Select, Static, Switch
 from textual.widgets.option_list import Option
 
-from datapug.dbt import DbtError
-from datapug.dbt_git import (
+from datapug.fs import ProjectError as DbtError
+from datapug.git import (
     GitBranch,
     GitChange,
     GitStatus,
@@ -46,7 +46,7 @@ from datapug.dbt_git import (
     pr_check_status,
     switch_git_branch,
 )
-from .dbt import DbtDialog, DbtDiffScreen
+from .dialogs import DiffDialog as DbtDiffScreen, ModalDialog as DbtDialog
 from .editing import DraftTextArea
 
 

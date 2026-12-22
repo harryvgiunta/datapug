@@ -10,8 +10,10 @@ from dataclasses import dataclass
 from enum import Enum
 from pathlib import Path
 from threading import RLock
+from typing import Any
 
-from datapug.dbt_git import InlineChanges
+from datapug.extensions import get_dbt_extension
+from datapug.git import InlineChanges
 from datapug.shadow_git import (
     AITurnRecord,
     DiffHunk,
@@ -24,7 +26,6 @@ from datapug.shadow_git import (
     _normalize_rel_path,
     build_text_file_diff,
 )
-from datapug.yaml_review import EntryKey, apply_entry
 
 
 class DiffMode(str, Enum):
@@ -637,7 +638,7 @@ class DiffStateManager:
                 overlay_error=overlay_error,
             )
 
-    def accept_file(self, path: str, *, reviewed: FileDiff | None = None, entry: EntryKey | None = None) -> DiffTransition:
+    def accept_file(self, path: str, *, reviewed: FileDiff | None = None, entry: Any = None) -> DiffTransition:
         with self._op_lock:
             with self._lock:
                 if self.mode != DiffMode.AI_REVIEW:
@@ -647,7 +648,10 @@ class DiffStateManager:
                 if (reviewed is None or reviewed.path != norm or self.file_diff(norm) != reviewed
                         or not norm.lower().endswith(('.yml', '.yaml'))):
                     raise ShadowGitError('The selected YAML review is no longer current.')
-                unlocked = self.shadow.accept_partial(reviewed, lambda old, new: apply_entry(old, new, entry))
+                ext = get_dbt_extension()
+                if ext is None:
+                    raise ShadowGitError('YAML entry review requires the datapug-dbt extension.')
+                unlocked = self.shadow.accept_partial(reviewed, lambda old, new: ext.apply_yaml_review_entry(old, new, entry))
             else:
                 unlocked = self.shadow.accept_file(norm)
             if unlocked:

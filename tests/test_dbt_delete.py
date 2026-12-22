@@ -5,12 +5,12 @@ import subprocess
 
 import pytest
 
-from datapug.dbt import DbtError
-from datapug.dbt_delete import (
+from datapug_dbt.dbt import DbtError
+from datapug_dbt.dbt_delete import (
     apply_folder_delete, apply_file_delete, can_delete_file_path, deletable_folders, deletable_files,
     plan_folder_delete, plan_file_delete,
 )
-from datapug.dbt_files import DbtFiles
+from datapug_dbt.dbt_files import DbtFiles
 from tests.test_dbt_exchange import project, put
 
 
@@ -185,7 +185,7 @@ def test_unrelated_tree_and_late_siblings_do_not_block_known_path(tmp_path, monk
     source = put(root, 'models/base.sql', 'select 1')
     for i in range(8):
         put(root, f'unrelated/note{i}.md', '# note')
-    monkeypatch.setattr('datapug.dbt_files._TREE_LIMIT', 5)
+    monkeypatch.setattr('datapug_dbt.dbt_files._TREE_LIMIT', 5)
     files = DbtFiles(root)
     assert deletable_files(files) == ('models/base.sql',)
     plan = plan_file_delete(files, 'models/base.sql')
@@ -398,7 +398,7 @@ def test_folder_review_not_transferable_to_another_project(tmp_path):
                                                ('models/dbt_project.yml', 'name: nested\n')])
 @pytest.mark.parametrize('late', [False, True])
 def test_folder_policy_changed_since_review_rolls_back_cleanly(tmp_path, monkeypatch, control, text, late):
-    import datapug.dbt_delete as delete_mod
+    import datapug_dbt.dbt_delete as delete_mod
 
     root = project(tmp_path)
     source = put(root, 'models/oops/a.sql', '\ufeffselect 1\r\n')
@@ -423,7 +423,7 @@ def test_folder_policy_changed_since_review_rolls_back_cleanly(tmp_path, monkeyp
 
 
 def test_folder_recreated_after_capture_is_never_overwritten_on_rollback(tmp_path, monkeypatch):
-    import datapug.dbt_delete as delete_mod
+    import datapug_dbt.dbt_delete as delete_mod
 
     root = project(tmp_path)
     put(root, 'models/oops/a.sql', 'original')
@@ -491,7 +491,7 @@ def test_folder_entry_limit_blocks_oversized_folder(tmp_path, monkeypatch):
     for i in range(4):
         put(root, f'models/big/m{i}.sql', 'select 1\n')
     put(root, 'models/small/ok.sql', 'select 1\n')
-    monkeypatch.setattr('datapug.dbt_delete._FOLDER_ENTRY_LIMIT', 3)
+    monkeypatch.setattr('datapug_dbt.dbt_delete._FOLDER_ENTRY_LIMIT', 3)
     files = DbtFiles(root)
     assert deletable_folders(files) == ('models/small',)
     with pytest.raises(DbtError, match='safety limit'):

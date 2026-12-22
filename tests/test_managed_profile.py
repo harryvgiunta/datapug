@@ -11,15 +11,15 @@ import pytest
 import yaml
 from textual.widgets import Button, Input, Select, Static
 
-from datapug.dbt import DbtError
-from datapug.dbt_files import DbtFiles
-from datapug.dbt_profiles import DbtTargetSettings, postgres_connection, postgres_password_hint
-from datapug.dbt_run import prepare_dbt_run
+from datapug_dbt.dbt import DbtError
+from datapug_dbt.dbt_files import DbtFiles
+from datapug_dbt.dbt_profiles import DbtTargetSettings, postgres_connection, postgres_password_hint
+from datapug_dbt.dbt_run import prepare_dbt_run
 from datapug.engine import DataSource
-from datapug.managed_profile import ManagedProfile, PostgresConnection
+from datapug_dbt.managed_profile import ManagedProfile, PostgresConnection
 from datapug.source_keys import profile_key
 from datapug.tui.app import DataPugApp
-from datapug.tui.dbt import DBTScreen, DbtRunScreen
+from datapug_dbt.tui.dbt import DBTScreen, DbtRunScreen
 from datapug.tui.session import Session
 
 
@@ -389,7 +389,7 @@ def test_saved_home_restores_shared_fields_but_never_inherits_target(tmp_path, p
 
 def test_settings_workspace_opens_profile_maker_for_postgres_only(tmp_path, parquet_source):
     from textual.widgets import OptionList
-    from datapug.tui.dbt import _ManagedProfileScreen
+    from datapug_dbt.tui.dbt import _ManagedProfileScreen
     from datapug.tui.settings import SettingsScreen
 
     home = project(tmp_path)

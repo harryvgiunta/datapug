@@ -5,10 +5,10 @@ from dataclasses import FrozenInstanceError, replace
 
 import pytest
 
-from datapug.dbt_analysis import ColumnDefinition, ColumnLineage, ColumnOrigin, DbtAnalysis, analyze_file
-from datapug.dbt_files import DbtFiles
-from datapug.dbt_index import DbtIndex
-from datapug.dbt_lineage import (
+from datapug_dbt.dbt_analysis import ColumnDefinition, ColumnLineage, ColumnOrigin, DbtAnalysis, analyze_file
+from datapug_dbt.dbt_files import DbtFiles
+from datapug_dbt.dbt_index import DbtIndex
+from datapug_dbt.dbt_lineage import (
     LineageGraph, compact_type, format_selector_expression, layer_badge, parse_selector,
     parse_selector_expression, selector_excludes_node, selector_with_exclusions,
     selector_without_exclusion, selector_without_exclusions,
@@ -359,12 +359,12 @@ def test_ambiguous_outputs_and_unknown_origin_keys_never_fabricate_edges(tmp_pat
 def test_limits_preserve_known_metadata_and_report_partial_graph(tmp_path, monkeypatch):
     index = diamond(tmp_path)
     results = analyzed(index)
-    monkeypatch.setattr('datapug.dbt_lineage._MAX_COLUMN_EDGES', 2)
+    monkeypatch.setattr('datapug_dbt.dbt_lineage._MAX_COLUMN_EDGES', 2)
     graph = LineageGraph(index, results)
     assert graph.limited and len(graph.column_edges) == 2
     assert {column.name for column in graph.nodes[key(index, 'joiner')].columns} == {'total'}
     assert LineageGraph(index, {}, limited=True).limited
-    monkeypatch.setattr('datapug.dbt_lineage._MAX_COLUMNS', 1)
+    monkeypatch.setattr('datapug_dbt.dbt_lineage._MAX_COLUMNS', 1)
     result = DbtAnalysis(columns=(ColumnLineage(ColumnDef('first', ''), ()),
                                   ColumnLineage(ColumnDef('second', ''), ())), complete=True)
     bounded = LineageGraph(index, {key(index, 'a'): result})
@@ -394,7 +394,7 @@ def test_column_limit_cannot_hide_duplicate_origin_names(tmp_path, monkeypatch):
         b: DbtAnalysis(columns=(ColumnLineage(ColumnDef('id', ''), (
             ColumnOrigin(a, 'a', 'id'),)),), complete=True),
     }
-    monkeypatch.setattr('datapug.dbt_lineage._MAX_COLUMNS', 1)
+    monkeypatch.setattr('datapug_dbt.dbt_lineage._MAX_COLUMNS', 1)
     graph = LineageGraph(index, results)
     assert graph.limited and not graph.column_edges
     assert graph.trace('b', 'id').columns == {(b, 'id')}

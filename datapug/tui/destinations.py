@@ -1,6 +1,8 @@
 """Explicit workspace connection choices and independent execution protections."""
 from __future__ import annotations
 
+from typing import Any
+
 from textual import on
 from textual.app import ComposeResult
 from textual.binding import Binding
@@ -10,7 +12,7 @@ from textual.screen import ModalScreen
 from textual.widgets import Button, Checkbox, OptionList, Select, Static
 from textual.widgets.option_list import Option
 
-from datapug.dbt_profiles import DbtTarget
+DbtTarget = Any
 
 
 class DestinationScreen(ModalScreen):

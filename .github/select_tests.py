@@ -29,7 +29,16 @@ RULES = {
     'datapug/dbt_run_status.py': ('dbt_run_ai_fix', 'model_badges_and_baseline'),
     'datapug/dbt_artifact_checks.py': ('dbt_unit_creation', 'problem_ai_fix'),
     'datapug/tui/ai.py': ('ai_tabs', 'assistant_gesture_matrix', 'omp_acceptance_tui'),
-    'datapug/*dbt*': ('dbt_workspace',),
+    'packages/datapug-dbt/datapug_dbt/*': ('dbt_workspace',),
+    'packages/datapug-dbt/datapug_dbt/tui/*': ('dbt_workspace',),
+    'packages/datapug-dbt/datapug_dbt/ai/*': ('omp_runtime', 'dbt_ai_documentation'),
+    'datapug/extensions.py': ('extension_boundary', 'native_tui'),
+    'datapug/fs.py': ('extension_boundary', 'git_status', 'dbt_file_publication'),
+    'datapug/git.py': ('git_status', 'git_status_tui'),
+    'datapug/sql_analysis.py': ('dbt_analysis', 'live_diagnostic_tui'),
+    'datapug/sql_lint.py': ('dbt_analysis',),
+    'datapug/tui/sql_authoring.py': ('live_diagnostic_tui', 'alias_navigation_tui'),
+    'datapug/tui/dialogs.py': ('native_tui', 'git_status_tui'),
     'datapug/dbt_run.py': ('dbt_run', 'dbt_preview', 'dbt_commands_tui'),
     'datapug/dbt_profiles.py': ('dbt_profiles', 'tui_dbt_targets'),
     'datapug/managed_profile.py': ('managed_profile',),
@@ -95,7 +104,7 @@ def select(changes):
     suites = set()
     for path in changes:
         file = Path(path)
-        if path.startswith('tests/') and file.name.startswith('test_') and file.suffix == '.py':
+        if path.startswith(('tests/', 'packages/datapug-dbt/tests/')) and file.name.startswith('test_') and file.suffix == '.py':
             if file.is_file():
                 suites.add(path)
             continue
@@ -105,10 +114,14 @@ def select(changes):
                 names.add(file.stem)
             if not names:
                 names.add('native_tui' if path.startswith('datapug/tui/') else 'native_session')
-        if path in {'tests/conftest.py', 'uv.lock', 'pyproject.toml', '.github/workflows/ci.yml',
-                    '.github/workflows/dev.yml', '.github/select_tests.py'}:
-            names.update(('cli_exit', 'native_sql'))
-        suites.update(f'tests/test_{name}.py' for name in names)
+        elif path.startswith('packages/datapug-dbt/datapug_dbt/'):
+            if Path(f'tests/test_{file.stem}.py').is_file():
+                names.add(file.stem)
+            suites.add('packages/datapug-dbt/tests/test_dbt_extension.py')
+        if path in {'tests/conftest.py', 'uv.lock', 'pyproject.toml', 'packages/datapug-dbt/pyproject.toml',
+                    '.github/workflows/ci.yml', '.github/workflows/dev.yml', '.github/select_tests.py'}:
+            names.update(('cli_exit', 'native_sql', 'extension_boundary'))
+        suites.update(f'tests/test_{name}.py' for name in names if Path(f'tests/test_{name}.py').is_file())
     return sorted(suites)
 
 

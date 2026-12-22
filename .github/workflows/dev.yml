@@ -16,7 +16,7 @@ jobs:
         with:
           version: '0.11.13'
       - name: Check package types with Pyright
-        run: uv run --locked pyright datapug
+        run: uv run --locked pyright datapug packages/datapug-dbt/datapug_dbt
       - name: Run tests for the pushed changes
         env:
           BEFORE: ${{ github.event.before }}

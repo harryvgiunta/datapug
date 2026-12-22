@@ -189,8 +189,12 @@ class PlanTree(Tree[tuple[tuple[int, ...], dict]]):
         self._comparison = None
 
     def action_review_node(self) -> None:
-        from .evidence import review_plan_node
+        from datapug.extensions import get_dbt_extension
 
+        dbt_ext = get_dbt_extension()
+        if dbt_ext is None:
+            self.notify("Plan evidence review requires the datapug-dbt extension.", severity="warning")
+            return
         if self._current is None or self._current.actual or not self.cursor_node or not self.cursor_node.data:
             self.notify("Select a node from a captured estimate.", severity="warning")
             return
@@ -201,9 +205,9 @@ class PlanTree(Tree[tuple[tuple[int, ...], dict]]):
             owner = tree()
             return owner is not None and owner.is_mounted and owner._generation == generation
 
-        review_plan_node(self.app, node_path=path, node_type=node["Node Type"],
-                         plan_revision=sha256(self._current.raw.encode()).hexdigest(), current=current,
-                         metrics={k: node[k] for k in ESTIMATES if k in node})
+        dbt_ext.review_plan_node(self.app, node_path=path, node_type=node["Node Type"],
+                                 plan_revision=sha256(self._current.raw.encode()).hexdigest(), current=current,
+                                 metrics={k: node[k] for k in ESTIMATES if k in node})
 
 
 @dataclass(frozen=True)

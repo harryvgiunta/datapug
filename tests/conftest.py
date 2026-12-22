@@ -69,7 +69,7 @@ def credential_backend(monkeypatch):
 @pytest.fixture(scope="session")
 def pagila_release():
     """Fetch once for integration tests, or use the same release ZIP offline."""
-    from datapug.pagila_project import download_release
+    from datapug_dbt.pagila_project import download_release
 
     path = os.environ.get("DATAPUG_TEST_PAGILA_ARCHIVE")
     return Path(path).read_bytes() if path else download_release()
@@ -77,7 +77,7 @@ def pagila_release():
 
 @pytest.fixture
 def pagila_starter(pagila_release, monkeypatch):
-    from datapug import pagila_project
+    from datapug_dbt import pagila_project
 
     monkeypatch.setattr(pagila_project, "download_release", lambda: pagila_release)
 

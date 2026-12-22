@@ -51,7 +51,7 @@ def test_local_alias_selection_hover_and_navigation(tmp_path, d1_source, d1_harn
         raise AssertionError('Native alias navigation opened a dbt project')
 
     monkeypatch.setattr(sql_completion, 'complete_sql', provider)
-    monkeypatch.setattr('datapug.tui.dbt_authoring.DbtFiles', unexpected_project)
+    monkeypatch.setattr('datapug_dbt.tui.dbt_authoring.DbtFiles', unexpected_project)
 
     async def scenario():
         async with app.run_test(size=(150, 55)) as pilot:

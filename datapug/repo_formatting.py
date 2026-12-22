@@ -20,8 +20,8 @@ from typing import Any, Literal
 import pathspec
 import yaml
 
-from datapug.dbt import DbtError, _linked, _safe_root
-from datapug.dbt_run import _native_dbt
+from datapug.fs import ProjectError as DbtError, _linked, _safe_root
+from datapug.process import is_native_executable as _native_dbt
 from datapug.formatting import DEFAULT_FORMATTING, FormattingProfile
 
 RepoFormatterMode = Literal["auto", "sqlfmt", "sqlfluff", "native"]

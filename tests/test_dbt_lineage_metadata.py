@@ -6,8 +6,8 @@ import json
 import pytest
 import yaml
 
-from datapug.dbt_files import DbtFiles
-from datapug.dbt_index import DbtIndex
+from datapug_dbt.dbt_files import DbtFiles
+from datapug_dbt.dbt_index import DbtIndex
 from tests.test_dbt_exchange import node, project, put
 
 

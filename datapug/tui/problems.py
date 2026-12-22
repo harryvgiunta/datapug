@@ -18,14 +18,17 @@ from textual.widgets import Button, OptionList, Static, TabbedContent
 from textual.widgets.option_list import Option
 from textual.widgets.text_area import Document
 
-from datapug.dbt_analysis import DbtAnalysis, Diagnostic
-from datapug.dbt_files import file_revision
-from datapug.dbt_index import IndexNote
+from typing import TYPE_CHECKING, Any
+
+from datapug.diagnostics import Diagnostic, IndexNote
+from datapug.fs import file_revision
 
 if TYPE_CHECKING:
-    from datapug.project_tools import ToolReport
     from .app import DataPugApp
-    from .dbt_authoring import _Site
+
+DbtAnalysis = Any
+ToolReport = Any
+_Site = Any
 
 
 _PAGE = 100
@@ -95,8 +98,8 @@ class ProblemsDock(Vertical):
                 Binding('s', 'scope', 'Change scope'), Binding('f', 'fix', 'Remove extra )', show=False),
                 Binding('shift+f', 'request_fix', 'Ask AI', show=False)]
 
-    def __init__(self, ide: DataPugApp, *, list_id: str = 'problems-output-list') -> None:
-        super().__init__()
+    def __init__(self, ide: DataPugApp, *, list_id: str = 'problems-output-list', **kwargs: Any) -> None:
+        super().__init__(**kwargs)
         self.ide = ide
         self.list_id = list_id
 
@@ -443,8 +446,8 @@ class _ProblemResolution(ModalScreen[str | None]):
 class ProblemsPanel(ProblemsDock):
     """Holds one live revision and the last explicitly inspected project scope."""
 
-    def __init__(self, ide: DataPugApp) -> None:
-        super().__init__(ide, list_id='dbt-problems-list')
+    def __init__(self, ide: DataPugApp, **kwargs: Any) -> None:
+        super().__init__(ide, list_id='dbt-problems-list', **kwargs)
         self.diagnostics: tuple[Diagnostic, ...] = ()
         self.site: _Site | None = None
         self._notes: tuple[IndexNote, ...] = ()
@@ -596,7 +599,9 @@ class ProblemsPanel(ProblemsDock):
             self.selected = min(self.selected, len(self.rows) - 1)
         self.issue_count = sum(self.is_issue(i) for i in range(len(self.rows)))
         label = f'Problems ({self.issue_count})' if self.issue_count else 'Problems'
-        self.ide.query_one('#dbt-panels', TabbedContent).get_tab('dbt-panel-problems').label = label
+        for panels in self.ide.query('#dbt-panels'):
+            if isinstance(panels, TabbedContent):
+                panels.get_tab('dbt-panel-problems').label = label
         self._redraw()
 
     def _redraw(self) -> None:
@@ -620,8 +625,15 @@ class ProblemsPanel(ProblemsDock):
             self._redraw()
 
     def label_diagnostic(self, row: Diagnostic) -> Text:
-        from .dbt_authoring import _diagnostic_label
-        return _diagnostic_label(self.ide, row)
+        editor = self.ide.active_sql_editor()
+        line_no, col_no = editor.dbt_diagnostic_location(row.start)
+        if row.line_only:
+            last, _ = editor.dbt_diagnostic_location(max(row.start, row.end - 1))
+            location = f"line {line_no + 1}" if last == line_no else f"lines {line_no + 1}–{last + 1}"
+        else:
+            location = f"{line_no + 1}:{col_no + 1}"
+        prefix = f"{location} {row.source} {row.severity}"
+        return Text.assemble((prefix, 'bold'), f"  {row.message}")
 
     def open_surface(self) -> None:
         ide = self.ide

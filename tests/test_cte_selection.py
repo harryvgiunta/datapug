@@ -7,7 +7,7 @@ import pytest
 from textual.widgets.text_area import Selection
 
 from datapug.cte_selection import rendered_cte_query, selected_cte_query
-from datapug.dbt import DbtError, DbtProject
+from datapug_dbt.dbt import DbtError, DbtProject
 from datapug.sql import SqlError
 from datapug.tui.app import DataPugApp
 from datapug.tui.session import Session

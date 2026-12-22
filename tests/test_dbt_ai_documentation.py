@@ -9,7 +9,7 @@ import httpx
 import pytest
 
 from datapug.ai.client import AIError
-from datapug.ai.dbt_documentation import (
+from datapug_dbt.ai.dbt_documentation import (
     DocumentationColumn, DocumentationRequest, DocumentationResult, describe_table,
 )
 from tests.test_ai_client import CONFIG, SECRET, completed, delta, event, stream_response, transport  # noqa: F401

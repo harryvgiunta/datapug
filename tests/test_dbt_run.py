@@ -12,12 +12,12 @@ from pathlib import Path
 import pytest
 from jinja2 import Environment
 
-from datapug import dbt_run as runtime
-from datapug.dbt import DbtError
-from datapug.dbt_files import DbtFiles, file_revision
-from datapug.dbt_index import DbtIndex
-from datapug.dbt_lineage import GraphSelectionSpec, LineageGraph, resolve_execution_scope_via_dbt_ls
-from datapug.dbt_profiles import DbtTargetSettings
+from datapug_dbt import dbt_run as runtime
+from datapug_dbt.dbt import DbtError
+from datapug_dbt.dbt_files import DbtFiles, file_revision
+from datapug_dbt.dbt_index import DbtIndex
+from datapug_dbt.dbt_lineage import GraphSelectionSpec, LineageGraph, resolve_execution_scope_via_dbt_ls
+from datapug_dbt.dbt_profiles import DbtTargetSettings
 
 
 _MODEL = "models/report.sql"
@@ -386,7 +386,7 @@ def test_authored_preview_rejects_jinja_crossing_opaque_sql_boundaries(project, 
 
 
 def test_authored_preview_opaque_placeholders_cannot_collide_with_user_data(project, monkeypatch):
-    from datapug import dbt_preview
+    from datapug_dbt import dbt_preview
 
     class Nonce:
         hex = 'fixed'
@@ -749,7 +749,7 @@ def test_reviewed_state_reaches_actual_child_process(project, monkeypatch):
 
 @pytest.mark.parametrize("live", [False, pytest.param(True, marks=pytest.mark.postgres)])
 def test_freshness_preview_uses_same_sources_as_reviewed_test(project, monkeypatch, live):
-    from datapug.dbt_setup import _profile
+    from datapug_dbt.dbt_setup import _profile
 
     route = {"HOST": "127.0.0.1", "PORT": "9", "DATABASE": "offline", "USER": "analyst", "SCHEMA": "public",
              "SSLMODE": "prefer"}
@@ -1047,7 +1047,7 @@ def test_show_caps_outer_query_without_changing_authored_limits(project, saved_t
     ('near "private-token-value": syntax error', 'Check SQL syntax'),
 ])
 def test_show_syntax_diagnostics_expose_only_known_grammar_tokens(error, detail):
-    from datapug.run_history import _classified
+    from datapug_dbt.run_history import _classified
 
     events = runtime._Events('show', 2, None)
     _event(events, 'MainReportVersion', 'A001')

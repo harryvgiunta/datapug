@@ -7,9 +7,9 @@ import yaml
 from textual.widgets import Button, Collapsible, OptionList, Static
 
 from datapug.tui.app import DataPugApp
-from datapug.tui.lineage_canvas import LineageCanvas
-from datapug.tui.lineage_inspector import DbtLineage, LineageRow
-from datapug.tui.lineage_workspace import LineageActions
+from datapug_dbt.tui.lineage_canvas import LineageCanvas
+from datapug_dbt.tui.lineage_inspector import DbtLineage, LineageRow
+from datapug_dbt.tui.lineage_workspace import LineageActions
 from datapug.tui.session import Session
 from tests.test_dbt_analysis import feedback_ready
 from tests.test_dbt_exchange import project, put
@@ -237,7 +237,7 @@ async def test_graph_revokes_on_project_disable_and_preview_opens_native_query(t
 @async_test
 async def test_old_page_graph_cannot_retarget_project_actions(tmp_path, d1_source, d1_harness):
     from textual.widgets import Select
-    from datapug.tui.dbt import DbtMoveScreen
+    from datapug_dbt.tui.dbt import DbtMoveScreen
 
     old, sql = lineage_project(tmp_path)
     other = tmp_path / 'other'
@@ -385,7 +385,7 @@ async def test_node_diff_keeps_show_and_distinguishes_file_impact_and_overview(t
 
 @async_test
 async def test_node_build_scopes_reach_guarded_runner_and_dirty_drafts_refuse(tmp_path, monkeypatch):
-    from datapug import dbt_run
+    from datapug_dbt import dbt_run
     from tests.test_dbt_run import _event
 
     root = project(tmp_path, extra={'profile': 'demo'})
@@ -646,7 +646,7 @@ async def test_ctrl_click_navigates_to_model_and_source(tmp_path, d1_source, d1_
 
 @async_test
 async def test_lineage_node_menu_edit_show_and_in_graph_execution(tmp_path, d1_source, d1_harness):
-    from datapug.tui.lineage_workspace import LineageCodePopup
+    from datapug_dbt.tui.lineage_workspace import LineageCodePopup
     from datapug.tui.results import ResultsTable
 
     root, fct_sql = lineage_project(tmp_path)
@@ -796,7 +796,7 @@ async def test_lineage_node_menu_edit_show_and_in_graph_execution(tmp_path, d1_s
 @async_test
 async def test_lineage_ai_new_prompt_loads_model_context_and_launches_assistant(tmp_path, d1_source, monkeypatch):
     from datapug.ai import client
-    from datapug.tui.lineage_workspace import LineageAIPromptScreen
+    from datapug_dbt.tui.lineage_workspace import LineageAIPromptScreen
 
     from tests.omp_test_support import finish_chat, install_omp
 
@@ -1024,7 +1024,7 @@ async def test_double_click_show_and_escape_keep_lineage_and_the_open_page(tmp_p
     from math import floor
 
     from datapug.tui.diff_view import InitGitScreen
-    from datapug.tui.lineage_workspace import LineageAIPromptScreen
+    from datapug_dbt.tui.lineage_workspace import LineageAIPromptScreen
 
     root, sql = lineage_project(tmp_path)
     app = DataPugApp(Session({d1_source.id: d1_source}, data_dir=tmp_path / 'workspace'))
@@ -1097,7 +1097,7 @@ async def test_double_click_show_and_escape_keep_lineage_and_the_open_page(tmp_p
 
 @async_test
 async def test_node_run_test_build_scopes_for_models_and_sources(tmp_path, monkeypatch):
-    from datapug import dbt_run
+    from datapug_dbt import dbt_run
     from tests.test_dbt_run import _event
 
     root = project(tmp_path, extra={'profile': 'demo'})

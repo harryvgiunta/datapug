@@ -7,9 +7,9 @@ from contextlib import closing
 
 import pytest
 
-from datapug import dbt_run
-from datapug.dbt import DbtError
-from datapug.dbt_profiles import DbtTargetSettings
+from datapug_dbt import dbt_run
+from datapug_dbt.dbt import DbtError
+from datapug_dbt.dbt_profiles import DbtTargetSettings
 
 
 @pytest.fixture

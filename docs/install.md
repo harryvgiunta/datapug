@@ -4,13 +4,20 @@
 
 ## Install and open a project
 
-Install [uv](https://docs.astral.sh/uv/), then run:
+Install [uv](https://docs.astral.sh/uv/), then install either the lightweight core SQL IDE or core + the official **`datapug-dbt`** extension:
 
 ```sh
+# Lightweight core SQL IDE (PostgreSQL, Cloudflare D1, Parquet, Git, AI — no dbt bundle)
 uv tool install --python 3.13 git+https://github.com/harryvgiunta/datapug.git
+
+# Core IDE + official datapug-dbt extension (uses your project's dbt / uv run dbt)
+uv tool install --python 3.13 git+https://github.com/harryvgiunta/datapug.git \
+  --with "git+https://github.com/harryvgiunta/datapug.git#subdirectory=packages/datapug-dbt"
 ```
 
-- In a dbt project, run `datapug .` to open it. From elsewhere, use `datapug <project-directory>`.
+- To bundle `dbt-core` and `dbt-postgres` inside the tool environment as well, use the `[postgres]` extra on `datapug-dbt`.
+- Set `DATAPUG_DISABLE_EXTENSIONS=1` to run the core IDE with extensions disabled while preserving saved dbt workspace metadata.
+- With `datapug-dbt` installed, run `datapug .` in a dbt project to open it. From elsewhere, use `datapug <project-directory>`.
 - Run `datapug` without a directory for [first-run setup](../GUIDE.md#first-run-setup). Use `datapug --setup` to replay it, including after migration.
 - If your shell can't find `datapug`, add the directory printed by `uv tool dir --bin` to `PATH`, then try `datapug --version`.
 

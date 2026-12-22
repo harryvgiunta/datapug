@@ -2,7 +2,7 @@
 from textual.widgets import Static
 
 from datapug.tui.app import DataPugApp
-from datapug.tui.lineage_inspector import DbtLineage, LineageRow
+from datapug_dbt.tui.lineage_inspector import DbtLineage, LineageRow
 from datapug.tui.session import Session
 from tests.test_dbt_analysis import feedback_ready
 from tests.test_dbt_exchange import project, put

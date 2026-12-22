@@ -13,15 +13,15 @@ import httpx
 import pytest
 from textual.widgets import Button, Input, OptionList, Select, Static, TabbedContent, TextArea, Tree
 
-from datapug import pagila_sqlite
+from datapug_dbt import pagila_sqlite
 from datapug.ai import client
-from datapug.dbt_git import git_status
-from datapug.dbt_setup import setup_directory
-from datapug.pagila_project import load_pagila
+from datapug.git import git_status
+from datapug_dbt.dbt_setup import setup_directory
+from datapug_dbt.pagila_project import load_pagila
 from datapug.storage import SettingsStore
-from datapug.tui import dbt_setup
+from datapug_dbt.tui import dbt_setup
 from datapug.tui.app import DataPugApp
-from datapug.tui.dbt import DbtRunOptionsForm, DbtRunScreen
+from datapug_dbt.tui.dbt import DbtRunOptionsForm, DbtRunScreen
 from datapug.tui.results import ResultsTable
 from datapug.tui.session import Session
 from datapug.tui.settings import AIProviderScreen, YoloAccountScreen

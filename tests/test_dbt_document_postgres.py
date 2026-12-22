@@ -4,7 +4,7 @@ from uuid import uuid4
 import yaml
 from textual.widgets import Button
 
-from datapug.dbt_profiles import postgres_profile_output
+from datapug_dbt.dbt_profiles import postgres_profile_output
 from datapug.engine import refresh_source_schema
 from datapug.tui.app import DataPugApp
 from datapug.tui.session import Session

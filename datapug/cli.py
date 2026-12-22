@@ -56,12 +56,12 @@ def main(argv: list[str] | None = None) -> None:
 def _open_workspace(project: str | None, *, setup: bool, startup_updates: bool) -> tuple[int, str | None]:
     dbt_root = None
     if project is not None:
-        from .dbt import DbtError
-        from .dbt_run import discover_dbt_project
+        from .extensions import require_dbt_extension
+        from .fs import ProjectError
 
         try:
-            dbt_root = discover_dbt_project(project)
-        except DbtError as exc:
+            dbt_root = require_dbt_extension("Opening a dbt project directory").discover_dbt_project(project)
+        except ProjectError as exc:
             argparse.ArgumentParser(prog="datapug").error(str(exc))
 
     from .tui.app import DataPugApp

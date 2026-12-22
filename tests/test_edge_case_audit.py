@@ -24,18 +24,18 @@ from datapug.command_runner import (
     run_command_interactive,
     run_command_streaming,
 )
-from datapug.dbt import DbtError
-from datapug.dbt_analysis import analyze_file
+from datapug_dbt.dbt import DbtError
+from datapug_dbt.dbt_analysis import analyze_file
 from datapug.sql import SchemaContext
-from datapug.dbt_edits import DbtDraft, add_column_test, add_description, save_dbt_drafts
-from datapug.dbt_exposures import (
+from datapug_dbt.dbt_edits import DbtDraft, add_column_test, add_description, save_dbt_drafts
+from datapug_dbt.dbt_exposures import (
     ExposureSpec,
     apply_exposure_plan,
     plan_create_or_edit_exposure,
     validate_exposure,
 )
-from datapug.dbt_files import DbtFile, DbtFiles, file_revision
-from datapug.dbt_git import (
+from datapug_dbt.dbt_files import DbtFile, DbtFiles, file_revision
+from datapug.git import (
     _UserGit,
     create_pull_request,
     detect_pr_host_cli,
@@ -49,25 +49,25 @@ from datapug.dbt_git import (
     list_git_branches,
     pr_check_status,
 )
-from datapug.dbt_index import DbtIndex
-from datapug.dbt_lineage import (
+from datapug_dbt.dbt_index import DbtIndex
+from datapug_dbt.dbt_lineage import (
     GraphSelectionSpec,
     LineageGraph,
     resolve_execution_scope_via_dbt_ls,
 )
-from datapug.dbt_profiles import DbtTargetSettings
-from datapug.dbt_rename import apply_rename, plan_rename
-from datapug.dbt_run import DbtRuntime, prepare_dbt_run
+from datapug_dbt.dbt_profiles import DbtTargetSettings
+from datapug_dbt.dbt_rename import apply_rename, plan_rename
+from datapug_dbt.dbt_run import DbtRuntime, prepare_dbt_run
 from datapug.diff_state import DiffMode, DiffStateManager
-from datapug.lineage_diff import NodeDiffStatus, analyze_lineage_diff
-from datapug.project_search import apply_project_replace, search_project
-from datapug.run_history import RunNode, RunRecord
+from datapug_dbt.lineage_diff import NodeDiffStatus, analyze_lineage_diff
+from datapug_dbt.project_search import apply_project_replace, search_project
+from datapug_dbt.run_history import RunNode, RunRecord
 from datapug.shadow_git import ShadowGit
 from datapug.tui.app import DataPugApp, _CompiledDbt
-from datapug.tui.dbt import DbtExplorer
+from datapug_dbt.tui.dbt import DbtExplorer
 from datapug.tui.git_status import GitStatusScreen
-from datapug.tui.lineage_canvas import LineageCanvas
-from datapug.tui.model_badges import collect_workspace_badges
+from datapug_dbt.tui.lineage_canvas import LineageCanvas
+from datapug_dbt.tui.model_badges import collect_workspace_badges
 from datapug.tui.session import Session
 from tests.test_dbt_analysis import feedback_ready
 from tests.test_dbt_exchange import project, put
@@ -357,7 +357,7 @@ async def test_1_5_stale_compiled_sql_and_manifest_drift(tmp_path):
 
         # Seed a live compiled snapshot & a dbt_views converted preview from branch A
         run = prepare_dbt_run(str(dbt_root), "", "", settings, "compile-project")
-        from datapug.dbt_run import DbtRunResult
+        from datapug_dbt.dbt_run import DbtRunResult
         snap = _CompiledDbt(
             workspace=app._workspace_key,
             file="models/b.sql",
@@ -741,7 +741,7 @@ async def test_3_3_commit_signing_and_pre_commit_hook_reformat(tmp_path):
         assert "hook formatted" in app.editor.text, "Editor buffer must reload hook-reformatted content after failed commit!"
 
     # Also verify GPG/SSH signing pinentry failure sets needs_interactive=True
-    from datapug.dbt_git import _needs_interactive_hint
+    from datapug.git import _needs_interactive_hint
     assert _needs_interactive_hint("error: gpg failed to sign the data\nfatal: failed to write commit object")
     assert _needs_interactive_hint("error: 1Password SSH agent failed: signing failed")
 
@@ -1015,7 +1015,7 @@ def test_5_2_full_refresh_blast_radius_guard(tmp_path):
     put(root, "models/fct_sessions.sql", "{{ config(materialized='table') }}\nselect id from {{ ref('stg_events') }}\n")
     index = DbtIndex(DbtFiles(root), {})
 
-    from datapug import dbt_run
+    from datapug_dbt import dbt_run
     guard_fn = getattr(dbt_run, "full_refresh_incremental_blast_radius", None)
     assert callable(guard_fn), "dbt_run must provide full_refresh_incremental_blast_radius() to warn about upstream incremental models"
 
@@ -1106,7 +1106,7 @@ async def test_5_4_indirect_selection_semantics_match_dbt_ls(tmp_path, monkeypat
     graph = LineageGraph(index, {})
     a_key = next(k for k, n in graph.nodes.items() if n.display_name == "a")
 
-    from datapug import dbt_run
+    from datapug_dbt import dbt_run
     captured_args: list[tuple[str, ...]] = []
 
     async def fake_execute(run, args, events):
@@ -1279,7 +1279,7 @@ async def test_6_3_graph_selection_vs_dbt_ls_latency_explicit_trigger(tmp_path, 
     put(root, "models/b.sql", "select id from {{ ref('a') }}\n")
     put(root, "models/c.sql", "select id from {{ ref('b') }}\n")
 
-    from datapug.dbt_run import DbtRun
+    from datapug_dbt.dbt_run import DbtRun
     ls_calls = 0
 
     async def spy_list_nodes(self):

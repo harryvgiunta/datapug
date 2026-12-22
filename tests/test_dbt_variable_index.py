@@ -6,13 +6,13 @@ import pytest
 import yaml
 from textual.widgets import TextArea
 
-from datapug.dbt import DbtCompileRequired, DbtError, DbtProject
-from datapug.dbt_edits import DbtDraft
-from datapug.dbt_files import DbtFile, DbtFiles
-from datapug.dbt_index import DbtIndex
-from datapug.dbt_vars import read_project_vars, save_project_vars
+from datapug_dbt.dbt import DbtCompileRequired, DbtError, DbtProject
+from datapug_dbt.dbt_edits import DbtDraft
+from datapug_dbt.dbt_files import DbtFile, DbtFiles
+from datapug_dbt.dbt_index import DbtIndex
+from datapug_dbt.dbt_vars import read_project_vars, save_project_vars
 from datapug.tui.app import DataPugApp
-from datapug.tui.dbt import DbtVarsScreen
+from datapug_dbt.tui.dbt import DbtVarsScreen
 from tests.omp_test_support import offline_manifest
 from tests.test_dbt_exchange import project, put
 from tests.test_dbt_workspace import open_home, workspace

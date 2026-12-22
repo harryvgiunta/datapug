@@ -3,7 +3,7 @@ import pytest
 from textual.widgets import Button, OptionList, Tooltip
 
 from datapug.tui.app import DataPugApp
-from datapug.tui.dbt import DbtFullRefreshConfirmScreen, DbtRunScreen
+from datapug_dbt.tui.dbt import DbtFullRefreshConfirmScreen, DbtRunScreen
 from datapug.tui.destinations import ProjectConnectionScreen
 from datapug.tui.session import Session
 from tests.test_dbt_exchange import project, put

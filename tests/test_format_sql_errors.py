@@ -8,7 +8,7 @@ from textual.widgets import Static
 
 from datapug.formatting import DEFAULT_FORMATTING
 from datapug.tui.app import DataPugApp
-from datapug.tui.dbt_layout import DbtFormatError, dbt_layout_edits
+from datapug_dbt.tui.dbt_layout import DbtFormatError, dbt_layout_edits
 from datapug.tui.session import Session
 from datapug.tui.sql_layout import SqlFormatError, format_sql, layout_edits
 from tests.test_dbt_exchange import project, put

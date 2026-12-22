@@ -6,8 +6,8 @@ from collections.abc import Callable
 
 from textual.timer import Timer
 
-from datapug.dbt import DbtError
-from datapug.dbt_git import inline_changes, inline_git_baseline
+from datapug.fs import ProjectError as DbtError
+from datapug.git import inline_changes, inline_git_baseline
 from .query_editor import QueryTextArea
 
 

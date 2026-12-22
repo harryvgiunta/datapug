@@ -64,7 +64,7 @@ class WorkspaceLayout:
         default_explorer = app.query_one("#explorer-splitter", PaneSplitter).preferred_size == 36
         body.set_class(default_explorer and 97 <= app.size.width <= 135, "medium-explorer")
         body.set_class(default_explorer and app.size.width >= 140 and not app.function_mode
-                       and app.query_one("#dbt-compiled-pane").display, "wide-compare")
+                       and any(w.display for w in app.query("#dbt-compiled-pane")), "wide-compare")
         from .app import AssistantSlot
         slot = app.query_one("#assistant-slot", AssistantSlot)
         sidebar = slot.auxiliary or (slot.view == "conversations"

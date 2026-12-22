@@ -5,7 +5,7 @@ from dataclasses import asdict, replace
 import pytest
 from textual.widgets import OptionList
 
-from datapug.dbt_preferences import DbtPreferences
+from datapug.extensions import DbtPreferences
 from datapug.engine import DataSource
 from datapug.tui.app import DataPugApp
 from datapug.tui.session import Session

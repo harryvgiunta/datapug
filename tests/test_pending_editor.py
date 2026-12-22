@@ -5,7 +5,7 @@ import pytest
 from textual import on
 from textual.app import App, ComposeResult
 
-from datapug.dbt_git import inline_changes
+from datapug.git import inline_changes
 from datapug.line_patch import LinePatch
 from datapug.tui.query_editor import QueryTextArea
 from datapug.tui.review_controls import ApplyFileButton

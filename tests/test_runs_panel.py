@@ -9,9 +9,9 @@ from pathlib import Path
 from textual.app import App, ComposeResult
 from textual.widgets import Button, Input, OptionList, Select, Static
 
-from datapug import dbt_run
-from datapug.run_history import RunNode, RunRecord
-from datapug.tui.runs import RunsPanel
+from datapug_dbt import dbt_run
+from datapug_dbt.run_history import RunNode, RunRecord
+from datapug_dbt.tui.runs import RunsPanel
 from datapug.tui.app import DataPugApp
 from datapug.tui.session import Session
 from tests.test_dbt_exchange import project, put
@@ -33,7 +33,10 @@ class _Capabilities:
 
 
 class _Host(App):
-    CSS_PATH = Path(__file__).resolve().parents[1] / 'datapug' / 'tui' / 'app.tcss'
+    CSS_PATH = [
+        Path(__file__).resolve().parents[1] / 'datapug' / 'tui' / 'app.tcss',
+        Path(__file__).resolve().parents[1] / 'packages' / 'datapug-dbt' / 'datapug_dbt' / 'tui' / 'dbt.tcss',
+    ]
 
     def __init__(self):
         super().__init__()
@@ -244,10 +247,10 @@ def test_startup_stays_above_scrolling_output_and_verified_metrics_survive_resta
     put(root, 'profiles.yml', 'demo: {target: dev, outputs: {dev: {type: postgres, schema: scratch}}}')
     put(root, 'models/report.sql', 'select 1\n')
     monkeypatch.setenv('DBT_PROFILES_DIR', str(root))
-    monkeypatch.setattr('datapug.tui.workspace_runs.MAX_NODES', 1)
+    monkeypatch.setattr('datapug_dbt.tui.workspace_runs.MAX_NODES', 1)
     now = 1700000000.0
-    monkeypatch.setattr('datapug.tui.workspace_runs.time', lambda: now)
-    monkeypatch.setattr('datapug.tui.runs.time', lambda: now)
+    monkeypatch.setattr('datapug_dbt.tui.workspace_runs.time', lambda: now)
+    monkeypatch.setattr('datapug_dbt.tui.runs.time', lambda: now)
 
     async def scenario():
         nonlocal now

@@ -29,9 +29,8 @@ import time
 from typing import Any, Literal
 import zlib
 
-from datapug.dbt import DbtError
-from datapug.dbt_files import _FilePublisher, _byte_revision, _rollback_files
-from datapug.dbt_run import _WindowsJob
+from datapug.fs import ProjectError as DbtError, _FilePublisher, _byte_revision, _rollback_files
+from datapug.process import _WindowsJob
 from datapug.storage import data_directory
 
 AI_BASE_REF = "refs/ide/ai-base"
@@ -3564,8 +3563,8 @@ def initialize_git_repository(
     if create_initial_commit:
         # An existing .gitignore may not exclude private configuration. Use the same
         # explicit project file inventory as Add all, even without a .gitignore.
-        from datapug.dbt import DbtError
-        from datapug.dbt_git import git_pathspec_file, git_status, project_stage_paths
+        from datapug.fs import ProjectError as DbtError
+        from datapug.git import git_pathspec_file, git_status, project_stage_paths
 
         try:
             status = git_status(root)

@@ -4,7 +4,7 @@ from __future__ import annotations
 import asyncio
 from dataclasses import dataclass
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 from rich.text import Text
 from textual import events, on
@@ -24,20 +24,16 @@ from datapug.command_runner import (
     parse_custom_command,
     resolve_dbt_command_context,
 )
-from datapug.dbt_cli_completion import (
-    CliCompletion,
-    DbtCliContext,
-    ParsedDbtCommand,
-    apply_cli_completion,
-    collect_dbt_cli_context,
-    complete_cli,
-    describe_command_preview,
-    parse_dbt_cli_command,
-)
-from .dbt import DbtDialog
+from datapug.extensions import get_dbt_extension
+from .dialogs import ModalDialog as DbtDialog
 
 if TYPE_CHECKING:
     from .app import DataPugApp
+
+
+def _cli_mod() -> Any | None:
+    ext = get_dbt_extension()
+    return ext.cli_completion_module() if ext is not None else None
 
 
 @dataclass(frozen=True, slots=True)
@@ -46,7 +42,7 @@ class CommandLaunch:
 
     raw_command: str
     spec: CommandSpec
-    parsed_dbt: ParsedDbtCommand | None = None
+    parsed_dbt: Any = None
 
 
 class TaskTrustScreen(DbtDialog):
@@ -167,15 +163,15 @@ class CommandRunnerScreen(DbtDialog):
         self._history_draft = ""
         self._tasks: tuple[ProjectTask, ...] = ()
         self._selected_task: ProjectTask | None = None
-        self._dbt_ctx: DbtCliContext | None = None
+        self._dbt_ctx: Any = None
         self._runtime_label = ""
-        self._completions: tuple[CliCompletion, ...] = ()
+        self._completions: tuple[Any, ...] = ()
         self._completions_open = False
         self._completion_navigated = False
         self._programmatic_edit = False
 
     def _dbt_home(self) -> Path | None:
-        if not self.ide.session.dbt_enabled:
+        if not self.ide.session.dbt_enabled or _cli_mod() is None:
             return None
         home = self.ide._dbt_home or self.ide.session.dbt_project_dir
         if home:
@@ -318,6 +314,9 @@ class CommandRunnerScreen(DbtDialog):
                 self._message(f"Note: {count} unsaved dbt draft{'s' if count != 1 else ''} — dbt reads saved files on disk.")
 
     async def _load_dbt_context(self, dbt_home: Path) -> None:
+        cli_mod = _cli_mod()
+        if cli_mod is None:
+            return
         home_str = str(dbt_home)
         cached_index = self.ide.dbt_authoring._index
         if cached_index is not None and str(cached_index.project.root) != home_str:
@@ -327,7 +326,7 @@ class CommandRunnerScreen(DbtDialog):
         dialect = self.ide.session.source.dialect
         drafts = self.ide._dbt_project_drafts(home_str) if cached_index is None else None
         ctx = await asyncio.to_thread(
-            collect_dbt_cli_context,
+            cli_mod.collect_dbt_cli_context,
             dbt_home,
             index=cached_index,
             target_settings=settings,
@@ -355,8 +354,18 @@ class CommandRunnerScreen(DbtDialog):
     def _refresh_preview(self) -> None:
         text = self.query_one("#cmd-input", Input).value
         mode = str(self.query_one("#cmd-mode", Select).value)
-        preview = describe_command_preview(text, self._dbt_ctx, mode=mode)
+        cli_mod = _cli_mod()
         widget = self.query_one("#cmd-preview", Static)
+        if cli_mod is None:
+            hint = "Enter a terminal command or choose a preset below." if not text.strip() else (
+                f"Interactive terminal: {text.strip()}" if mode == "interactive" else f"Stream in Runs: {text.strip()}"
+            )
+            widget.update(hint)
+            widget.set_class(False, "preview-ok")
+            widget.set_class(False, "preview-warn")
+            widget.set_class(False, "preview-error")
+            return
+        preview = cli_mod.describe_command_preview(text, self._dbt_ctx, mode=mode)
         widget.update(preview.text)
         widget.set_class(preview.tone == "ok", "preview-ok")
         widget.set_class(preview.tone == "warn", "preview-warn")
@@ -374,12 +383,18 @@ class CommandRunnerScreen(DbtDialog):
         else:
             hint.update("Tab accept · ↑↓ history · Ctrl+Space suggest · Enter run · Esc close")
 
-    def _format_completion(self, item: CliCompletion) -> Text:
+    def _format_completion(self, item: Any) -> Text:
         if item.detail:
             return Text.assemble((item.label, "bold"), "  ", (item.detail, "dim"))
         return Text(item.label, style="bold")
 
     def _refresh_completions(self, *, force: bool = False) -> None:
+        cli_mod = _cli_mod()
+        if cli_mod is None:
+            self._completions = ()
+            self._completion_navigated = False
+            self._show_completions(False)
+            return
         inp = self.query_one("#cmd-input", Input)
         text = inp.value
         if not force and not text.strip():
@@ -387,7 +402,7 @@ class CommandRunnerScreen(DbtDialog):
             self._completion_navigated = False
             self._show_completions(False)
             return
-        result = complete_cli(
+        result = cli_mod.complete_cli(
             text,
             inp.cursor_position,
             self._dbt_ctx,
@@ -414,8 +429,11 @@ class CommandRunnerScreen(DbtDialog):
         if idx is None or not 0 <= idx < len(self._completions):
             return False
         item = self._completions[idx]
+        cli_mod = _cli_mod()
+        if cli_mod is None:
+            return False
         inp = self.query_one("#cmd-input", Input)
-        new_text, new_cursor = apply_cli_completion(inp.value, item)
+        new_text, new_cursor = cli_mod.apply_cli_completion(inp.value, item)
         self._programmatic_edit = True
         try:
             inp.value = new_text
@@ -580,9 +598,10 @@ class CommandRunnerScreen(DbtDialog):
             return
 
         dbt_home = self._dbt_home()
-        parsed_dbt: ParsedDbtCommand | None = None
-        if dbt_home is not None:
-            candidate = parse_dbt_cli_command(argv, dbt_enabled=True)
+        parsed_dbt: Any = None
+        cli_mod = _cli_mod()
+        if dbt_home is not None and cli_mod is not None:
+            candidate = cli_mod.parse_dbt_cli_command(argv, dbt_enabled=True)
             if candidate.is_dbt:
                 if candidate.error:
                     self._message(candidate.error)

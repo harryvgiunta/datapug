@@ -24,10 +24,10 @@ from datapug.ai.client import AIConfig
 from datapug.completion.engine import complete, distinct_choices, distinct_field
 from datapug.completion.context import analyze, command_span
 from datapug.completion.models import Completion, CompletionStyle, Field, Signature
-from datapug.dbt import has_query_jinja
 from datapug.engine import DataSource
+from datapug.extensions import dbt_extension_installed
 from datapug.keybindings import DEFAULT_COMPLETION_KEYS, key_identity, key_label
-from datapug.sql import SchemaContext
+from datapug.sql import SchemaContext, has_query_jinja
 from .query_editor import QueryTextArea
 from .session import Session
 
@@ -177,7 +177,7 @@ def view_for(session: Session, doc: str, line: str, column: int, *,
         needle = token.casefold()
         entries = [Entry(label, detail=detail, action=name, kind="action")
                    for label, detail, name in ACTIONS
-                   if (session.dbt_enabled or name not in _DBT_ACTIONS)
+                   if ((session.dbt_enabled and dbt_extension_installed()) or name not in _DBT_ACTIONS)
                    and (name not in _PG_ACTIONS or (source.dialect == "postgres" and query_history))
                    and (needle in label.casefold() or needle in name.casefold())]
         def rank(entry: Entry) -> int:

@@ -4,9 +4,11 @@ from __future__ import annotations
 from dataclasses import dataclass
 import re
 
-from datapug.dbt import DbtError, _JINJA_OPEN
-from datapug.dbt_index import _Tag, _tags
+from datapug.extensions import get_dbt_extension
+from datapug.fs import ProjectError
 from datapug.sql import SQLEdit, SqlError, Token, _relation_sites, copied_span, cte_declarations, lex_sql, statement_spans
+
+_JINJA_OPEN = re.compile(r"\{[{%#]")
 
 
 @dataclass(frozen=True, slots=True)
@@ -53,7 +55,7 @@ def _key(token: Token, dialect: str) -> str:
     return name.translate(_ASCII_LOWER)
 
 
-def _shadow(document: str, tags: tuple[_Tag, ...]) -> str:
+def _shadow(document: str, tags: tuple) -> str:
     chunks, offset = [], 0
     for tag in tags:
         blank = re.sub(r"[^\r\n]", " ", document[tag.start:tag.end])
@@ -297,14 +299,16 @@ def selected_cte_query(document: str, start: int, end: int, *, dialect: str, dbt
         end -= 1
     if start == end and not at_caret:
         return None
-    tags: tuple[_Tag, ...] = ()
+    tags: tuple = ()
     incomplete = False
     if dbt and _JINJA_OPEN.search(document):
-        try:
-            tags = tuple(_tags(document, strict=True))
-        except DbtError:
-            tags = tuple(_tags(document))  # Still distinguish an ordinary explicit SQL selection.
-            incomplete = True
+        ext = get_dbt_extension()
+        if ext is not None:
+            try:
+                tags = tuple(ext.jinja_tags(document, strict=True))
+            except ProjectError:
+                tags = tuple(ext.jinja_tags(document))  # Still distinguish an ordinary explicit SQL selection.
+                incomplete = True
     partial_tag = any(tag.start < start < tag.end or tag.start < end < tag.end for tag in tags)
     shadow = _shadow(document, tags) if tags else document
     try:

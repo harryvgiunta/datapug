@@ -4,12 +4,12 @@ import pytest
 import yaml
 from textual.widgets import Button, Input, OptionList, Select, Static, TextArea
 
-from datapug.dbt_generic_tests import discover_generic_tests
+from datapug_dbt.dbt_generic_tests import discover_generic_tests
 from datapug.tui.app import DataPugApp
 from datapug.tui.session import Session
-from datapug.tui.yaml_sheet import YamlSheet
-from datapug.yaml_form import YamlFormError
-from datapug.yaml_test_cells import display_test, edit_test
+from datapug_dbt.tui.yaml_sheet import YamlSheet
+from datapug_dbt.yaml_form import YamlFormError
+from datapug_dbt.yaml_test_cells import display_test, edit_test
 from tests.test_dbt_analysis import feedback_ready
 from tests.test_dbt_exchange import project, put
 from tests.test_dbt_workspace import open_home, select

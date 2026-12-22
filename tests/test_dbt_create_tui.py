@@ -13,11 +13,11 @@ from textual.widgets import Button, Input, OptionList, Select, Static, TextArea
 
 from datapug.ai import client
 from datapug.ai.client import AIConfig
-from datapug.dbt_create import ArtifactFolder
+from datapug_dbt.dbt_create import ArtifactFolder
 from datapug.tui.app import DataPugApp
-from datapug.tui.dbt import DbtCreateScreen, DbtModelScreen, DbtNewModelScreen
+from datapug_dbt.tui.dbt import DbtCreateScreen, DbtModelScreen, DbtNewModelScreen
 from datapug.tui.session import Session
-from datapug.tui.yaml_sheet import YamlSheet
+from datapug_dbt.tui.yaml_sheet import YamlSheet
 from tests.test_ai_client import completed, stream_response
 from tests.test_dbt_exchange import project, put
 from tests.test_dbt_workspace import open_home, select, tree_node, workspace

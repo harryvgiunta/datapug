@@ -1,12 +1,12 @@
 """The live review and its totals must agree with the actual properties drafts."""
 import yaml
 
-from datapug.ai.dbt_documentation import DocumentationResult
-from datapug.dbt_profiles import DbtTargetSettings
-from datapug.dbt_project_docs import DocCounts
+from datapug_dbt.ai.dbt_documentation import DocumentationResult
+from datapug_dbt.dbt_profiles import DbtTargetSettings
+from datapug_dbt.dbt_project_docs import DocCounts
 from datapug.formatting import DEFAULT_FORMATTING
 from datapug.sql import ColumnDef, SchemaContext, TableDef
-from datapug.tui.dbt_maintenance_plan import build_maintenance_plan
+from datapug_dbt.tui.dbt_maintenance_plan import build_maintenance_plan
 from tests.test_dbt_exchange import project, put
 
 

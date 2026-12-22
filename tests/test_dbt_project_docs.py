@@ -2,9 +2,9 @@
 import pytest
 import yaml
 
-from datapug.dbt_files import DbtFile, DbtFiles
-from datapug.dbt_index import DbtIndex
-from datapug.dbt_project_docs import plan_project_docs
+from datapug_dbt.dbt_files import DbtFile, DbtFiles
+from datapug_dbt.dbt_index import DbtIndex
+from datapug_dbt.dbt_project_docs import plan_project_docs
 from datapug.sql import ColumnDef, SchemaContext, TableDef
 from tests.test_dbt_exchange import project, put
 

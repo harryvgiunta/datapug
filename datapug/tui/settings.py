@@ -27,8 +27,8 @@ from datapug.ai.config import YOLO_AUTO_PRESET, import_yolo_config
 from datapug.ai.omp_rpc import check_omp_runtime
 from datapug.ai.tasks import list_skills
 from datapug.credentials import CredentialError
-from datapug.dbt import DbtError
-from datapug.dbt_run import UV_RUN_DBT_RUNTIME, find_dbt_runtime
+from datapug.extensions import dbt_extension_installed, get_dbt_extension
+from datapug.fs import ProjectError as DbtError
 from datapug.keybindings import (
     DEFAULT_COMPLETION_KEYS, KEYBINDING_SCOPES, SCOPE_LABELS,
     key_identities, key_identity, key_label, validate_binding_key,
@@ -40,7 +40,6 @@ from datapug.storage import (
 from datapug.themes import THEMES, theme_label
 
 from .add_source import AddSourceModal
-from .dbt import DBTScreen, DbtFilesTree
 from .editing import DraftTextArea
 from .formatting_settings import FormattingSettings
 from .palette import CompletionTextArea, EditorPane, prompt
@@ -208,9 +207,6 @@ def binding_catalog() -> list[BindingEntry]:
         OrphanedReviewScreen,
     )
     from .editor_tools import FindBar
-    from .lineage_canvas import DagView, LineageCanvas
-    from .lineage_inspector import DbtLineage
-    from .lineage_workspace import LineageAIPromptScreen, LineageActions, LineageCodePopup, LineageEditorWindow
     from .page_details import CopyPageScreen, PageDetails
     from .query_editor import QueryTextArea
     from .query_toolbar import QueryActions
@@ -220,6 +216,28 @@ def binding_catalog() -> list[BindingEntry]:
     editor_app_bindings = tuple(b for b in app_bindings if b.id and b.id.startswith("editor_"))
     global_app_bindings = tuple(b for b in app_bindings if not (b.id and b.id.startswith("editor_")))
 
+    dbt_ext = get_dbt_extension()
+    dbt_sources: list[tuple[str, str, Sequence[BindingType]]] = []
+    lineage_sources: list[tuple[str, str, Sequence[BindingType]]] = []
+    if dbt_ext is not None:
+        dbt_tui = dbt_ext.dbt_tui_module()
+        lin = dbt_ext.lineage_modules()
+        lineage_sources.extend([
+            ("lineage", "Lineage canvas", lin["canvas"].DagView.BINDINGS),
+            ("lineage", "Lineage canvas", lin["canvas"].LineageCanvas.BINDINGS),
+            ("lineage", "Lineage inspector", lin["inspector"].DbtLineage.BINDINGS),
+            ("lineage", "Lineage code preview", lin["workspace"].LineageCodePopup.BINDINGS),
+            ("lineage", "Lineage editor", lin["workspace"].LineageEditorWindow.BINDINGS),
+            ("lineage", "Lineage diff inspector", LineageDiffPopup.BINDINGS),
+        ])
+        dbt_sources.extend([
+            ("menus", "dbt Files", dbt_tui.DbtFilesTree.BINDINGS),
+            ("menus", "dbt settings", dbt_tui.DBTScreen.BINDINGS),
+            ("menus", "Lineage actions", lin["workspace"].LineageActions.BINDINGS),
+            ("menus", "Lineage AI prompt", lin["workspace"].LineageAIPromptScreen.BINDINGS),
+            ("menus", "dbt build selector", DbtBuildSelectorScreen.BINDINGS),
+        ])
+
     sources: tuple[tuple[str, str, Sequence[BindingType]], ...] = (
         # 1. Query Editing — Intellisense Window Open
         ("query_intellisense_open", "IntelliSense", EditorPane.BINDINGS),
@@ -228,10 +246,8 @@ def binding_catalog() -> list[BindingEntry]:
         ("query_intellisense_closed", "SQL editor", QueryTextArea.BINDINGS),
         ("query_intellisense_closed", "SQL editor", EditorSlot.BINDINGS),
         ("query_intellisense_closed", "SQL editor", editor_app_bindings),
-        # 3. Lineage
-        ("lineage", "Lineage canvas", DagView.BINDINGS),
-        ("lineage", "Lineage canvas", LineageCanvas.BINDINGS),
-        ("lineage", "Lineage inspector", DbtLineage.BINDINGS),
+        # 3. Lineage (contributed by datapug-dbt when installed)
+        *lineage_sources,
         # 4. Menus
         ("menus", "Page Details", PageDetails.BINDINGS),
         ("menus", "Explorer", ExplorerSlot.BINDINGS),
@@ -240,27 +256,20 @@ def binding_catalog() -> list[BindingEntry]:
         ("menus", "Results", ResultsTable.BINDINGS),
         ("menus", "AI", AIPanel.BINDINGS),
         ("menus", "Page / Conversation lists", DeleteOptionList.BINDINGS),
-        ("menus", "dbt Files", DbtFilesTree.BINDINGS),
         ("menus", "Settings", SettingsScreen.BINDINGS),
         ("menus", "Actions menu", QueryActions.BINDINGS),
         ("menus", "Add source", AddSourceModal.BINDINGS),
         ("menus", "Export", ExportModal.BINDINGS),
-        ("menus", "dbt settings", DBTScreen.BINDINGS),
         ("menus", "Default rows", DefaultRowsScreen.BINDINGS),
         ("menus", "Value cache limit", ValueCacheLimitScreen.BINDINGS),
         ("menus", "AI provider", AIProviderScreen.BINDINGS),
         ("menus", "AI tool allowlist", ToolAllowlistScreen.BINDINGS),
         ("menus", "AI logs", AIDiagnosticsScreen.BINDINGS),
         ("menus", "Copy page", CopyPageScreen.BINDINGS),
-        ("menus", "Lineage actions", LineageActions.BINDINGS),
-        ("menus", "Lineage AI prompt", LineageAIPromptScreen.BINDINGS),
         ("menus", "Branch compare", BranchCompareScreen.BINDINGS),
-        ("menus", "dbt build selector", DbtBuildSelectorScreen.BINDINGS),
         ("menus", "AI review recovery", OrphanedReviewScreen.BINDINGS),
         ("menus", "Initialize Git", InitGitScreen.BINDINGS),
-        ("lineage", "Lineage code preview", LineageCodePopup.BINDINGS),
-        ("lineage", "Lineage editor", LineageEditorWindow.BINDINGS),
-        ("lineage", "Lineage diff inspector", LineageDiffPopup.BINDINGS),
+        *dbt_sources,
         # 5. Global
         ("global", "Global", global_app_bindings),
         # Only what the framework still answers to: `IdeScreen` drops Textual's
@@ -554,6 +563,12 @@ class SettingsScreen(ModalScreen[None]):
             return [Row(label, enabled if getattr(prefs, key) else default, "dbt-preference", key)
                     for label, key, default, enabled in _MODEL_SECTIONS]
         if self.menu == "workspace":
+            dbt_ext = get_dbt_extension()
+            if dbt_ext is None:
+                return [
+                    Row("dbt extension", "not installed · uv tool install datapug --with datapug-dbt", "dbt-missing"),
+                ]
+            uv_run_token = dbt_ext.uv_run_dbt_runtime()
             options = self.session.dbt_target_settings(self.session.dbt_project_dir)
             is_postgres = (
                 self.session.connection_templates().get(self.session.source_key(), {}).get("kind") == "postgres-live"
@@ -565,7 +580,7 @@ class SettingsScreen(ModalScreen[None]):
                 if is_postgres
                 else "switch to a PostgreSQL workspace first"
             )
-            using_uv_run = self.session.dbt_runtime_path.strip() == UV_RUN_DBT_RUNTIME
+            using_uv_run = self.session.dbt_runtime_path.strip() == uv_run_token
             runtime_detail = (
                 "uv run dbt (Use uv run dbt is on)"
                 if using_uv_run
@@ -906,6 +921,11 @@ class SettingsScreen(ModalScreen[None]):
                 if path:
                     self.ide.show_dbt_explorer()
 
+            dbt_ext = get_dbt_extension()
+            if dbt_ext is None:
+                self.ide.notify("Install the official datapug-dbt extension to manage dbt profiles.", severity="warning")
+                return
+            DBTScreen = dbt_ext.dbt_tui_module().DBTScreen
             self.app.push_screen(
                 DBTScreen(
                     self.ide,
@@ -915,18 +935,26 @@ class SettingsScreen(ModalScreen[None]):
                 managed_opened,
             )
             return
+        elif row.action == "dbt-missing":
+            self.ide.notify("Install datapug-dbt with: uv tool install datapug --with datapug-dbt")
+            return
         elif row.action == "dbt-use-uv-run":
+            dbt_ext = get_dbt_extension()
+            if dbt_ext is None:
+                return
+            DBTScreen = dbt_ext.dbt_tui_module().DBTScreen
+            uv_run_token = dbt_ext.uv_run_dbt_runtime()
             home = self.session.dbt_project_dir
             if not home:
                 self.ide.notify("Configure Project Home first, then enable Use uv run dbt.", severity="warning")
                 self.app.push_screen(DBTScreen(self.ide, focus_field="dbt-project-dir"), lambda _: self._draw(event.option_index))
                 return
-            turning_on = self.session.dbt_runtime_path.strip() != UV_RUN_DBT_RUNTIME
-            new_runtime = UV_RUN_DBT_RUNTIME if turning_on else ""
+            turning_on = self.session.dbt_runtime_path.strip() != uv_run_token
+            new_runtime = uv_run_token if turning_on else ""
             try:
                 if turning_on:
                     from pathlib import Path
-                    find_dbt_runtime(Path(home), UV_RUN_DBT_RUNTIME)
+                    dbt_ext.find_dbt_runtime(Path(home), uv_run_token)
                 saved = self.ide.set_dbt_project_dir(
                     home,
                     target_settings=self.session.dbt_target_settings(home),
@@ -940,6 +968,12 @@ class SettingsScreen(ModalScreen[None]):
                 self.ide.notify("Could not save dbt runtime setting. Check workspace storage permissions.", severity="error")
                 return
         elif row.action == "dbt":
+            dbt_ext = get_dbt_extension()
+            if dbt_ext is None:
+                self.ide.notify("Install the official datapug-dbt extension for dbt project settings.", severity="warning")
+                return
+            DBTScreen = dbt_ext.dbt_tui_module().DBTScreen
+
             def project_opened(path) -> None:
                 self._draw(event.option_index)
                 if path:

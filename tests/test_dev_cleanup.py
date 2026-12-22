@@ -14,21 +14,21 @@ import threading
 import time
 import pytest
 
-from datapug.dbt import DbtError
-from datapug import dbt_docs as dbt_docs_mod
-from datapug.dbt_docs import DbtDocs
-from datapug.dbt_files import DbtFile, DbtFiles
-from datapug.dbt_impact import _MANIFEST, _RESULTS
-from datapug.dbt_profiles import DbtTargetSettings
-from datapug.dbt_run import _preview
-from datapug.dbt_selector import SelectorScope, _downstream_closure_by_name, generate_dbt_build_plan
+from datapug_dbt.dbt import DbtError
+from datapug_dbt import dbt_docs as dbt_docs_mod
+from datapug_dbt.dbt_docs import DbtDocs
+from datapug_dbt.dbt_files import DbtFile, DbtFiles
+from datapug_dbt.dbt_impact import _MANIFEST, _RESULTS
+from datapug_dbt.dbt_profiles import DbtTargetSettings
+from datapug_dbt.dbt_run import _preview
+from datapug_dbt.dbt_selector import SelectorScope, _downstream_closure_by_name, generate_dbt_build_plan
 from datapug.diff_state import DiffMode, DiffStateManager
 from datapug.engine.d1api import CloudflareD1
 from datapug.engine.datasources import DataSource, EngineError
 from datapug.engine.execute import _page_read_by_default, _pg_previewable
 from datapug.engine.pg_definition import _format_definition
-from datapug.lineage_diff import _load_manifest_json, analyze_lineage_diff
-from datapug.project_tools import CheckedFile, _sqlfmt_scope
+from datapug_dbt.lineage_diff import _load_manifest_json, analyze_lineage_diff
+from datapug_dbt.project_tools import CheckedFile, _sqlfmt_scope
 from datapug.shadow_git import (
     FileDiff,
     ShadowGitError,

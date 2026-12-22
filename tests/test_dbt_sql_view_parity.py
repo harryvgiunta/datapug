@@ -7,14 +7,14 @@ import pytest
 from textual.widgets import OptionList
 
 from datapug.completion.engine import complete
-from datapug.dbt_analysis import analyze_file, analyze_native_sql, documentation_projection
-from datapug.dbt_files import DbtFiles
-from datapug.dbt_index import DbtIndex
+from datapug_dbt.dbt_analysis import analyze_file, analyze_native_sql, documentation_projection
+from datapug_dbt.dbt_files import DbtFiles
+from datapug_dbt.dbt_index import DbtIndex
 from datapug.engine import refresh_source_schema
 from datapug.sql import ColumnDef, PgVisibility, SchemaContext, TableDef
 from datapug.tui.app import DataPugApp
-from datapug.tui.dbt_authoring import DbtProblems
-from datapug.tui.dbt_completion import complete_dbt_sql
+from datapug_dbt.tui.dbt_authoring import DbtProblems
+from datapug_dbt.tui.dbt_completion import complete_dbt_sql
 from datapug.tui.session import Session
 from tests.test_dbt_analysis import feedback_ready
 from tests.test_dbt_exchange import manifest, node, project, put

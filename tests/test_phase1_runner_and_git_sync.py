@@ -21,8 +21,8 @@ from datapug.command_runner import (
     run_command_interactive,
     run_command_streaming,
 )
-from datapug.dbt import DbtError
-from datapug.dbt_git import (
+from datapug_dbt.dbt import DbtError
+from datapug.git import (
     create_pull_request,
     detect_pr_host_cli,
     format_fetch_freshness,
@@ -519,7 +519,7 @@ async def test_tui_git_status_branch_switch_reconciles_open_editor(tmp_path):
 
 def test_command_runner_resolves_bare_executable_from_env_overrides_and_venv_dir(tmp_path):
     from datapug.command_runner import apply_dbt_runtime_to_spec, build_command_env, resolve_dbt_command_context
-    from datapug.dbt_profiles import DbtTargetSettings
+    from datapug_dbt.dbt_profiles import DbtTargetSettings
 
     root = project(tmp_path, extra={"profile": "demo"})
     venv = tmp_path / "custom_venv"
@@ -582,7 +582,7 @@ def test_command_runner_resolves_bare_executable_from_env_overrides_and_venv_dir
 
 
 def test_terminal_dbt_uses_project_uv_without_treating_uv_as_a_venv(tmp_path, monkeypatch):
-    from datapug import dbt_run
+    from datapug_dbt import dbt_run
     from datapug.command_runner import apply_dbt_runtime_to_spec, resolve_dbt_command_context
 
     root = project(tmp_path)
@@ -637,7 +637,7 @@ async def test_tui_command_runner_displays_resolved_dbt_runtime_and_target(tmp_p
 
 
 def test_git_stage_all_unstage_all_and_safe_discard(tmp_path):
-    from datapug.dbt_git import git_discard_path, git_stage_all, git_unstage_all
+    from datapug.git import git_discard_path, git_stage_all, git_unstage_all
 
     _, work, dbt_root = _init_repo_with_remote(tmp_path)
     put(dbt_root, "models/orders.sql", "select 2 as id\n")
@@ -812,7 +812,7 @@ def test_command_runner_cwd_relative_exe_invalid_runtime_refusal_and_unique_nest
 @pytest.mark.parametrize("mode", ["interactive", "non_interactive"])
 @async_test
 async def test_tui_terminal_dbt_protection_on_launch_and_rerun(tmp_path, monkeypatch, mode):
-    from datapug.dbt_profiles import DbtTargetSettings
+    from datapug_dbt.dbt_profiles import DbtTargetSettings
 
     for key in ("DBT_PROJECT_DIR", "DBT_PROFILE", "DBT_PROFILES_DIR", "DBT_TARGET"):
         monkeypatch.delenv(key, raising=False)
@@ -884,7 +884,7 @@ async def test_tui_terminal_dbt_protection_on_launch_and_rerun(tmp_path, monkeyp
 
 def test_terminal_dbt_protection_resolves_output_identity_and_overrides(tmp_path, monkeypatch):
     from datapug.command_runner import apply_dbt_runtime_to_spec, resolve_dbt_command_context
-    from datapug.dbt_profiles import DbtTargetSettings
+    from datapug_dbt.dbt_profiles import DbtTargetSettings
 
     monkeypatch.delenv("DBT_PROFILE", raising=False)
     monkeypatch.delenv("DBT_PROJECT_DIR", raising=False)
@@ -923,7 +923,7 @@ def test_terminal_dbt_protection_resolves_output_identity_and_overrides(tmp_path
 
 @async_test
 async def test_tui_command_rerun_revalidates_modified_task_trust_and_current_target(tmp_path):
-    from datapug.dbt_profiles import DbtTargetSettings
+    from datapug_dbt.dbt_profiles import DbtTargetSettings
 
     root = project(tmp_path, extra={"profile": "demo"})
     put(
@@ -983,7 +983,7 @@ async def test_tui_command_rerun_revalidates_modified_task_trust_and_current_tar
 
 
 def test_pr_creation_revalidates_branch_and_remote_urls_sanitize_credentials(tmp_path):
-    from datapug.dbt_git import create_pull_request, git_remote_urls
+    from datapug.git import create_pull_request, git_remote_urls
 
     _, work, dbt_root = _init_repo_with_remote(tmp_path)
     _run_git(work, "remote", "add", "fork", "https://user:supersecret@github.com/org/fork.git")
@@ -1261,7 +1261,7 @@ async def test_tui_cancelled_and_timed_out_commands_reconcile_partial_file_edits
 
 @async_test
 async def test_tui_timed_out_git_commit_hook_reconciles_clean_buffer(tmp_path, monkeypatch):
-    from datapug import dbt_git
+    from datapug import git as dbt_git
     from datapug.tui.git_status import GitStatusScreen
 
     _, work, dbt_root = _init_repo_with_remote(tmp_path)

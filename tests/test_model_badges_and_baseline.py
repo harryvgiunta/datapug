@@ -12,16 +12,16 @@ import httpx
 import yaml
 from textual.widgets import Button, Checkbox, Input, Static, TabbedContent, TextArea, Tree
 
-from datapug import dbt_run
+from datapug_dbt import dbt_run
 from datapug.ai import client
-from datapug.dbt_files import DbtFiles
-from datapug.dbt_index import DbtIndex
+from datapug_dbt.dbt_files import DbtFiles
+from datapug_dbt.dbt_index import DbtIndex
 from datapug.diff_state import DiffMode, DiffStateManager
-from datapug.lineage_diff import NodeDiffStatus, analyze_lineage_diff
-from datapug.run_history import RunNode, RunRecord
+from datapug_dbt.lineage_diff import NodeDiffStatus, analyze_lineage_diff
+from datapug_dbt.run_history import RunNode, RunRecord
 from datapug.tui.app import DataPugApp
 from datapug.tui.diff_view import BranchCompareScreen, UnifiedDiffBar
-from datapug.tui.lineage_inspector import DbtLineage, LineageRow
+from datapug_dbt.tui.lineage_inspector import DbtLineage, LineageRow
 from datapug.tui.session import Session
 from tests.test_ai_client import completed, stream_response
 from tests.test_dbt_run import _artifacts, _event

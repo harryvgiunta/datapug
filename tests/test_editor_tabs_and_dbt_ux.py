@@ -8,13 +8,13 @@ from dataclasses import replace
 import pytest
 from textual.widgets import Button, Input, OptionList, Select, Static, TabbedContent, TextArea, Tree
 
-from datapug import dbt_run
-from datapug.dbt_files import DbtFiles
-from datapug.dbt_index import DbtIndex
-from datapug.dbt_model_tests import collect_model_tests, format_test_detail
-from datapug.run_history import RunNode, RunRecord
+from datapug_dbt import dbt_run
+from datapug_dbt.dbt_files import DbtFiles
+from datapug_dbt.dbt_index import DbtIndex
+from datapug_dbt.dbt_model_tests import collect_model_tests, format_test_detail
+from datapug_dbt.run_history import RunNode, RunRecord
 from datapug.tui.app import DataPugApp
-from datapug.tui.dbt_model_tests import ModelTestsScreen
+from datapug_dbt.tui.dbt_model_tests import ModelTestsScreen
 from datapug.tui.query_editor import RelationHover
 from datapug.tui.session import Session
 from tests.test_alias_navigation_tui import cell

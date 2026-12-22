@@ -10,15 +10,15 @@ import yaml
 from textual.widgets import Button, Static, TextArea
 
 from datapug.ai import client
-from datapug.ai.evidence import (ModelFixture, failure_preview, fixture_models, parse_regression,
+from datapug_dbt.ai.evidence import (ModelFixture, failure_preview, fixture_models, parse_regression,
                                 resource_preview, verification_outcome)
-from datapug.dbt import DbtError
-from datapug.dbt_files import DbtFiles, file_revision
-from datapug.dbt_index import DbtIndex
-from datapug.dbt_run import DbtNodeResult, DbtRun, DbtRunResult
+from datapug_dbt.dbt import DbtError
+from datapug_dbt.dbt_files import DbtFiles, file_revision
+from datapug_dbt.dbt_index import DbtIndex
+from datapug_dbt.dbt_run import DbtNodeResult, DbtRun, DbtRunResult
 from datapug.tui.app import DataPugApp
-from datapug.tui.dbt import DbtRunScreen
-from datapug.tui.evidence import RegressionScreen, review_plan_node
+from datapug_dbt.tui.dbt import DbtRunScreen
+from datapug_dbt.tui.evidence import RegressionScreen, review_plan_node
 from datapug.tui.session import Session
 from tests.test_ai_tabs import ConversationHost, async_test, session
 from tests.test_dbt_investigation import KEY, TEST_ID, open_report, report

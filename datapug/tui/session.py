@@ -26,7 +26,7 @@ from pathlib import Path
 from sys import getsizeof
 from threading import Event, Lock, RLock
 from types import EllipsisType
-from typing import TypeGuard
+from typing import Any, TypeGuard
 from uuid import uuid4
 
 from datapug.ai.client import AIConfig, AIUsage, UsageCallback
@@ -36,12 +36,13 @@ from datapug.completion.lineage import projection_origins
 from datapug.completion.models import CompletionStyle
 from datapug.credentials import CredentialError
 from datapug.cte_selection import rendered_cte_query
-from datapug.dbt import DbtError, DbtProject, has_query_jinja
-from datapug.dbt_files import DbtFiles
-from datapug.dbt_preferences import DbtPreferences
-from datapug.dbt_profiles import DbtTarget, DbtTargetSettings, postgres_connection
-from datapug.dbt_run import DbtRun, DbtRuntime
-from datapug.managed_profile import ManagedProfile, PostgresConnection
+from datapug.extensions import (
+    DbtPreferences,
+    dbt_extension_installed,
+    get_dbt_extension,
+    require_dbt_extension,
+)
+from datapug.fs import ProjectError as DbtError
 
 from datapug.engine import (
     DataSource, EngineError, add_d1_source, add_parquet_source, add_postgres_source,
@@ -62,7 +63,7 @@ from datapug.repo_formatting import (
 from datapug.source_keys import POSTGRES_FIELDS, connection_template, is_d1_key, profile_key, split_workspace_key, workspace_key
 from datapug.sql import (
     FnDef, PgVisibility, SQLDocument, SQLEdit, SchemaContext, SqlError, TableDef, copied_span, function_query,
-    lex_sql, line_column, open_tables, parse_parameters, parse_sql, quote_identifier,
+    has_query_jinja, lex_sql, line_column, open_tables, parse_parameters, parse_sql, quote_identifier,
     relation_parts, statement_ranges, statement_spans, validate_function,
 )
 from datapug.storage import (
@@ -517,7 +518,7 @@ class Session:
         self.workspace = deepcopy(self._workspace.document)
         # Canonicalize legacy paths lazily, never on startup or on every editor event.
         self._dbt_roots: dict[str, str] = {p["home"]: p["home"] for p in self.workspace["dbt_projects"].values()}
-        self._dbt_password_grants: dict[str, tuple[str, Path, str, DbtTarget, DbtRuntime]] = {}
+        self._dbt_password_grants: dict[str, tuple[str, Path, str, Any, Any]] = {}
         empty = _empty_selection(self.workspace["source_workspaces"].get(self.workspace["source"], {}))
         if not empty:
             if self.workspace["document"] is None:
@@ -630,6 +631,8 @@ class Session:
     @property
     def dbt_enabled(self) -> bool:
         """Whether this source workspace may use the dbt integration."""
+        if not dbt_extension_installed():
+            return False
         state = self.workspace["source_workspaces"].get(self.source_key(), {})
         return state.get("dbt_enabled", bool(state.get("dbt_project_dir")))
 
@@ -742,7 +745,10 @@ class Session:
         project = self.workspace["dbt_projects"].get(normcase(self._dbt_root(home)), {})
         return project.get("links", {}).get(protection_key, "")
 
-    def dbt_target_settings(self, home: str, source_id: str | None = None) -> DbtTargetSettings:
+    def dbt_target_settings(self, home: str, source_id: str | None = None) -> Any:
+        ext = get_dbt_extension()
+        if ext is None:
+            return None
         key = self.source_key(source_id)
         state = self.workspace["source_workspaces"].get(key, {})
         selected = state.get("dbt_project_dir", "")
@@ -750,7 +756,7 @@ class Session:
         root = self._dbt_root(home, resolve=resolve)
         matches = home == selected or (root and normcase(root) == normcase(self._dbt_root(selected, resolve=resolve)))
         override = state.get("dbt_target_override", "") if matches else ""
-        return DbtTargetSettings(self.dbt_project_config(home, key).profiles_path, override)
+        return ext.target_settings_class()(self.dbt_project_config(home, key).profiles_path, override)
 
     @property
     def dbt_sources_path(self) -> str:
@@ -782,13 +788,16 @@ class Session:
             return f"{field('database')} / {field('schema')}"
         return f"database {field('database')} · schema {field('schema')} · login role {field('user')}"
 
-    def check_dbt_dispatch(self, target: DbtTarget | None) -> None:
+    def check_dbt_dispatch(self, target: Any) -> None:
         if target and target.protection_key in self.workspace["protected_dbt_outputs"]:
             raise DbtError(f"PROTECTED dbt target {target.name!r}: command blocked. "
                            "Project macros and hooks cannot be guaranteed read-only. Choose an unprotected target.")
 
-    def _paired_dbt_login(self, run: DbtRun) -> dict | None:
+    def _paired_dbt_login(self, run: Any) -> dict | None:
         """Only a private, unchanged output paired with this exact native login is eligible."""
+        ext = get_dbt_extension()
+        if ext is None:
+            return None
         target, key = run.target, self.source_key()
         if (not self.dbt_enabled or not target or not target.missing_password_env
                 or self.dbt_link(str(run.root), target.protection_key) != key):
@@ -796,13 +805,18 @@ class Session:
         saved = next((p for p in self.postgres_profiles if profile_key(p) == key), None)
         if saved is None or saved.get("credentials_missing"):
             return None
+        managed_mod = ext.managed_profile_module()
+        profiles_mod = ext.dbt_profiles_module()
+        files_mod = ext.dbt_files_module()
+        ManagedProfile = managed_mod.ManagedProfile
+        PostgresConnection = managed_mod.PostgresConnection
         try:
-            profile = ManagedProfile.review(DbtFiles(run.root), self.storage_path)
+            profile = ManagedProfile.review(files_mod.DbtFiles(run.root), self.storage_path)
             if (profile.path.parent != target.profiles_dir or profile.name != target.profile
                     or profile.revision != target.profile_revision or profile.project_revision != run.project_revision):
                 return None
             # The build schema may differ. Server, database, login and TLS must not.
-            route = postgres_connection(target, os.environ)
+            route = profiles_mod.postgres_connection(target, os.environ)
             expected = PostgresConnection.from_template({"kind": "postgres-live", **route})
             if expected != PostgresConnection.from_template({"kind": "postgres-live", **saved}):
                 return None
@@ -813,13 +827,13 @@ class Session:
             return None
         return saved
 
-    def dbt_password_granted(self, root: Path, revision: str, target: DbtTarget, runtime: DbtRuntime) -> bool:
+    def dbt_password_granted(self, root: Path, revision: str, target: Any, runtime: Any) -> bool:
         return self._dbt_password_grants.get(target.protection_key) == (self.source_key(), root, revision, target, runtime)
 
-    def can_share_dbt_password(self, run: DbtRun) -> bool:
+    def can_share_dbt_password(self, run: Any) -> bool:
         return run.verb == "debug" and self._paired_dbt_login(run) is not None
 
-    def approve_dbt_password(self, run: DbtRun) -> None:
+    def approve_dbt_password(self, run: Any) -> None:
         """Remember consent, not a password. Never inherit consent from the workspace pairing alone."""
         self.check_dbt_dispatch(run.target)
         if not run.target or not self.can_share_dbt_password(run):
@@ -828,14 +842,14 @@ class Session:
             self.source_key(), run.root, run.project_revision, run.target, run.runtime,
         )
 
-    def _dbt_password(self, run: DbtRun) -> str:
+    def _dbt_password(self, run: Any) -> str:
         self.check_dbt_dispatch(run.target)
         if (run.target and self.dbt_password_granted(run.root, run.project_revision, run.target, run.runtime)
                 and (saved := self._paired_dbt_login(run)) is not None):
             return saved["password"]
         raise DbtError("The paired PostgreSQL login or profile changed. Reopen dbt debug.")
 
-    def with_dbt_password(self, run: DbtRun) -> DbtRun:
+    def with_dbt_password(self, run: Any) -> Any:
         """Bind only an approved interactive dbt command, never a shell, task, or chat request."""
         target = run.target
         if target and target.missing_password_env and not run.dispatch_guard:
@@ -872,9 +886,10 @@ class Session:
                 choices[key] = (f"{caption} · workspace {fingerprint}", source_id)
         return choices
 
-    def dbt_project(self, directory: str, source: DataSource | None = None) -> DbtProject:
+    def dbt_project(self, directory: str, source: DataSource | None = None) -> Any:
+        ext = require_dbt_extension()
         source = self.source if source is None else source
-        project = DbtFiles(directory)
+        project = ext.dbt_files_module().DbtFiles(directory)
         settings = self.dbt_target_settings(str(project.root), source.id)
         target = settings.resolve(project.root, project.config, for_artifacts=True)
         if target and target.adapter == source.dialect == "postgres":
@@ -882,7 +897,7 @@ class Session:
             if target.database and database and target.database != database:
                 raise DbtError(f"dbt target {target.name!r} uses database {target.database!r}, but this workspace "
                                f"uses {database!r}. Check the dbt target.")
-        return DbtProject(project.root, dialect=source.dialect, target=target)
+        return ext.dbt_module().DbtProject(project.root, dialect=source.dialect, target=target)
 
     @property
     def history(self) -> list[HistoryEntry]:
@@ -1186,7 +1201,7 @@ class Session:
         key = self.source_key() if source_key is None else source_key
         with self._workspace_lock:
             state = self.workspace["source_workspaces"].get(key, {})
-            enabled = state.get("dbt_enabled", bool(state.get("dbt_project_dir")))
+            enabled = dbt_extension_installed() and state.get("dbt_enabled", bool(state.get("dbt_project_dir")))
             target_home = home or state.get("dbt_project_dir", "")
             mode = state.get("repo_formatter_mode", "auto")
             if mode not in REPO_FORMATTER_MODE_KEYS:
@@ -2733,6 +2748,10 @@ class Session:
         if (not authored_model and dbt_preview is None
                 and not has_query_jinja(doc, dialect=source.dialect, dbt_file=bool(dbt_path))):
             return doc, False
+        if not dbt_extension_installed():
+            raise _RunSetupError(
+                "dbt Jinja rendering requires the official datapug-dbt extension (install datapug-dbt)."
+            )
         state = self.workspace["source_workspaces"].get(self._source_identity(source), {})
         home = state.get("dbt_project_dir", "")
         if not state.get("dbt_enabled", bool(home)):

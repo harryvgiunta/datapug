@@ -2,8 +2,8 @@
 import pytest
 import yaml
 
-from datapug.yaml_form import YamlFormDocument, YamlFormError
-from datapug.yaml_test_cells import TEST_NAMES, append_test_row, display_test, edit_test, table_details
+from datapug_dbt.yaml_form import YamlFormDocument, YamlFormError
+from datapug_dbt.yaml_test_cells import TEST_NAMES, append_test_row, display_test, edit_test, table_details
 
 
 def _test(source: str):

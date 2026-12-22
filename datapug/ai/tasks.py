@@ -6,10 +6,9 @@ from importlib import resources
 import json
 from typing import Literal
 
-from datapug.dbt_preferences import DbtPreferences
+from datapug.extensions import DbtPreferences, get_dbt_extension, get_registry
 from datapug.sql import SchemaContext, format_parameters, relation_parts
 from .catalog import index_metadata
-from .dbt_validation import JINJA_GUIDANCE
 from .omp_rpc import NATIVE_OMP_TOOLS
 from .sql_guidance import SQL_ALIAS_GUIDANCE
 
@@ -30,6 +29,12 @@ def model_guidance(preferences: DbtPreferences) -> str:
 
 
 RequestClass = Literal["agent", "utility", "evidence"]
+
+CORE_SKILLS: tuple[str, ...] = (
+    "sql-authoring",
+    "local-function-authoring",
+    "diagnostic-repair",
+)
 
 BUNDLED_SKILLS: tuple[str, ...] = (
     "sql-authoring",
@@ -85,13 +90,20 @@ class TaskEnvelope:
     restricted_folders: tuple[str, ...] = ()
 
 
+def _skill_sources() -> dict[str, str]:
+    sources = {name: "datapug.ai.skills" for name in CORE_SKILLS}
+    sources.update(get_registry().skill_packages())
+    return sources
+
+
 def load_skill(name: str) -> SkillInfo | None:
-    """Load one bundled SKILL.md via importlib.resources (wheel-safe)."""
-    if name not in BUNDLED_SKILLS:
+    """Load one bundled or extension-contributed SKILL.md via importlib.resources (wheel-safe)."""
+    package = _skill_sources().get(name)
+    if package is None:
         return None
     try:
-        raw = resources.files("datapug.ai.skills").joinpath(name, "SKILL.md").read_text(encoding="utf-8")
-    except (OSError, FileNotFoundError):
+        raw = resources.files(package).joinpath(name, "SKILL.md").read_text(encoding="utf-8")
+    except (OSError, FileNotFoundError, ModuleNotFoundError):
         return None
     desc = ""
     body = raw
@@ -107,8 +119,11 @@ def load_skill(name: str) -> SkillInfo | None:
 
 
 def list_skills() -> tuple[SkillInfo, ...]:
+    sources = _skill_sources()
+    ordered = [name for name in BUNDLED_SKILLS if name in sources]
+    ordered.extend(name for name in sources if name not in ordered)
     items: list[SkillInfo] = []
-    for name in BUNDLED_SKILLS:
+    for name in ordered:
         info = load_skill(name)
         if info is not None:
             items.append(info)
@@ -157,7 +172,9 @@ def build_append_system_prompt(envelope: TaskEnvelope) -> str:
         )
         if envelope.dbt_cli_hint:
             parts.append(f"To run dbt via `bash`, use: {envelope.dbt_cli_hint}")
-        parts.append(JINJA_GUIDANCE)
+        dbt_ext = get_dbt_extension()
+        if dbt_ext is not None and (jinja_note := dbt_ext.jinja_guidance()):
+            parts.append(jinja_note)
         prefs_note = model_guidance(envelope.dbt_preferences)
         if prefs_note:
             parts.append(prefs_note)

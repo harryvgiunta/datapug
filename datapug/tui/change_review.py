@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import asyncio
 from dataclasses import dataclass
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 from rich.text import Text
 from textual import on
@@ -12,17 +12,17 @@ from textual.containers import Horizontal, Vertical
 from textual.widgets import Button, OptionList, Static
 from textual.widgets.option_list import Option
 
-from datapug.dbt import DbtError
-from datapug.dbt_files import DbtFiles
-from datapug.dbt_git import GitChange, GitStatus
 from datapug.diff_state import DiffMode
-from datapug.lineage_diff import ReviewSelection
+from datapug.extensions import get_dbt_extension
+from datapug.fs import ProjectError as DbtError, open_project_files
+from datapug.git import GitChange, GitStatus
 from datapug.shadow_git import AITurnRecord, FileDiff
 
-from .dbt import DbtDiffScreen
+from .dialogs import DiffDialog as DbtDiffScreen
 from .git_sidebar import GitSidebar
 from .git_status import _display, working_patch
-from .model_badges import WorkspaceModelBadges
+
+WorkspaceModelBadges = Any
 
 if TYPE_CHECKING:
     from .app import DataPugApp
@@ -254,7 +254,9 @@ class ChangeReview(Vertical):
                 ide._set_status("Exit Branch Compare before reviewing local AI edits.")
                 return
             try:
-                file = DbtFiles(ide._dbt_home).editable_path(item.path)
+                project = open_project_files(ide._dbt_home, require_project=True)
+                assert project is not None
+                file = project.editable_path(item.path)
             except (DbtError, OSError):
                 if item.turn is not None:
                     self._show_turn_diff()
@@ -271,7 +273,9 @@ class ChangeReview(Vertical):
                 self._show_diff()
                 return
             try:
-                file = DbtFiles(ide._dbt_home).editable_path(item.path)
+                project = open_project_files(ide._dbt_home, require_project=True)
+                assert project is not None
+                file = project.editable_path(item.path)
                 if not item.draft and not file.is_file():
                     self._show_diff()
                     return
@@ -346,7 +350,8 @@ class ChangeReview(Vertical):
         manager = self.ide.diff_controller.cached_manager()
         files: dict[str, FileDiff] = {}
         try:
-            project = DbtFiles(self.ide._dbt_home)
+            project = open_project_files(self.ide._dbt_home, require_project=True)
+            assert project is not None
         except (DbtError, OSError) as exc:
             self.ide._set_status(str(exc))
             return
@@ -376,4 +381,9 @@ class ChangeReview(Vertical):
         if not files:
             self.ide._set_status("No editable dbt project files in this selection.")
             return
+        dbt_ext = get_dbt_extension()
+        if dbt_ext is None:
+            self.ide._set_status("dbt build selection requires the datapug-dbt extension.")
+            return
+        ReviewSelection = dbt_ext.lineage_diff_module().ReviewSelection
         self.ide.diff_controller.open_dbt_build_selector(review=ReviewSelection(self._mode, files, {}))

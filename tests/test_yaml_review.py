@@ -4,8 +4,8 @@ from itertools import permutations
 
 import pytest
 
-from datapug.dbt import DbtError
-from datapug.yaml_review import EntryKey, apply_entry, changed_entries
+from datapug_dbt.dbt import DbtError
+from datapug_dbt.yaml_review import EntryKey, apply_entry, changed_entries
 
 ORDERS = ('source', 'raw', 'orders')
 USERS = ('source', 'raw', 'users')

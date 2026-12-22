@@ -30,7 +30,6 @@ from textual.worker import Worker
 
 from datapug.ai import client
 from datapug.ai.diagnostics import AIDiagnostics, secret_forms
-from datapug.ai.evidence import Attachment, EVIDENCE_SYSTEM, reviewed_answer
 from datapug.ai.host_tools import FunctionDraftUpdate, HostToolBroker, ToolReceipt
 from datapug.ai.rpc_forms import (
     FormField,
@@ -42,15 +41,16 @@ from datapug.ai.rpc_forms import (
 from datapug.ai.runtime import OmpSessionRuntime, RuntimeEvent
 from datapug.ai.tasks import TaskEnvelope, build_turn_context, compose_turn_prompt
 from datapug.credentials import CredentialError
-from datapug.dbt import DbtError
-from datapug.dbt_files import DbtFiles
-from datapug.dbt_ignore import DbtIgnore
-from datapug.dbt_profiles import DbtTargetSettings
-from datapug.dbt_run_status import RunFixRequest, run_fix_prompt, run_fix_title
 from datapug.diff_state import DiffMode
+from datapug.extensions import get_dbt_extension
+from datapug.fs import ProjectError as DbtError, open_project_files
 from datapug.sql import FnDef, format_parameters
 from .editing import DraftTextArea
 from .review_controls import ReviewButton
+
+Attachment = Any
+DbtTargetSettings = Any
+RunFixRequest = Any
 
 if TYPE_CHECKING:
     from .app import DataPugApp
@@ -912,9 +912,14 @@ class AIChats:
             )
 
     def _run_fix_is_ignored_only(self, request: RunFixRequest) -> bool:
+        dbt_ext = get_dbt_extension()
+        if dbt_ext is None:
+            return False
         try:
-            project = DbtFiles(request.project)
-            ignored = DbtIgnore(project)
+            project = open_project_files(request.project)
+            if project is None:
+                return False
+            ignored = dbt_ext.ignore_class()(project)
         except (DbtError, OSError):
             return False
         path_count = 0
@@ -1023,6 +1028,12 @@ class AIChats:
 
         # Evidence-attached sends stay on isolated stateless single-shot transport (zero history, zero tools).
         if attachment is not None:
+            dbt_ext = get_dbt_extension()
+            if dbt_ext is None:
+                chat.status_text = "Evidence review requires the datapug-dbt extension."
+                self.changed(chat)
+                return False
+            ai_evidence, _ = dbt_ext.evidence_module()
             try:
                 attachment.check()
             except DbtError as exc:
@@ -1030,7 +1041,7 @@ class AIChats:
                 self.changed(chat)
                 return False
             messages = [
-                {"role": "system", "content": EVIDENCE_SYSTEM},
+                {"role": "system", "content": ai_evidence.EVIDENCE_SYSTEM},
                 {
                     "role": "user",
                     "content": json.dumps(
@@ -1332,9 +1343,10 @@ class AIChats:
         )
         chat.turns += 1
         if chat.title == "New chat":
+            dbt_ext = get_dbt_extension()
             chat.title = (
                 ({"advice": "Problem guidance", "repair": "Fix problem"}.get(problem) if problem is not None else None)
-                or (run_fix_title(run_fix) if run_fix is not None else None)
+                or (dbt_ext.run_status_module().run_fix_title(run_fix) if run_fix is not None and dbt_ext is not None else None)
                 or " ".join(prompt.split())[:80]
             )
         chat.pending_prompt = "" if problem or run_fix else prompt
@@ -1613,8 +1625,12 @@ class AIChats:
                     and chat.attachment is attachment
                 )
 
+            dbt_ext = get_dbt_extension()
+            if dbt_ext is None:
+                raise DbtError("Evidence review requires the datapug-dbt extension.")
+            ai_evidence, _ = dbt_ext.evidence_module()
             attachment.check()
-            answer = await reviewed_answer(config, messages, current, on_usage)
+            answer = await ai_evidence.reviewed_answer(config, messages, current, on_usage)
             attachment.check()
             chat.transcript += f"Assistant ({attachment.label}): {answer}\n\n"
             chat.pending_prompt = ""
@@ -2798,10 +2814,15 @@ class AIPanel(Vertical):
             self.app._flush_workspace()
             target = self._editor_target()
         provider = self.session.ai_provider_revision
+        dbt_ext = get_dbt_extension()
+        if dbt_ext is None:
+            self.app.notify("dbt run fixes require the datapug-dbt extension.")
+            return
+        run_status = dbt_ext.run_status_module()
         chat = self.manager.create(target, visible=True)
-        chat.title = run_fix_title(request)
+        chat.title = run_status.run_fix_title(request)
         self._show_chat(chat, target)
-        prompt = run_fix_prompt(request)
+        prompt = run_status.run_fix_prompt(request)
 
         def launch(retries: int = 2) -> None:
             if (
@@ -2841,9 +2862,10 @@ class AIPanel(Vertical):
             self.chat.attachment = None
             self._status("Evidence detached. Normal agent chat context will be used.")
         elif not self.busy and self.snapshot().dbt_home and not self.snapshot().unavailable:
-            from .evidence import ResourcePicker
-
-            self.app.push_screen(ResourcePicker(self))
+            dbt_ext = get_dbt_extension()
+            if dbt_ext is not None:
+                _, tui_evidence = dbt_ext.evidence_module()
+                self.app.push_screen(tui_evidence.ResourcePicker(self))
 
     def _status(self, text: str) -> None:
         if self.chat is not None:

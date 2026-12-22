@@ -8,18 +8,18 @@ import pytest
 import yaml
 from textual.widgets import Button, Input, Static
 
-from datapug import dbt_impact, dbt_run
-from datapug.dbt import DbtError
-from datapug.dbt_files import DbtFiles
-from datapug.dbt_impact import (
+from datapug_dbt import dbt_impact, dbt_run
+from datapug_dbt.dbt import DbtError
+from datapug_dbt.dbt_files import DbtFiles
+from datapug_dbt.dbt_impact import (
     DataChange, DataDiffSample, RowDiffSample, compare_materializations, model_impact, sample_materialization_changes,
 )
-from datapug.dbt_index import DbtIndex
-from datapug.dbt_profiles import DbtTargetSettings, postgres_route
+from datapug_dbt.dbt_index import DbtIndex
+from datapug_dbt.dbt_profiles import DbtTargetSettings, postgres_route
 from datapug.engine import execute_sql, transaction_open
 from datapug.sql import SchemaContext, relation_name
 from datapug.tui.app import DataPugApp
-from datapug.tui.dbt_impact import DbtImpactScreen
+from datapug_dbt.tui.dbt_impact import DbtImpactScreen
 from datapug.tui.editing import DraftTextArea
 from datapug.tui.session import Session
 from tests.test_dbt_exchange import project, put
@@ -489,7 +489,7 @@ def test_live_sampling_schema_drift_caps_empty_and_key_guards(tmp_path, postgres
 
 def test_parse_comparison_keys_and_diff_row_payloads():
     from decimal import Decimal
-    from datapug.dbt_impact import diff_row_payloads, parse_comparison_keys
+    from datapug_dbt.dbt_impact import diff_row_payloads, parse_comparison_keys
 
     assert parse_comparison_keys('id') == ('id',)
     assert parse_comparison_keys('order_id, line_no') == ('order_id', 'line_no')
@@ -525,8 +525,8 @@ def test_parse_comparison_keys_and_diff_row_payloads():
 def test_composite_key_comparison_and_bounded_row_drilldown(tmp_path, monkeypatch):
     from types import SimpleNamespace
     import psycopg.sql as pg
-    from datapug import dbt_impact
-    from datapug.dbt_impact import DataDiffSample, sample_materialization_changes
+    from datapug_dbt import dbt_impact
+    from datapug_dbt.dbt_impact import DataDiffSample, sample_materialization_changes
     from datapug.engine import DataSource
 
     root = project(tmp_path, extra={'profile': 'demo'})

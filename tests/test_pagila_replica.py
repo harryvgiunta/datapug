@@ -5,8 +5,8 @@ import sqlite3
 
 import pytest
 
-from datapug.dbt_setup import setup_directory
-from datapug.pagila_project import load_pagila
+from datapug_dbt.dbt_setup import setup_directory
+from datapug_dbt.pagila_project import load_pagila
 
 
 @pytest.fixture

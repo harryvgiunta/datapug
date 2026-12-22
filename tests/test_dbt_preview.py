@@ -5,8 +5,8 @@ from uuid import uuid4
 
 import pytest
 
-from datapug.dbt import DbtError
-from datapug.dbt_preview import dbt_preview_query
+from datapug_dbt.dbt import DbtError
+from datapug_dbt.dbt_preview import dbt_preview_query
 
 
 def test_preview_keeps_compiled_dependencies_and_quoted_cte_identity():
@@ -54,10 +54,10 @@ def test_postgres_dbt_build_and_preview_exact_model(tmp_path, monkeypatch):
     import psycopg
     from psycopg import sql
 
-    from datapug.dbt_files import file_revision
-    from datapug.dbt_profiles import DbtTargetSettings
-    from datapug.dbt_run import prepare_dbt_run
-    from datapug.dbt_setup import _profile
+    from datapug_dbt.dbt_files import file_revision
+    from datapug_dbt.dbt_profiles import DbtTargetSettings
+    from datapug_dbt.dbt_run import prepare_dbt_run
+    from datapug_dbt.dbt_setup import _profile
 
     root = tmp_path / "project"
     (root / "models").mkdir(parents=True)
@@ -104,9 +104,9 @@ def test_sqlite_authored_model_scratch_and_test_preview_without_materialization(
 
     import yaml
 
-    from datapug.dbt_profiles import DbtTargetSettings
-    from datapug.dbt_run import prepare_dbt_query_preview
-    from datapug.pagila_sqlite import SQLITE_UV_RUNTIME
+    from datapug_dbt.dbt_profiles import DbtTargetSettings
+    from datapug_dbt.dbt_run import prepare_dbt_query_preview
+    from datapug_dbt.pagila_sqlite import SQLITE_UV_RUNTIME
 
     monkeypatch.setenv('UV_OFFLINE', '1')
     root = tmp_path / 'preview project'

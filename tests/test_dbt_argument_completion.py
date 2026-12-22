@@ -3,11 +3,11 @@ from __future__ import annotations
 
 import pytest
 
-from datapug.dbt_files import DbtFiles
-from datapug.dbt_index import DbtIndex
+from datapug_dbt.dbt_files import DbtFiles
+from datapug_dbt.dbt_index import DbtIndex
 from datapug.sql import SchemaContext
-from datapug.tui.dbt_completion import complete_dbt_sql
-from datapug.tui.dbt_model_completion import complete_dbt
+from datapug_dbt.tui.dbt_completion import complete_dbt_sql
+from datapug_dbt.tui.dbt_model_completion import complete_dbt
 from tests.test_dbt_exchange import project, put
 
 pytestmark = pytest.mark.intellisense

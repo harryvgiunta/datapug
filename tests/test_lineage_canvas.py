@@ -9,8 +9,8 @@ from textual import events, on
 from textual.app import App, ComposeResult
 from textual.widgets import Button, Input, OptionList, Static
 
-from datapug.dbt_lineage import LineageGraph
-from datapug.tui.lineage_canvas import DagView, LineageCanvas
+from datapug_dbt.dbt_lineage import LineageGraph
+from datapug_dbt.tui.lineage_canvas import DagView, LineageCanvas
 from tests.test_dbt_lineage import analyzed, indexed, key
 
 

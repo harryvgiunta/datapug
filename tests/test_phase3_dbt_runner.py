@@ -11,13 +11,13 @@ from time import time
 import pytest
 from textual.widgets import Button, Input, Select, Switch
 
-from datapug.dbt import DbtError
-from datapug.dbt_profiles import DbtTargetSettings
-from datapug.dbt_run import DbtRuntime, prepare_dbt_run
-from datapug.run_history import RunHistory, RunNode, RunRecord
+from datapug_dbt.dbt import DbtError
+from datapug_dbt.dbt_profiles import DbtTargetSettings
+from datapug_dbt.dbt_run import DbtRuntime, prepare_dbt_run
+from datapug_dbt.run_history import RunHistory, RunNode, RunRecord
 from datapug.tui.app import DataPugApp
-from datapug.tui.dbt import DbtFullRefreshConfirmScreen, DbtRunOperationScreen, DbtRunOptionsForm
-from datapug.tui.model_badges import collect_workspace_badges
+from datapug_dbt.tui.dbt import DbtFullRefreshConfirmScreen, DbtRunOperationScreen, DbtRunOptionsForm
+from datapug_dbt.tui.model_badges import collect_workspace_badges
 from datapug.tui.session import Session
 from tests.test_dbt_exchange import project, put
 from tests.test_native_tui import async_test
@@ -45,7 +45,7 @@ def _project_with_profile(tmp_path: Path) -> tuple[Path, DbtTargetSettings]:
 
 def test_argument_builder_and_flag_validation_for_phase3_commands(tmp_path):
     root, settings = _project_with_profile(tmp_path)
-    from datapug.dbt_files import DbtFiles
+    from datapug_dbt.dbt_files import DbtFiles
     rev = DbtFiles(root).read("models/orders.sql").revision
     assert rev
 

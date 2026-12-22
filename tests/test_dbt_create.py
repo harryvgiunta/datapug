@@ -7,10 +7,10 @@ from pathlib import Path
 
 import pytest
 
-from datapug.dbt import DbtError
-from datapug.dbt_create import ArtifactFolder, create_project_file, project_file_destination
-from datapug.dbt_edits import DbtDraft, save_dbt_drafts
-from datapug.dbt_files import DbtFile, DbtFiles, file_revision
+from datapug_dbt.dbt import DbtError
+from datapug_dbt.dbt_create import ArtifactFolder, create_project_file, project_file_destination
+from datapug_dbt.dbt_edits import DbtDraft, save_dbt_drafts
+from datapug_dbt.dbt_files import DbtFile, DbtFiles, file_revision
 from tests.test_dbt_exchange import project, put
 
 

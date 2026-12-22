@@ -10,7 +10,7 @@ import psycopg
 import pytest
 
 from datapug.completion.engine import complete
-from datapug.dbt_analysis import analyze_native_sql
+from datapug_dbt.dbt_analysis import analyze_native_sql
 from datapug.engine import EngineError, refresh_source_schema
 from datapug.sql import ColumnDef, SchemaContext, TableDef
 from datapug.tui.app import DataPugApp

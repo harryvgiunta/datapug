@@ -880,7 +880,7 @@ def test_missing_git_executable_notifies_user_clearly(tmp_path, monkeypatch):
 
 def test_git_diff_debounces_while_typing_like_problems(tmp_path):
     """Typing a burst of keystrokes must not recompute/apply inline git diffs per keystroke."""
-    from datapug.tui import dbt_authoring
+    from datapug_dbt.tui import dbt_authoring
 
     repo = _make_dbt_repo(tmp_path / "shop")
 

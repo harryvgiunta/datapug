@@ -1,7 +1,7 @@
 import pytest
 
 from datapug.engine.datasources import EngineError
-from datapug.tui.dbt_maintenance_catalog import current_doc_schema
+from datapug_dbt.tui.dbt_maintenance_catalog import current_doc_schema
 
 
 def test_private_catalog_excludes_temporary_tables_and_preserves_editor_snapshot(parquet_source):

@@ -13,9 +13,9 @@ from jinja2 import Environment
 from textual.widgets import Button, Static, TextArea
 from textual.widgets.text_area import Selection
 
-from datapug import dbt_run
+from datapug_dbt import dbt_run
 from datapug.tui.app import DataPugApp
-from datapug.tui.dbt import DbtRunScreen
+from datapug_dbt.tui.dbt import DbtRunScreen
 from datapug.tui.query_toolbar import RunSplitButton
 from datapug.tui.results import ResultsTable
 from datapug.tui.session import Session

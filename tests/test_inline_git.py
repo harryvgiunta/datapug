@@ -7,9 +7,9 @@ from textual.app import App, ComposeResult
 from rich.cells import cell_len
 from textual.geometry import Offset
 
-from datapug.dbt import DbtError
-from datapug.dbt_files import DbtFiles
-from datapug.dbt_git import git_diff, inline_changes, inline_git_baseline
+from datapug_dbt.dbt import DbtError
+from datapug_dbt.dbt_files import DbtFiles
+from datapug.git import git_diff, inline_changes, inline_git_baseline
 from datapug.tui import inline_git
 from datapug.tui.inline_git import InlineGit
 from datapug.tui.query_editor import QueryTextArea

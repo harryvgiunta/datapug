@@ -10,6 +10,12 @@ resolution-markers = [
     "python_full_version < '3.14' and sys_platform != 'emscripten' and sys_platform != 'win32'",
 ]
 
+[manifest]
+members = [
+    "datapug",
+    "datapug-dbt",
+]
+
 [[package]]
 name = "agate"
 version = "1.9.1"
@@ -327,18 +333,14 @@ name = "datapug"
 version = "0.1.0"
 source = { editable = "." }
 dependencies = [
-    { name = "dbt-core" },
-    { name = "dbt-postgres" },
     { name = "duckdb" },
     { name = "httpx" },
-    { name = "jinja2" },
     { name = "keyring" },
     { name = "pathspec" },
     { name = "psycopg", extra = ["binary"] },
     { name = "pyarrow" },
     { name = "pyyaml" },
     { name = "rich" },
-    { name = "ruamel-yaml" },
     { name = "sqlglot" },
     { name = "textual" },
     { name = "xlsxwriter" },
@@ -346,24 +348,23 @@ dependencies = [
 
 [package.dev-dependencies]
 dev = [
+    { name = "datapug-dbt" },
+    { name = "dbt-core" },
+    { name = "dbt-postgres" },
     { name = "pyright" },
     { name = "pytest" },
 ]
 
 [package.metadata]
 requires-dist = [
-    { name = "dbt-core", specifier = "==1.12.7" },
-    { name = "dbt-postgres", specifier = "==1.11.0" },
     { name = "duckdb", specifier = "==1.5.5" },
     { name = "httpx", specifier = "==0.28.1" },
-    { name = "jinja2", specifier = "==3.1.6" },
     { name = "keyring", specifier = "==25.7.0" },
     { name = "pathspec", specifier = "==1.0.4" },
     { name = "psycopg", extras = ["binary"], specifier = "==3.3.6" },
     { name = "pyarrow", specifier = "==26.0.1" },
     { name = "pyyaml", specifier = "==6.0.3" },
     { name = "rich", specifier = "==15.0.0" },
-    { name = "ruamel-yaml", specifier = "==0.19.1" },
     { name = "sqlglot", specifier = "==30.33.0" },
     { name = "textual", specifier = "==8.2.7" },
     { name = "xlsxwriter", specifier = "==3.3.6" },
@@ -371,9 +372,44 @@ requires-dist = [
 
 [package.metadata.requires-dev]
 dev = [
+    { name = "datapug-dbt", editable = "packages/datapug-dbt" },
+    { name = "dbt-core", specifier = "==1.12.7" },
+    { name = "dbt-postgres", specifier = "==1.11.0" },
     { name = "pyright", specifier = "==1.1.414" },
     { name = "pytest", specifier = "==9.0.3" },
 ]
+
+[[package]]
+name = "datapug-dbt"
+version = "0.1.0"
+source = { editable = "packages/datapug-dbt" }
+dependencies = [
+    { name = "datapug" },
+    { name = "jinja2" },
+    { name = "pathspec" },
+    { name = "pyyaml" },
+    { name = "ruamel-yaml" },
+    { name = "sqlglot" },
+]
+
+[package.optional-dependencies]
+postgres = [
+    { name = "dbt-core" },
+    { name = "dbt-postgres" },
+]
+
+[package.metadata]
+requires-dist = [
+    { name = "datapug", editable = "." },
+    { name = "dbt-core", marker = "extra == 'postgres'", specifier = "==1.12.7" },
+    { name = "dbt-postgres", marker = "extra == 'postgres'", specifier = "==1.11.0" },
+    { name = "jinja2", specifier = "==3.1.6" },
+    { name = "pathspec", specifier = "==1.0.4" },
+    { name = "pyyaml", specifier = "==6.0.3" },
+    { name = "ruamel-yaml", specifier = "==0.19.1" },
+    { name = "sqlglot", specifier = "==30.33.0" },
+]
+provides-extras = ["postgres"]
 
 [[package]]
 name = "dbt-adapters"

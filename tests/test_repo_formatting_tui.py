@@ -10,11 +10,11 @@ import subprocess
 import pytest
 from textual.widgets import Button, Input, Select
 
-from datapug import project_tools as tools
+from datapug_dbt import project_tools as tools
 from datapug import repo_formatting as rf
 from datapug.tui.app import DataPugApp
-from datapug.tui.dbt_maintenance import ProjectMaintenanceScreen
-from datapug.tui.project_tools import ProjectToolsScreen, RepoFormatterTrustScreen
+from datapug_dbt.tui.dbt_maintenance import ProjectMaintenanceScreen
+from datapug_dbt.tui.project_tools import ProjectToolsScreen, RepoFormatterTrustScreen
 from datapug.tui.settings import SettingsScreen
 from tests.test_dbt_exchange import project, put
 from tests.test_dbt_workspace import open_home, select, workspace

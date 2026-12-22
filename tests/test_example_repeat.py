@@ -12,10 +12,10 @@ import httpx
 import pytest
 from textual.widgets import Button, Input, Static
 
-from datapug import pagila_sqlite
+from datapug_dbt import pagila_sqlite
 from datapug.ai import client
 from datapug.tui.app import DataPugApp
-from datapug.tui.dbt_setup import DbtSetupScreen, _example_directory
+from datapug_dbt.tui.dbt_setup import DbtSetupScreen, _example_directory
 from datapug.tui.session import Session
 from datapug.tui.setup_guide import ExampleProject, SetupGuide
 

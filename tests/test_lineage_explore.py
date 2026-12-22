@@ -4,12 +4,12 @@ from __future__ import annotations
 import pytest
 from textual.widgets import Static
 
-from datapug.dbt_lineage import LineageGraph
+from datapug_dbt.dbt_lineage import LineageGraph
 from datapug.line_patch import LinePatch
-from datapug.lineage_positions import LineagePositions
+from datapug_dbt.lineage_positions import LineagePositions
 from datapug.tui.app import DataPugApp
-from datapug.tui.lineage_explore import Neighborhood
-from datapug.tui.model_badges import WorkspaceModelBadges
+from datapug_dbt.tui.lineage_explore import Neighborhood
+from datapug_dbt.tui.model_badges import WorkspaceModelBadges
 from datapug.tui.session import Session
 from tests.test_dbt_analysis import feedback_ready
 from tests.test_dbt_lineage import indexed, key

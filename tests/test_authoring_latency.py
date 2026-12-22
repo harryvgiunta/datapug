@@ -1,8 +1,8 @@
 import pytest
 
-from datapug.dbt_files import DbtFiles
-from datapug.dbt_index import DbtIndex
-from datapug.dbt_model_overlay import model_overlay
+from datapug_dbt.dbt_files import DbtFiles
+from datapug_dbt.dbt_index import DbtIndex
+from datapug_dbt.dbt_model_overlay import model_overlay
 from datapug.engine import DataSource
 from datapug.sql import ColumnDef
 from datapug.tui import session as session_module
@@ -88,7 +88,7 @@ def test_history_ranking_only_parses_new_rows_and_rebinds_new_snapshot(tmp_path,
 
 def test_dbt_authoring_saved_uses_incremental_overlay_instead_of_full_rebuild(tmp_path):
     from types import SimpleNamespace
-    from datapug.tui.dbt_authoring import DbtAuthoring
+    from datapug_dbt.tui.dbt_authoring import DbtAuthoring
 
     root = project(tmp_path)
     put(root, 'models/orders.sql', 'select 1 as id\n')
@@ -115,7 +115,7 @@ def test_dbt_authoring_saved_uses_incremental_overlay_instead_of_full_rebuild(tm
 
 
 def test_model_overlay_survives_unrelated_warnings_but_bails_on_edited_path_or_limits(tmp_path):
-    from datapug.dbt_profiles import DbtTargetSettings
+    from datapug_dbt.dbt_profiles import DbtTargetSettings
 
     root = project(tmp_path)
     put(root, 'models/orders.sql', 'select 1 as id\n')

@@ -7,11 +7,11 @@ import os
 from pathlib import Path
 import pytest
 
-from datapug import project_tools as tools
+from datapug_dbt import project_tools as tools
 from datapug import repo_formatting as rf
 from datapug.completion.engine import complete
 from datapug.completion.models import CompletionStyle
-from datapug.dbt import DbtError
+from datapug_dbt.dbt import DbtError
 from datapug.formatting import DEFAULT_FORMATTING, FormattingProfile
 from datapug.sql import ColumnDef, ForeignKey, RoutineDef, SchemaContext, TableDef
 from datapug.storage import WorkspaceStore

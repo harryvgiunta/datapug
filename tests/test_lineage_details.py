@@ -3,15 +3,15 @@ from __future__ import annotations
 
 from textual.widgets import Button, OptionList, Static
 
-from datapug.dbt_files import DbtFiles
-from datapug.dbt_index import DbtIndex
-from datapug.dbt_lineage import LineageGraph
+from datapug_dbt.dbt_files import DbtFiles
+from datapug_dbt.dbt_index import DbtIndex
+from datapug_dbt.dbt_lineage import LineageGraph
 from datapug.diff_state import DiffMode
 from datapug.line_patch import LinePatch
-from datapug.lineage_diff import LineageImpactReport, NodeDiffStatus, NodeImpact
+from datapug_dbt.lineage_diff import LineageImpactReport, NodeDiffStatus, NodeImpact
 from datapug.sql import ColumnDef, SchemaContext, TableDef
-from datapug.tui.lineage_details import GraphInspector
-from datapug.tui.model_badges import WorkspaceModelBadges
+from datapug_dbt.tui.lineage_details import GraphInspector
+from datapug_dbt.tui.model_badges import WorkspaceModelBadges
 from tests.test_dbt_exchange import manifest, node, project, put
 from tests.test_dbt_lineage import analyzed, key
 from tests.test_lineage_canvas import CanvasApp, async_test, cached_graph, choose_view

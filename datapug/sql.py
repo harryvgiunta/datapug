@@ -1059,3 +1059,23 @@ def function_query(fn: FnDef, arguments: str, functions: Functions = (), *, dial
     if end != len(tokens) - 1:
         raise SqlError(f"Unexpected SQL after the arguments to {fn.name}().")
     return expand_functions("SELECT * FROM " + fn.name + wrapped, registry, dialect=dialect)
+
+
+_TEMPLATE_OPEN = re.compile(r"\{[{%#]")
+
+
+def has_query_jinja(document: str, *, dialect: str = "postgres", dbt_file: bool = False) -> bool:
+    """Detect template markers outside opaque SQL strings and comments."""
+    if not _TEMPLATE_OPEN.search(document):
+        return False
+    if dbt_file:
+        return True
+    try:
+        tokens = lex_sql(document, dialect=dialect)
+    except SqlError as exc:
+        # An opener before the broken SQL token may introduce escaped template
+        # literals. Markers inside that token are just unfinished SQL text.
+        if exc.span is None:
+            return False
+        tokens = lex_sql(document[:exc.span[0]], dialect=dialect)
+    return any(token.kind == "symbol" and _TEMPLATE_OPEN.match(document, token.start) for token in tokens)

@@ -5,7 +5,7 @@ from dataclasses import replace
 from textual.widgets import TabbedContent, TextArea
 from textual.widgets.text_area import Selection
 
-from datapug.run_history import RunHistory, RunRecord
+from datapug_dbt.run_history import RunHistory, RunRecord
 from datapug.tui.app import DataPugApp, _CompiledDbt
 from datapug.tui.results import ExportModal, ResultsTable
 from datapug.tui.session import Session

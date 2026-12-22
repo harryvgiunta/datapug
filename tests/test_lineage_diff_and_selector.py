@@ -5,11 +5,11 @@ import os
 from pathlib import Path
 import subprocess
 
-from datapug.dbt_files import DbtFiles
-from datapug.dbt_index import DbtIndex
-from datapug.dbt_selector import SelectorScope, generate_dbt_build_plan
+from datapug_dbt.dbt_files import DbtFiles
+from datapug_dbt.dbt_index import DbtIndex
+from datapug_dbt.dbt_selector import SelectorScope, generate_dbt_build_plan
 from datapug.diff_state import DiffStateManager
-from datapug.lineage_diff import NodeDiffStatus, analyze_lineage_diff
+from datapug_dbt.lineage_diff import NodeDiffStatus, analyze_lineage_diff
 
 
 def _git(cwd: Path, *args: str) -> str:

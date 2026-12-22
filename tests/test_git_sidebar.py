@@ -7,8 +7,8 @@ import pytest
 from textual import events
 from textual.widgets import Button, Checkbox, Input, OptionList, Select, Static, Tab, TextArea
 
-from datapug.dbt import DbtError
-from datapug.dbt_git import (
+from datapug_dbt.dbt import DbtError
+from datapug.git import (
     git_commit,
     git_stage_all,
     git_stage_path,

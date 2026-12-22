@@ -8,10 +8,10 @@ from pathlib import Path
 
 import pytest
 
-from datapug.dbt import DbtError
-from datapug.dbt_files import DbtFiles
-from datapug.dbt_ignore import DbtIgnore
-from datapug.dbt_move import apply_file_move, plan_file_move
+from datapug_dbt.dbt import DbtError
+from datapug_dbt.dbt_files import DbtFiles
+from datapug_dbt.dbt_ignore import DbtIgnore
+from datapug_dbt.dbt_move import apply_file_move, plan_file_move
 from tests.test_dbt_exchange import project, put
 
 
@@ -110,7 +110,7 @@ def test_models_prune_ignored_directory_before_walking_it(tmp_path, monkeypatch)
     for i in range(8):
         put(root, f"models/vendor/hidden_{i}.sql", "select 2")
     files = DbtFiles(root)
-    monkeypatch.setattr("datapug.dbt_files._TREE_LIMIT", 6)
+    monkeypatch.setattr("datapug_dbt.dbt_files._TREE_LIMIT", 6)
     with pytest.raises(DbtError, match="entry limit"):
         files.models()
     assert files.models(ignore_directory=DbtIgnore(files).git_ignored) == ("models/visible.sql",)

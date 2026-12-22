@@ -21,7 +21,7 @@ from uuid import UUID, uuid4
 
 from datapug.ai.client import AIConfig, EFFORT_LEVELS
 from datapug.credentials import CredentialError, CredentialVault
-from datapug.dbt_preferences import DbtPreferences
+from datapug.extensions import DbtPreferences
 from datapug.formatting import normalize_formatting_profiles
 from datapug.keybindings import completion_keymap, normalize_keybindings
 from datapug.repo_formatting import REPO_FORMATTER_MODE_KEYS

@@ -13,11 +13,11 @@ import sys
 import pytest
 from textual.widgets import Button, Input, Select, TextArea
 
-from datapug import project_tools as tools
-from datapug.dbt import DbtError
-from datapug.dbt_files import DbtFiles
+from datapug_dbt import project_tools as tools
+from datapug_dbt.dbt import DbtError
+from datapug_dbt.dbt_files import DbtFiles
 from datapug.tui.app import DataPugApp
-from datapug.tui.project_tools import ProjectToolsScreen
+from datapug_dbt.tui.project_tools import ProjectToolsScreen
 from tests.test_dbt_exchange import project, put
 from tests.test_dbt_workspace import open_home, select, workspace
 from tests.test_native_tui import async_test

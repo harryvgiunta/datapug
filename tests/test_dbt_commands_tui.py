@@ -5,10 +5,10 @@ from unittest.mock import AsyncMock
 
 from textual.widgets import Button, Input, OptionList, Static, Switch, TextArea, Tree
 
-from datapug import dbt_run
-from datapug.dbt_docs import DbtDocs
+from datapug_dbt import dbt_run
+from datapug_dbt.dbt_docs import DbtDocs
 from datapug.tui.app import DataPugApp
-from datapug.tui.dbt import DbtCreateScreen, DbtDepsScreen, DbtPortScreen, DbtRunOptionsForm
+from datapug_dbt.tui.dbt import DbtCreateScreen, DbtDepsScreen, DbtPortScreen, DbtRunOptionsForm
 from datapug.tui.session import Session
 from tests.test_dbt_analysis import feedback_ready
 from tests.test_dbt_exchange import project, put

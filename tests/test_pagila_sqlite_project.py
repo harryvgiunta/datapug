@@ -8,12 +8,12 @@ from hashlib import sha256
 import pytest
 import yaml
 
-from datapug.dbt import DbtError
-from datapug.dbt_profiles import DbtTargetSettings
-from datapug.dbt_run import prepare_dbt_run
-from datapug.dbt_setup import DbtScaffold, ScaffoldBinary, setup_directory, write_scaffold
-from datapug.pagila_project import load_pagila
-from datapug.pagila_sqlite import SQLITE_UV_RUNTIME
+from datapug_dbt.dbt import DbtError
+from datapug_dbt.dbt_profiles import DbtTargetSettings
+from datapug_dbt.dbt_run import prepare_dbt_run
+from datapug_dbt.dbt_setup import DbtScaffold, ScaffoldBinary, setup_directory, write_scaffold
+from datapug_dbt.pagila_project import load_pagila
+from datapug_dbt.pagila_sqlite import SQLITE_UV_RUNTIME
 
 
 def test_sqlite_pagila_project_has_matching_models_and_writable_private_copy(tmp_path, monkeypatch, pagila_starter):
@@ -51,7 +51,7 @@ def test_sqlite_pagila_project_has_matching_models_and_writable_private_copy(tmp
 
 
 def test_modified_release_rejected_before_publishing_any_files(tmp_path, monkeypatch, pagila_release):
-    from datapug import pagila_project
+    from datapug_dbt import pagila_project
 
     root = tmp_path / "new"
     corrupted = bytearray(pagila_release)

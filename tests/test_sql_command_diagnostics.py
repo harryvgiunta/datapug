@@ -1,7 +1,7 @@
 """Original command boundaries and exact authored ranges for offline SQL errors."""
 import pytest
 
-from datapug.dbt_analysis import analyze_file, analyze_native_sql
+from datapug_dbt.dbt_analysis import analyze_file, analyze_native_sql
 from datapug.sql import SchemaContext
 
 

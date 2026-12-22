@@ -2,12 +2,12 @@
 from textual.widgets import Button, OptionList, TabbedContent
 from textual.widgets.text_area import Selection
 
-from datapug.dbt_analysis import analyze_file, analyze_native_sql
-from datapug.dbt_files import DbtFiles
-from datapug.project_tools import CheckedFile, ToolFinding, ToolReport
+from datapug_dbt.dbt_analysis import analyze_file, analyze_native_sql
+from datapug_dbt.dbt_files import DbtFiles
+from datapug_dbt.project_tools import CheckedFile, ToolFinding, ToolReport
 from datapug.sql import SchemaContext
 from datapug.tui.app import DataPugApp
-from datapug.tui.dbt_authoring import DbtProblems
+from datapug_dbt.tui.dbt_authoring import DbtProblems
 from datapug.tui.session import Session
 from tests.test_dbt_analysis import feedback_ready
 from tests.test_dbt_exchange import project, put
@@ -38,7 +38,7 @@ async def test_native_problems_dock_without_dbt_navigates_and_fixes_one_exact_re
     def no_project(*args, **kwargs):
         raise AssertionError('Native Problems must not read the dbt project')
 
-    monkeypatch.setattr('datapug.tui.dbt_authoring.DbtFiles', no_project)
+    monkeypatch.setattr('datapug_dbt.tui.dbt_authoring.DbtFiles', no_project)
     async with app.run_test(size=(96, 27)) as pilot:
         assert not app.session.dbt_enabled
         editor = app.editor

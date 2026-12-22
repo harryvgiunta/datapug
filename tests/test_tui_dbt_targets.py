@@ -10,13 +10,13 @@ from psycopg.pq import TransactionStatus
 from textual.widgets import Button, Input, OptionList, Select, Static
 
 from datapug.command_runner import CommandSpec, CommandRunnerError, apply_dbt_runtime_to_spec, resolve_dbt_command_context
-from datapug.dbt_profiles import DbtTargetSettings
-from datapug.dbt_run import DbtRun, DbtRunResult
+from datapug_dbt.dbt_profiles import DbtTargetSettings
+from datapug_dbt.dbt_run import DbtRun, DbtRunResult
 from datapug.engine import DataSource, close_source
 from datapug.source_keys import POSTGRES_FIELDS
 from datapug.tui.app import DataPugApp
-from datapug.tui.dbt import DbtRunOptionsForm
-from datapug.tui.dbt_targets import ProfileLogin, TargetPicker
+from datapug_dbt.tui.dbt import DbtRunOptionsForm
+from datapug_dbt.tui.dbt_targets import ProfileLogin, TargetPicker
 from datapug.tui.palette import view_for
 from datapug.tui.session import Session
 from tests.test_dbt_exchange import project, put
@@ -289,7 +289,8 @@ async def test_picker_rechecks_displayed_profile_and_busy_state(checkout, pg_log
 
 
 def test_terminal_guard_uses_same_target_as_both_generations_of_core(checkout, monkeypatch):
-    from datapug import command_runner, dbt_profiles
+    from datapug import command_runner
+    from datapug_dbt import dbt_profiles
 
     monkeypatch.setenv("DBT_ENGINE_TARGET", "staging")
     monkeypatch.setenv("DBT_ENGINE_PROFILES_DIR", str(checkout / "other"))

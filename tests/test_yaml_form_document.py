@@ -4,7 +4,7 @@ from dataclasses import FrozenInstanceError
 import pytest
 import yaml
 
-from datapug.yaml_form import YamlFormDocument, YamlFormError
+from datapug_dbt.yaml_form import YamlFormDocument, YamlFormError
 
 
 def test_noop_and_nested_rename_do_not_reformat_dbt_sources():

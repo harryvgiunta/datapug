@@ -7,10 +7,10 @@ from time import perf_counter
 
 import pytest
 
-from datapug.dbt_files import DbtFiles
-from datapug.dbt_index import DbtIndex
-from datapug.dbt_lineage import LineageGraph
-from datapug.lineage_layout import layout_graph, route_edge
+from datapug_dbt.dbt_files import DbtFiles
+from datapug_dbt.dbt_index import DbtIndex
+from datapug_dbt.dbt_lineage import LineageGraph
+from datapug_dbt.lineage_layout import layout_graph, route_edge
 from tests.test_dbt_exchange import project, put
 from tests.test_dbt_lineage import diamond, indexed, key
 

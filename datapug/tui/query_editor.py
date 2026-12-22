@@ -30,16 +30,15 @@ from datapug.formatting import FormattingProfile
 from datapug.sql import SqlError, Token, _relation_end, _relation_sites, cte_declarations, lex_sql
 
 from datapug.completion.catalog import KEYWORDS
-from .dbt_layout import DbtFormatError
-from .sql_layout import SqlFormatError
+from .sql_layout import FormatError
 from .diagnostic_style import error_span, supports_undercurl, terminal_strip
 from .editor_tools import format_editor
 from .editing import DraftTextArea
 from .query_folds import FoldedDocument, LineFold, ProjectedNavigator, hidden_lines, line_folds
 
 if TYPE_CHECKING:
-    from datapug.dbt_git import InlineChanges
-    from datapug.dbt_analysis import Diagnostic, Insight
+    from datapug.git import InlineChanges
+    from datapug.diagnostics import Diagnostic, Insight
     from datapug.line_patch import LineHunk, LinePatch
 
 _KEYWORDS = frozenset(word.lower() for word in KEYWORDS)
@@ -1380,7 +1379,7 @@ class QueryTextArea(DraftTextArea):
         if self.selection.is_empty and (profile := self._typing_profile()) is not None:
             try:
                 format_editor(self, self.dialect, profile, dbt_template=self.dbt_template)
-            except (DbtFormatError, SqlFormatError):
+            except FormatError:
                 # A partially typed query/template stays untouched; manual Format reports its location.
                 pass
 

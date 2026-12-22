@@ -15,7 +15,7 @@ from textual.widgets import Button, Checkbox, Input, Select, Static
 
 from datapug.engine import add_postgres_source, close_source, refresh_source_schema
 from datapug.tui.app import DataPugApp
-from datapug.tui.dbt_setup import DbtSetupScreen
+from datapug_dbt.tui.dbt_setup import DbtSetupScreen
 from datapug.tui.session import Session
 from datapug.tui.settings import AIProviderScreen
 from tests.test_native_tui import async_test

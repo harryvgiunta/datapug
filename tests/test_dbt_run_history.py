@@ -5,8 +5,8 @@ from threading import Barrier
 
 import pytest
 
-from datapug import run_history as history
-from datapug.run_history import MAX_MESSAGES, MAX_NODES, RunHistory, RunNode, RunRecord
+from datapug_dbt import run_history as history
+from datapug_dbt.run_history import MAX_MESSAGES, MAX_NODES, RunHistory, RunNode, RunRecord
 
 
 def run(number=1, *, workspace="saved-postgres:private-host", project="C:/private/root", **fields):

@@ -8,9 +8,9 @@ import yaml
 from textual.widgets import Button, Input, OptionList, Static, TextArea
 
 from datapug.ai import client
-from datapug.ai.evidence import fixture_models
+from datapug_dbt.ai.evidence import fixture_models
 from datapug.tui.app import DataPugApp
-from datapug.tui.evidence import AttachmentScreen, RegressionScreen
+from datapug_dbt.tui.evidence import AttachmentScreen, RegressionScreen
 from datapug.tui.session import Session
 from tests.omp_test_support import finish_chat, install_omp, project_app, script_steps, send_chat
 from tests.test_ai_client import CONFIG, completed, stream_response

@@ -6,14 +6,14 @@ import pytest
 import yaml
 from textual.widgets import Button, OptionList
 
-from datapug.dbt_artifact_checks import artifact_attachment, check_artifact_references
-from datapug.dbt import DbtError
-from datapug.dbt_create import ArtifactFolder, create_project_file, singular_test_destination
-from datapug.dbt_files import DbtFiles
-from datapug.dbt_index import DbtIndex
-from datapug.dbt_profiles import DbtTargetSettings, postgres_profile_output
-from datapug.dbt_run import prepare_dbt_run
-from datapug.dbt_unit_tests import render_unit_test, unit_test_anchor, unit_test_at_cursor, unit_test_path, unit_test_selector
+from datapug_dbt.dbt_artifact_checks import artifact_attachment, check_artifact_references
+from datapug_dbt.dbt import DbtError
+from datapug_dbt.dbt_create import ArtifactFolder, create_project_file, singular_test_destination
+from datapug_dbt.dbt_files import DbtFiles
+from datapug_dbt.dbt_index import DbtIndex
+from datapug_dbt.dbt_profiles import DbtTargetSettings, postgres_profile_output
+from datapug_dbt.dbt_run import prepare_dbt_run
+from datapug_dbt.dbt_unit_tests import render_unit_test, unit_test_anchor, unit_test_at_cursor, unit_test_path, unit_test_selector
 from datapug.tui.app import DataPugApp
 from datapug.tui.session import Session
 from tests.test_dbt_exchange import project, put

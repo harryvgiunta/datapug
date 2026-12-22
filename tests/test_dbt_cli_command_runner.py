@@ -10,8 +10,8 @@ import pytest
 from textual.widgets import Button, Input, OptionList, Static
 
 from datapug.command_runner import CommandRunnerError, CommandSpec, apply_dbt_runtime_to_spec, resolve_dbt_command_context
-from datapug.dbt import DbtError
-from datapug.dbt_cli_completion import (
+from datapug_dbt.dbt import DbtError
+from datapug_dbt.dbt_cli_completion import (
     DbtCliContext,
     apply_cli_completion,
     collect_dbt_cli_context,
@@ -19,8 +19,8 @@ from datapug.dbt_cli_completion import (
     describe_command_preview,
     parse_dbt_cli_command,
 )
-from datapug.dbt_profiles import DbtTargetSettings
-from datapug.dbt_run import DbtRuntime
+from datapug_dbt.dbt_profiles import DbtTargetSettings
+from datapug_dbt.dbt_run import DbtRuntime
 from datapug.tui.app import DataPugApp
 from datapug.tui.command_runner import CommandRunnerScreen
 from datapug.tui.session import Session
@@ -437,7 +437,7 @@ async def test_tui_command_button_always_exposed_and_executes_dbt_with_intellise
     app = DataPugApp(session)
 
     # Patch find_dbt_runtime inside datapug.dbt_run to invoke our fake dbt script cleanly.
-    import datapug.dbt_run as dbt_run_mod
+    import datapug_dbt.dbt_run as dbt_run_mod
     orig_find = dbt_run_mod.find_dbt_runtime
     dbt_run_mod.find_dbt_runtime = lambda *a, **kw: DbtRuntime("fake dbt", (sys.executable, str(fake_dbt)))
     try:

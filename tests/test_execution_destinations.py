@@ -14,13 +14,13 @@ from psycopg.pq import TransactionStatus
 from textual.widgets import Button, Checkbox, DataTable, Input, OptionList, Select, Static
 from textual.widgets.text_area import Selection
 
-from datapug import dbt_run
-from datapug.dbt_run import DbtRun
+from datapug_dbt import dbt_run
+from datapug_dbt.dbt_run import DbtRun
 from datapug.engine import DataSource
 from datapug.source_keys import POSTGRES_FIELDS, profile_key
 from datapug.tui.add_source import AddSourceModal
 from datapug.tui.app import DataPugApp
-from datapug.tui.dbt import DBTScreen, DbtRunOptionsForm, DbtRunScreen
+from datapug_dbt.tui.dbt import DBTScreen, DbtRunOptionsForm, DbtRunScreen
 from datapug.tui.query_toolbar import RunSplitButton
 from datapug.tui.results import ResultsTable
 from datapug.tui.session import Session
@@ -692,7 +692,7 @@ def test_protected_run_is_read_only_on_the_server_even_in_native_mode(postgres_s
 
 @async_test
 async def test_use_uv_run_dbt_checkbox_and_settings_toggle(tmp_path, monkeypatch):
-    from datapug.dbt_run import UV_RUN_DBT_RUNTIME
+    from datapug_dbt.dbt_run import UV_RUN_DBT_RUNTIME
     from datapug.tui.settings import SettingsScreen
 
     home = home_with_targets(tmp_path)

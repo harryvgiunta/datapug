@@ -6,14 +6,14 @@ import json
 
 import pytest
 
-from datapug.dbt import DbtError
-from datapug.dbt_analysis import DbtAnalysis
-from datapug.dbt_compiled_mapping import counterpart
-from datapug.dbt_files import DbtFiles, file_revision
-from datapug.dbt_index import DbtIndex
-from datapug.dbt_references import find_references, local_symbol_at
+from datapug_dbt.dbt import DbtError
+from datapug_dbt.dbt_analysis import DbtAnalysis
+from datapug_dbt.dbt_compiled_mapping import counterpart
+from datapug_dbt.dbt_files import DbtFiles, file_revision
+from datapug_dbt.dbt_index import DbtIndex
+from datapug_dbt.dbt_references import find_references, local_symbol_at
 from datapug.sql import SchemaContext
-from datapug.tui.dbt_model_completion import complete_dbt, complete_description
+from datapug_dbt.tui.dbt_model_completion import complete_dbt, complete_description
 from tests.test_dbt_exchange import node, project, put
 
 
