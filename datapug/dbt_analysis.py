@@ -22,6 +22,7 @@ from sqlglot.optimizer.scope import Scope, traverse_scope, walk_in_scope
 from sqlglot.tokenizer_core import Token, TokenType
 import yaml
 
+from datapug.completion.statements import split_tolerant_statements
 from datapug.dbt import DbtError, _UniqueLoader, _refine_yaml_error, yaml_error_hint
 from datapug.dbt_index import DbtCall, DbtIndex, DbtResource, _calls, _tags, template_calls
 from datapug.dbt_jinja import syntax_span
@@ -1035,7 +1036,7 @@ class _Analysis:
             bproblems: dict[tuple[int, int, str, str, str], Diagnostic] = {}
             bhovers: dict[tuple[int, int], Insight] = {}
             cte_ends = _cte_ends(native) if any(t.kind == "word" and t.text.upper() == "WITH" for t in native) else {}
-            for start, stop, _, mode in _command_chunks(native, self.dialect):
+            for start, stop, _, mode, _ in _command_chunks(bsql, native, self.dialect):
                 if mode != "parse":
                     continue
                 begin, end = native[start].start, native[stop - 1].end
@@ -1262,7 +1263,15 @@ class _Analysis:
         standalone = not invalid_sql and not any(t.text == ';' for t in native[:-1])
         commands: list[tuple[exp.Expr, list[Token], bool]] = []
         parser = _editor_parser(self.parser.parser_class)(dialect=self.parser)
-        for start, stop, terminated, mode in _command_chunks(native, self.dialect):
+        for start, stop, terminated, mode, split_kind in _command_chunks(sql, native, self.dialect):
+            if split_kind:
+                invalid_sql = True  # Never derive a model shape or edits from unseparated statements.
+                standalone = False
+                if split_kind == 'continued' and not self.native and present:
+                    problems.append(_problem(
+                        text, *shadow.span(native[start].start, native[start].end),
+                        "Expected ';' before this statement.", 'SQL',
+                    ))
             if mode != 'parse':
                 invalid_sql = True  # Never derive a model shape or edits from only part of a script.
                 if mode == 'opaque':
@@ -1470,34 +1479,55 @@ def _query_head(tokens: tuple[NativeToken, ...], start: int, stop: int, dialect:
     return False
 
 
-def _command_chunks(tokens: tuple[NativeToken, ...], dialect: str) -> Iterator[tuple[int, int, bool, str]]:
-    """Token range, terminated flag, and inspection mode (parse, delimiters, opaque)."""
+def _indivisible_command(tokens: tuple[NativeToken, ...], start: int, stop: int, dialect: str) -> bool:
+    head = tokens[start].text.upper() if start < stop and tokens[start].kind == 'word' else ''
+    if head != 'CREATE':
+        return False
+    i = start + 1
+    if i + 1 < stop and tokens[i].text.upper() == 'OR' and tokens[i + 1].text.upper() == 'REPLACE':
+        i += 2
+    while i < stop and tokens[i].text.upper() in {'TEMP', 'TEMPORARY', 'UNLOGGED', 'CONSTRAINT', 'EVENT'}:
+        i += 1
+    return i < stop and tokens[i].text.upper() in {'FUNCTION', 'PROCEDURE', 'TRIGGER', 'RULE', 'MACRO'}
+
+
+def _command_chunks(
+    sql: str, tokens: tuple[NativeToken, ...], dialect: str,
+) -> Iterator[tuple[int, int, bool, str, str]]:
+    """Token range, terminated flag, inspection mode (parse, delimiters, opaque), and implicit-split role."""
     for span in statement_spans(tokens, dialect=dialect):
+        if _indivisible_command(tokens, span.head, span.stop, dialect):
+            yield span.head, span.stop, span.terminator is not None, 'opaque', ''
+            continue
         start = span.head
         while start < span.stop:
             if tokens[start].text == ';':
                 start += 1
                 continue
-            inspectable = _query_head(tokens, start, span.stop, dialect)
-            head = tokens[start].text.upper()
-            simple_ddl = (head in {'ALTER', 'CREATE', 'DROP'} and start + 1 < span.stop
-                          and tokens[start + 1].text.upper() in {'TABLE', 'VIEW', 'INDEX'})
-            if not inspectable and not simple_ddl:
-                if start == span.head:
-                    yield start, span.stop, span.terminator is not None, 'opaque'
-                    break  # Native routine/rule/trigger bodies are indivisible.
+            if start > span.head and _indivisible_command(tokens, start, span.stop, dialect):
                 tail = next(iter(statement_spans(tokens[start:span.stop], dialect=dialect)), None)
                 if tail is None or tail.terminator is None:
-                    yield start, span.stop, span.terminator is not None, 'opaque'
+                    yield start, span.stop, span.terminator is not None, 'opaque', ''
                     break
-                yield start, start + tail.stop, True, 'opaque'
+                yield start, start + tail.stop, True, 'opaque', ''
                 start += tail.terminator + 1
                 continue
             # Neither a query nor an ordinary table definition can contain a bare
             # semicolon. Recover subsequent commands after an unmatched '('.
             stop = next((i for i in range(start, span.stop) if tokens[i].text == ';'), span.stop)
             if stop > start:
-                yield start, stop, stop < span.stop or span.terminator is not None, 'parse' if inspectable else 'delimiters'
+                seg_terminated = stop < span.stop or span.terminator is not None
+                pieces = split_tolerant_statements(sql, tokens, start, stop, dialect=dialect, split_unclosed_cte=True)
+                implicit = len(pieces) > 1
+                for idx, (p_start, p_stop) in enumerate(pieces):
+                    p_terminated = seg_terminated or idx + 1 < len(pieces)
+                    inspectable = _query_head(tokens, p_start, p_stop, dialect)
+                    head = tokens[p_start].text.upper()
+                    simple_ddl = (head in {'ALTER', 'CREATE', 'DROP'} and p_start + 1 < p_stop
+                                  and tokens[p_start + 1].text.upper() in {'TABLE', 'VIEW', 'INDEX'})
+                    mode = 'parse' if inspectable else 'delimiters' if simple_ddl else 'opaque'
+                    split_kind = '' if not implicit else ('first' if idx == 0 else 'continued')
+                    yield p_start, p_stop, p_terminated, mode, split_kind
             start = stop + 1
 
 

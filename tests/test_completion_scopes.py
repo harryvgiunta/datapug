@@ -510,3 +510,92 @@ def test_update_expression_keeps_from_relations_but_targets_do_not(schema):
     lhs = at("UPDATE users u SET | FROM orders o WHERE u.id = o.user_id", schema)
     assert lhs.clause == "update_set"
     assert set(refs(lhs)) == {"u"}
+
+
+@pytest.mark.parametrize("sql,expected_refs,expected_ctes", [
+    ("SELECT u.id FROM users u\n\nSELECT o.| FROM orders o", {"o"}, ()),
+    ("SELECT u.id FROM users u\nSELECT o.| FROM orders o", {"o"}, ()),
+    ("SELECT u.id FROM users u SELECT o.| FROM orders o", {"o"}, ()),
+    ("SELECT u.id FROM users u WHERE u.id = 1\n\nSELECT o.| FROM orders o\n\nSELECT t.id FROM teams t", {"o"}, ()),
+    ("SELECT u.| FROM users u\n\nSELECT o.id FROM orders o", {"u"}, ()),
+    ("SELECT u.id FROM users u\n\nSELECT |", set(), ()),
+    ("SELECT |\n\nSELECT o.id FROM orders o", set(), ()),
+    ("WITH a AS (SELECT id FROM users)\nSELECT a.id FROM a\n\nWITH b AS (SELECT id FROM orders)\nSELECT b.| FROM b", {"b"}, ("b",)),
+    ("WITH a AS (SELECT id FROM users)\nSELECT a.id FROM a\n\nSELECT o.| FROM orders o", {"o"}, ()),
+    ("SELECT u.id FROM users u\n\nWITH b AS (SELECT id FROM orders)\nSELECT b.| FROM b", {"b"}, ("b",)),
+    ("UPDATE users u SET name = 'x' WHERE u.id = 1\n\nSELECT o.| FROM orders o", {"o"}, ()),
+    ("DELETE FROM users u WHERE u.id = 1\n\nSELECT o.| FROM orders o", {"o"}, ()),
+    ("INSERT INTO users (id) VALUES (1)\n\nSELECT o.| FROM orders o", {"o"}, ()),
+    ("INSERT INTO users (id) SELECT id FROM teams t\n\nSELECT o.| FROM orders o", {"o"}, ()),
+    ("CREATE TABLE scratch (id int)\n\nSELECT o.| FROM orders o", {"o"}, ()),
+    ("CREATE VIEW v AS SELECT u.id FROM users u\n\nSELECT o.| FROM orders o", {"o"}, ()),
+    ("EXPLAIN ANALYZE SELECT u.id FROM users u\n\nSELECT o.| FROM orders o", {"o"}, ()),
+    ("SELECT u.id FROM users u\n\nUPDATE orders o SET total = 1 WHERE o.|", {"o"}, ()),
+    ("SELECT u.id FROM users u\n\nDELETE FROM orders o WHERE o.|", {"o"}, ()),
+])
+def test_unterminated_statements_do_not_leak_aliases_or_ctes(schema, sql, expected_refs, expected_ctes):
+    context = at(sql, schema)
+    assert set(refs(context)) == expected_refs
+    assert tuple(c.name for c in context.ctes) == expected_ctes
+
+
+@pytest.mark.parametrize("sql,expected_refs,expected_clause", [
+    ("SELECT u.id FORM users u\n\nSELECT o.| FROM orders o", {"o"}, "select"),
+    ("SELEC u.id FROM users u\n\nSELECT o.| FROM orders o", {"o"}, "select"),
+    ("SELECT (u.id FROM users u\n\nSELECT o.| FROM orders o", {"o"}, "select"),
+    ("SELECT coalesce(u.name\n\nSELECT o.| FROM orders o", {"o"}, "select"),
+    ("SELECT u.id FROM users u WHERE u.id IN (1, 2\n\nSELECT o.| FROM orders o", {"o"}, "select"),
+    ("SELECT u.id FROM users u WHERE u.id =\n\nSELECT o.| FROM orders o", {"o"}, "select"),
+    ("SELECT u. FROM users u\n\nSELECT o.| FROM orders o", {"o"}, "select"),
+    ("SELECT u.\n\nSELECT o.| FROM orders o", {"o"}, "select"),
+    ("SELECT * FROM users u JOIN\n\nSELECT o.| FROM orders o", {"o"}, "select"),
+    ("SELECT u.id FROM users u\n\nSELEC o.| FROM orders o", {"o"}, "select"),
+    ("SELECT u.id FROM users u\nWHERE u.id = 1\nSELEC o.| FROM orders o", {"o"}, "select"),
+    ("SELECT (u.id FROM users u\n\nSELEC o.| FROM orders o", {"o"}, "select"),
+    ("SELECT u.id FROM users u WHERE u.id IN (1, 2\n\nSELEC o.| FROM orders o", {"o"}, "select"),
+    ("SELECT u.id FROM users u\n\nSELEC o.|", set(), "statement"),
+    ("SELECT users.| FROM users\nWHER users.id = 1", {"users"}, "select"),
+    ("SELECT users.| FROM users\nODER BY users.id", {"users"}, "select"),
+    ("SELECT u.| FROM users u\nWHER u.id = 1", {"u"}, "select"),
+    ("SELECT (1 + 2; SELECT o.| FROM orders o)", {"o"}, "select"),
+])
+def test_typos_and_broken_previous_statements_do_not_leak_aliases(schema, sql, expected_refs, expected_clause):
+    context = at(sql, schema)
+    assert set(refs(context)) == expected_refs
+    assert context.clause == expected_clause
+
+
+def test_unclosed_cte_body_isolates_inner_aliases_from_main_query(schema):
+    main_ctx = at("WITH a AS (\n  SELECT u.id FROM users u\nSELECT a.| FROM a", schema)
+    assert main_ctx.clause == "select"
+    assert set(refs(main_ctx)) == {"a"}
+    assert set(fields(refs(main_ctx)["a"])) == {"id"}
+    inner_ctx = at("WITH a AS (\n  SELECT u.| FROM users u\nSELECT a.id FROM a", schema)
+    assert inner_ctx.clause == "select"
+    assert set(refs(inner_ctx)) == {"u"}
+
+
+def test_valid_multi_clause_and_non_reserved_constructs_are_not_split(schema):
+    # Blank lines between clauses of one query keep relations in scope.
+    assert set(refs(at("SELECT u.id\nFROM users u\n\nWHERE u.|", schema))) == {"u"}
+    # FOR UPDATE / SKIP LOCKED does not steal SKIP or LOCKED as table aliases.
+    assert set(refs(at("SELECT u.| FROM users u FOR UPDATE SKIP LOCKED", schema))) == {"u"}
+    # WITH TIME ZONE / WITH ORDINALITY / IS DISTINCT FROM / EXTRACT keep one statement.
+    assert set(refs(at("SELECT u.id::timestamp with time zone, u.| FROM users u", schema))) == {"u"}
+    assert set(refs(at("SELECT u.| FROM users u WHERE u.name IS NOT DISTINCT FROM 'a'", schema))) == {"u"}
+    assert set(refs(at("SELECT EXTRACT(year FROM u.id), u.| FROM users u", schema))) == {"u"}
+    # Non-reserved column names like update/delete/create stay inside one SELECT.
+    assert set(refs(at("SELECT u.id AS update, u.| FROM users u", schema))) == {"u"}
+    assert set(refs(at("SELECT update, u.| FROM users u WHERE update = 1", schema))) == {"u"}
+    # DuckDB FROM-first single query stays intact, while two FROM-first queries split.
+    assert set(refs(at("FROM users u SELECT u.|", schema, dialect="duckdb"))) == {"u"}
+    assert set(refs(at("FROM users u SELECT u.id\n\nFROM orders o SELECT o.|", schema, dialect="duckdb"))) == {"o"}
+    # Multi-branch UNION / INSERT...SELECT keep valid single-statement boundaries.
+    assert set(refs(at("INSERT INTO users (id) SELECT o.| FROM orders o", schema))) == {"o"}
+    assert set(refs(at("SELECT * FROM (SELECT id FROM users a UNION ALL SELECT user_id FROM orders b) d WHERE d.|", schema))) == {"d"}
+    # Double-parenthesized set operations inside FROM must not be mis-split.
+    nested = "SELECT * FROM ((SELECT id FROM users a INTERSECT SELECT user_id FROM orders b) UNION SELECT id FROM teams c) d"
+    from datapug.completion.statements import split_tolerant_statements
+    from datapug.sql import lex_sql
+    sig = tuple(t for t in lex_sql(nested) if t.kind not in {"whitespace", "comment"})
+    assert split_tolerant_statements(nested, sig) == [(0, len(sig))]

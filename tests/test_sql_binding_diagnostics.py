@@ -92,3 +92,29 @@ def test_current_schema_snapshot_controls_field_errors_but_not_alias_errors():
     sql = 'SELECT i.missing, x.missing FROM items i'
     assert [sql[d.start:d.end] for d in errors(sql)] == ['x']
     assert sorted(sql[d.start:d.end] for d in errors(sql, schema=CATALOG)) == ['missing', 'x']
+
+
+def test_unterminated_and_broken_previous_statements_scope_diagnostics_and_hovers():
+    # Two SELECTs without a semicolon: statement 2 cannot use statement 1's alias `i`.
+    cross = 'SELECT i.id FROM items i\n\nSELECT i.id FROM groups g'
+    analysis = analyze_native_sql(cross, 'postgres', CATALOG)
+    errs = [d for d in analysis.diagnostics if d.severity == 'error']
+    assert [(d.start, d.end) for d in errs] == [(cross.rindex('i.id'), cross.rindex('i.id') + 1)]
+    assert 'g' in errs[0].message and 'i' not in errs[0].message.split('Visible inputs:')[1]
+    assert not analysis.stars and not analysis.complete
+    # Alias hovers stay isolated to their own statement.
+    clean_pair = 'SELECT i.id FROM items i\n\nSELECT g.id FROM groups g'
+    pair_analysis = analyze_native_sql(clean_pair, 'postgres', CATALOG)
+    assert not [d for d in pair_analysis.diagnostics if d.severity == 'error']
+    aliases = {(clean_pair[h.start:h.end], h.title) for h in pair_analysis.hovers if h.alias}
+    assert aliases == {('i', 'i → Table items'), ('g', 'g → Table groups')}
+    # Broken/typo statement 1 without semicolon still leaves statement 2 inspected in isolation.
+    for broken in (
+        'SELECT (i.id FROM items i\n\nSELECT i.id FROM groups g',
+        'SELECT i.id FROM items i WHERE i.id =\n\nSELECT i.id FROM groups g',
+        'SELEC i.id FROM items i\n\nSELECT i.id FROM groups g',
+    ):
+        found = errors(broken, schema=CATALOG)
+        second_i = broken.rindex('i.id')
+        assert any((d.start, d.end) == (second_i, second_i + 1) and 'qualifier' in d.message.lower()
+                   for d in found), (broken, found)

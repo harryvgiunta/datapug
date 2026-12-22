@@ -681,7 +681,10 @@ def test_relation_hover_scrolls_and_traces_exact_model_and_source(tmp_path, parq
                 offset = (editor.gutter.left + editor.gutter_width + visual.x - editor.scroll_offset.x,
                           editor.gutter.top + visual.y - editor.scroll_offset.y)
                 await pilot.hover(editor, offset=offset)
-                await pilot.pause()
+                await pilot.pause(0.56)
+                async with asyncio.timeout(3):
+                    while not popup.display:
+                        await pilot.pause(0.03)
                 assert popup.display and editor.has_focus
                 assert popup.insight is not None and len(popup.insight.fields) == 55
                 assert popup.insight.fields[-1].name == 'field_54'
@@ -756,8 +759,11 @@ def test_hover_f12_and_ctrl_click_share_indexed_local_definitions(tmp_path, parq
 
             cell = await locate('colors')
             await pilot.hover(editor, offset=cell)
-            await pilot.pause()
             popup = editor.parent.query_one(RelationHover)
+            await pilot.pause(0.56)
+            async with asyncio.timeout(3):
+                while not popup.display:
+                    await pilot.pause(0.03)
             assert popup.display and popup.insight is not None
             assert [f.name for f in popup.insight.fields] == ['id', 'name']
             await pilot.click(popup._title)
@@ -820,7 +826,10 @@ def test_native_cte_hover_and_selection_show_definition_without_querying_d1(tmp_
                 assert popup.max_scroll_y > 0
 
             await pilot.hover(editor, offset=cell((0, len('WITH '))))
-            await pilot.pause()
+            await pilot.pause(0.56)
+            async with asyncio.timeout(3):
+                while not popup.display:
+                    await pilot.pause(0.03)
             assert_preview()
             await pilot.press('escape')
             assert not popup.display

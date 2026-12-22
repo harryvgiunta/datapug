@@ -8,13 +8,20 @@ from textual.widgets import TabbedContent, Tree
 
 from datapug.ai import sql_completion
 from datapug.tui.app import DataPugApp
-from datapug.tui.query_editor import RelationHover
+from datapug.tui.query_editor import QueryTextArea, RelationHover
 from datapug.tui.session import Session
 from tests.test_dbt_analysis import feedback_ready
 from tests.test_dbt_exchange import project, put
 from tests.test_dbt_workspace import open_home
 
 pytestmark = pytest.mark.intellisense
+
+
+async def wait_for_hover(pilot, popup, *, delay: float = QueryTextArea._HOVER_SHOW_DELAY + 0.06) -> None:
+    await pilot.pause(delay)
+    async with asyncio.timeout(3):
+        while not popup.display:
+            await pilot.pause(0.03)
 
 
 def cell(editor, offset):
@@ -93,7 +100,7 @@ def test_local_alias_selection_hover_and_navigation(tmp_path, d1_source, d1_harn
             await feedback_ready(app, pilot)
             at = cell(editor, derived.index('chosen'))
             await pilot.hover(editor, offset=at)
-            await pilot.pause()
+            await wait_for_hover(pilot, popup)
             assert popup.display and popup.insight.alias == 'chosen'
             assert 'derived query' in str(popup._title.content).lower()
             assert '(SELECT r.id + 1 AS next_id FROM records AS r)' in popup._body.content.plain
@@ -154,7 +161,7 @@ def test_catalog_alias_and_no_jump_without_a_current_target(tmp_path, d1_source,
             assert editor.selected_text == 'id' and popup.display and popup.insight == direct
             editor.move_cursor((0, 0))
             await pilot.hover(editor, offset=cell(editor, start + 4))
-            await pilot.pause()
+            await wait_for_hover(pilot, popup)
             assert popup.display and popup.insight == direct
             await pilot.click(editor, offset=cell(editor, start + 4), control=True)
             assert editor.has_focus and editor.cursor_location == (0, 0)
@@ -257,7 +264,7 @@ def test_full_relation_hover_and_highlight_with_broken_sql(tmp_path, parquet_sou
                 start = sql.index(token)
                 editor.move_cursor((0, 0))
                 await pilot.hover(editor, offset=cell(editor, start + 4))
-                await pilot.pause()
+                await wait_for_hover(pilot, popup)
                 assert popup.display and field in popup._body.content.plain
                 await pilot.press('escape')
                 editor.move_cursor(editor.document.get_location_from_index(start + len(token)))
@@ -323,7 +330,7 @@ sources:
             assert app._dbt_file['path'] == report_path and editor.selected_text == 'id' and editor.has_focus
             editor.move_cursor((0, 0))
             await pilot.hover(editor, offset=cell(editor, report.index('chosen')))
-            await pilot.pause()
+            await wait_for_hover(pilot, popup)
             assert popup.display and popup.insight.alias == 'chosen'
             assert 'upstream' in str(popup._title.content) and popup._title.has_class('definition-link')
             assert await pilot.click(popup._title)
@@ -332,7 +339,7 @@ sources:
 
             field = model.index('landing_row.id') + len('landing_row.')
             await pilot.hover(editor, offset=cell(editor, field))
-            await pilot.pause()
+            await wait_for_hover(pilot, popup)
             assert popup.display and popup.insight.column_reference_start == model.index('landing_row')
             assert 'landing' in popup._body.content.plain and 'orders' in popup._body.content.plain
             assert not popup._title.has_class('definition-link')
@@ -342,7 +349,7 @@ sources:
 
             at = cell(editor, model.rindex('landing_row'))
             await pilot.hover(editor, offset=at)
-            await pilot.pause()
+            await wait_for_hover(pilot, popup)
             assert popup.display and popup.insight.alias == 'landing_row'
             assert 'orders' in str(popup._title.content) and popup._title.has_class('definition-link')
             yaml = (home / source_path).read_text(encoding='utf-8')
@@ -360,5 +367,64 @@ sources:
             assert (home / report_path).read_text(encoding='utf-8') == report
             assert (home / model_path).read_text(encoding='utf-8') == model
             assert not app.session.history and app._main_outcome is None
+
+    asyncio.run(scenario())
+
+
+def test_hover_info_waits_half_second_and_cancels_on_leave_or_edit(tmp_path, d1_source):
+    assert QueryTextArea._HOVER_SHOW_DELAY == 0.5
+    app = DataPugApp(Session({d1_source.id: d1_source}, data_dir=tmp_path / 'workspace'))
+    sql = 'SELECT r.id, r.label FROM records AS r'
+
+    async def scenario():
+        async with app.run_test(size=(150, 55)) as pilot:
+            await pilot.pause()
+            editor = app.editor
+            popup = editor.parent.query_one(RelationHover)
+            editor.load_text(sql)
+            editor.focus()
+            await feedback_ready(app, pilot)
+
+            alias_at = cell(editor, sql.index('r.id'))
+            col_at = cell(editor, sql.index('label'))
+
+            # 1. Hover does not appear immediately; it appears after 0.5 seconds.
+            await pilot.hover(editor, offset=alias_at)
+            await pilot.pause()
+            assert not popup.display
+            await pilot.pause(0.25)
+            assert not popup.display
+            await wait_for_hover(pilot, popup, delay=0.35)
+            assert popup.display and popup.insight is not None and popup.insight.alias == 'r'
+
+            # 2. Moving to another token does not immediately replace the hover.
+            await pilot.hover(editor, offset=col_at)
+            await pilot.pause()
+            assert popup.insight is None or popup.insight.alias == 'r'
+            await pilot.pause(0.6)
+            assert popup.display and popup.insight is not None and popup.insight.column_reference_start == sql.index('r.label')
+
+            # 3. Leaving before 0.5s cancels the pending hover.
+            await pilot.press('escape')
+            assert not popup.display
+            await pilot.hover(editor, offset=alias_at)
+            await pilot.pause(0.2)
+            assert not popup.display
+            await pilot.hover('#query-actions')
+            await pilot.pause(0.45)
+            assert not popup.display
+
+            # 4. Pressing a key before 0.5s cancels the pending hover.
+            await pilot.hover(editor, offset=alias_at)
+            await pilot.pause(0.2)
+            assert not popup.display
+            await pilot.press('right')
+            await pilot.pause(0.45)
+            assert not popup.display
+
+            # 5. Explicit F9 and text selection remain immediate.
+            editor.move_cursor((0, sql.index('r.id')))
+            await pilot.press('f9')
+            assert popup.display and popup.insight is not None and popup.insight.alias == 'r'
 
     asyncio.run(scenario())

@@ -13,6 +13,7 @@ from datapug.sql import RoutineDef, SchemaContext, Token, lex_sql, parameter_typ
 from .models import Call, Context, Field, Relation
 from .catalog import continuations_for, functions_for, keywords_for, types_for
 from .index import completion_table
+from .statements import _POST_RELATION_WORDS, _after_set_op, split_tolerant_statements
 
 _MAX_CHARS = 200_000
 _MAX_TOKENS = 24_000
@@ -20,6 +21,7 @@ _MAX_DEPTH = 24
 _MAX_FIELDS = 16_384
 _IDS = frozenset({"word", "quoted_identifier", "parameter"})
 _STOP = frozenset("SELECT FROM WHERE JOIN LEFT RIGHT FULL INNER OUTER CROSS NATURAL ON USING GROUP ORDER HAVING LIMIT OFFSET FETCH UNION INTERSECT EXCEPT RETURNING SET VALUES WINDOW QUALIFY INSERT UPDATE DELETE INTO AS WITH RECURSIVE LATERAL TABLESAMPLE FOR WHEN THEN ELSE END AND OR ASC DESC NULLS BY OVER PARTITION ROWS RANGE GROUPS CALL".split())
+_ALIAS_STOP = _STOP | frozenset({"CREATE", "ALTER", "DROP", "TRUNCATE", "MERGE", "EXPLAIN", "BEGIN", "COMMIT", "ROLLBACK", "PIVOT", "UNPIVOT"})
 _COMPARISONS = frozenset({"=", "<", ">", "<=", ">=", "<>", "!="})
 
 
@@ -147,6 +149,7 @@ class _Model:
         self.text, self.tokens, self.schema, self.dialect = text, tokens, schema, dialect
         self.depth, self.bindings = depth, bindings or {}
         self.native_routines: dict[tuple[str, ...], RoutineDef] | None = None
+        self.unclosed_cte_stops: dict[int, int] = {}
         self.pairs: dict[int, int] = {}
         stack: list[int] = []
         for i, token in enumerate(tokens):
@@ -222,12 +225,17 @@ class _Model:
         return hi
 
     def _step(self, i: int, hi: int) -> int:
+        if i in self.unclosed_cte_stops:
+            return min(self.unclosed_cte_stops[i], hi)
         if self.tokens[i].text == "(" and self.pairs.get(i, i) >= len(self.tokens):
             stop = self._unclosed_stop(i, hi)
             return stop if stop < hi else hi
         return self.pairs.get(i, i) + 1
 
     def _paren_open_at(self, opening: int, scope_hi: int, offset: int) -> bool:
+        if opening in self.unclosed_cte_stops:
+            stop = min(self.unclosed_cte_stops[opening], scope_hi)
+            return stop >= scope_hi or self.tokens[stop].start >= offset
         close = self.pairs.get(opening, scope_hi)
         if close < len(self.tokens):
             return self.tokens[close].start >= offset
@@ -607,6 +615,37 @@ class _Model:
             relation = replace(relation, fields=tuple(f for f in renamed if f.name), projection_slots=renamed)
         return relation, min(close + 1, hi)
 
+    def _unclosed_cte_end(self, pos: int, hi: int) -> int:
+        """Stop an unclosed CTE body before a subsequent main query statement."""
+        j = pos + 1
+        seen_query = False
+        started_from = self.dialect == "duckdb" and self.upper(j) == "FROM"
+        while j < hi:
+            tok = self.tokens[j]
+            if tok.text in {"(", "["}:
+                j = self._step(j, hi)
+                continue
+            word = self.upper(j)
+            if j > pos + 1 and self.tokens[j - 1].text == "." and self.tokens[j - 1].end == tok.start:
+                j += 1
+                continue
+            if word in {"SELECT", "VALUES", "TABLE"}:
+                if not seen_query:
+                    seen_query = True
+                elif word == "SELECT" and (
+                    _after_set_op(self.tokens, j, pos + 1, hi, self.dialect)
+                    or (started_from and not any(self.upper(k) == "SELECT" for k in range(pos + 1, j)))
+                ):
+                    pass
+                else:
+                    return j
+            elif seen_query and word in {"INSERT", "UPDATE", "DELETE", "MERGE"}:
+                prev = self.upper(j - 1)
+                if prev not in {"FOR", "KEY", "ON", "DO", "THEN", "AS"}:
+                    return j
+            j += 1
+        return hi
+
     def query(self, lo: int, hi: int, ctes: tuple[Relation, ...] = (),
               outer: tuple[Relation, ...] = (), depth: int = 0, *, recursive_self: Relation | None = None) -> _Scope:
         start = self.tokens[lo].start if lo < hi else (self.tokens[lo - 1].end if lo else 0)
@@ -681,11 +720,20 @@ class _Model:
                         pos += 1
                     if pos >= hi or self.tokens[pos].text != "(":
                         break
-                    close = min(self.pairs.get(pos, hi), hi)
-                    next_main = close + 1
+                    raw_close = self.pairs.get(pos, hi)
+                    if raw_close < hi:
+                        close = raw_close
+                        next_main = close + 1
+                    else:
+                        close = self._unclosed_cte_end(pos, hi)
+                        if close < hi:
+                            self.unclosed_cte_stops[pos] = close
+                        next_main = close
                 declarations.append((name, explicit, pos, close, recovered))
-                if close < hi:
+                if close < hi and next_main > close:
                     after(next_main - 1, "cte_main")
+                elif close < hi:
+                    scope.cte_steps.append((self.tokens[close].start, "cte_main"))
                 main = next_main
                 if main < hi and self.tokens[main].text == ",":
                     after(main, "cte_name")
@@ -755,11 +803,19 @@ class _Model:
         i, in_from, expect = main, False, False
         while i < hi:
             word = self.upper(i)
-            if word in {"FROM", "JOIN", "UPDATE", "INTO"} and not (word == "FROM" and self.upper(i - 1) == "DISTINCT"):
+            is_update = word == "UPDATE" and i == main
+            is_into = word == "INTO" and (
+                self.upper(i - 1) in {"INSERT", "REPLACE", "MERGE"}
+                or (self.upper(i - 3) == "INSERT" and self.upper(i - 2) == "OR")
+            )
+            if ((word in {"FROM", "JOIN"} and not (word == "FROM" and self.upper(i - 1) == "DISTINCT"))
+                    or is_update or is_into):
                 in_from, expect = True, True
                 predicate_only = (self.dialect == "duckdb" and word == "JOIN" and self.upper(i - 1) in {"SEMI", "ANTI"}
                                   and bool(scope.sources) and scope.sources[-1].end <= i - 1)
                 i += 1
+                if is_update and self.dialect == "sqlite" and self.upper(i) == "OR":
+                    i += 2
                 continue
             if word in {"WHERE", "GROUP", "ORDER", "HAVING", "SET", "VALUES", "RETURNING", "LIMIT", "WINDOW", "QUALIFY"}:
                 in_from, expect = False, False
@@ -817,12 +873,24 @@ class _Model:
                 expect = False
                 continue
             body_end, alias = i, None
-            if self.upper(i) == "AS":
+            explicit_as = self.upper(i) == "AS"
+            if explicit_as:
                 i += 1
-            join_modifier = (self.dialect == "duckdb" and self.upper(i - 1) != "AS" and
+            join_modifier = (self.dialect == "duckdb" and not explicit_as and
                              self.upper(i) in {"SEMI", "ANTI"} and self.upper(i + 1) == "JOIN")
-            if i < hi and not join_modifier and ((self.tokens[i].kind in _IDS and self.upper(i) not in _STOP)
-                                                or self.dialect == "sqlite" and self.tokens[i].kind == "string"):
+            misspelled_clause = (
+                not explicit_as and i > source and i + 1 < hi
+                and ("\n" in self.text[self.tokens[i - 1].end:self.tokens[i].start]
+                     or "\r" in self.text[self.tokens[i - 1].end:self.tokens[i].start])
+                and "\n" not in self.text[self.tokens[i].end:self.tokens[i + 1].start]
+                and "\r" not in self.text[self.tokens[i].end:self.tokens[i + 1].start]
+                and self.tokens[i + 1].text not in {",", "(", ")", ";"}
+                and self.upper(i + 1) not in _POST_RELATION_WORDS
+            )
+            if i < hi and not join_modifier and not misspelled_clause and (
+                (self.tokens[i].kind in _IDS and self.upper(i) not in _ALIAS_STOP)
+                or self.dialect == "sqlite" and self.tokens[i].kind == "string"
+            ):
                 alias = i
                 reference = self.tokens[i].text
                 relation = replace(relation, name=relation.name or reference, reference=reference)
@@ -1131,20 +1199,41 @@ def analyze(document: str, offset: int, schema: SchemaContext, *, dialect: str =
             blocked = True
         elif current.kind in {"comment", "dollar_string"}:
             blocked = True
-    tokens = tuple(t for t in scanned if t.kind not in {"whitespace", "comment"})
-    lo, hi, statement_start, statement_end = 0, len(tokens), 0, len(document)
-    for i, item in enumerate(tokens):
+    all_tokens = tuple(t for t in scanned if t.kind not in {"whitespace", "comment"})
+    seg_lo, seg_hi, seg_start, seg_end = 0, len(all_tokens), 0, len(document)
+    for i, item in enumerate(all_tokens):
         if item.text == ";":
             if item.end <= offset:
-                lo, statement_start = i + 1, item.end
+                seg_lo, seg_start = i + 1, item.end
             elif item.start >= offset:
-                hi, statement_end = i, item.start
+                seg_hi, seg_end = i, item.start
                 break
+    pieces = split_tolerant_statements(document, all_tokens, seg_lo, seg_hi, dialect=dialect)
+    if len(pieces) > 1:
+        chosen_lo, chosen_hi = pieces[-1]
+        statement_start, statement_end = all_tokens[chosen_lo].start, seg_end
+        for idx, (p_lo, p_hi) in enumerate(pieces):
+            p_start = seg_start if idx == 0 else all_tokens[p_lo].start
+            p_end = seg_end if idx + 1 == len(pieces) else all_tokens[pieces[idx + 1][0]].start
+            if p_start <= offset < p_end or (idx + 1 == len(pieces) and offset == p_end):
+                chosen_lo, chosen_hi = p_lo, p_hi
+                statement_start, statement_end = p_start, p_end
+                break
+        tokens = all_tokens[chosen_lo:chosen_hi]
+    else:
+        tokens = all_tokens[seg_lo:seg_hi]
+        statement_start, statement_end = seg_start, seg_end
+    lo, hi = 0, len(tokens)
     model = _Model(document, tokens, schema, dialect)
     root = model.query(lo, hi)
     root.start, root.end = statement_start, statement_end
     scope = _active(root, offset)
     clause, anchor = model.clause(scope, start)
+    if (clause == "statement" and scope is root and scope.relations
+            and (any(tokens[i].end <= start and tokens[i].text == "." for i in range(scope.lo, scope.hi))
+                 or (scope.lo < scope.hi and tokens[scope.lo].end <= start))
+            and any(model.upper(i) == "FROM" and tokens[i].start >= start for i in model.top(scope.lo, scope.hi))):
+        clause = "select"
     if (literal and current is not None and dialect == "sqlite" and clause in {"from", "join"} and current.end == offset
             and _closed_identifier(current.text) and any(s.alias is not None and tokens[s.alias] == current for s in scope.sources)):
         # SQLite accepts a quoted string in a table-alias slot. This is not a value edit.

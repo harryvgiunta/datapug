@@ -250,6 +250,7 @@ class RelationHover(VerticalScroll):
 
     def on_enter(self, event: events.Enter) -> None:
         self.editor._cancel_hover_leave()
+        self.editor._cancel_hover_show()
 
     def on_leave(self, event: events.Leave) -> None:
         # Leave bubbles from the body and scrollbar as well as the border.
@@ -313,6 +314,7 @@ class QueryTextArea(DraftTextArea):
     dbt_template = False
     dialect = reactive("postgres")
     _FORMAT_DELAY = 0.4
+    _HOVER_SHOW_DELAY = 0.5
 
     def __init__(
         self, *args, dialect: str = "postgres",
@@ -350,7 +352,9 @@ class QueryTextArea(DraftTextArea):
         self._feedback_navigate: Callable[[Insight], None] | None = None
         self._feedback_add_source: Callable[[Insight], None] | None = None
         self._feedback_pinned = False
-        self._hover_leave_timer = None
+        self._hover_leave_timer: Timer | None = None
+        self._hover_show_timer: Timer | None = None
+        self._pending_hover: tuple[int, Insight | None, Diagnostic | None, int, int] | None = None
         super().__init__(*args, **kwargs)
         self.dialect = dialect
 
@@ -374,29 +378,68 @@ class QueryTextArea(DraftTextArea):
 
     def on_leave(self, event: events.Leave) -> None:
         if event.node is self:
+            self._cancel_hover_show()
             self._schedule_hover_leave()
+
+    def watch_scroll_y(self, old_value: float, new_value: float) -> None:
+        super().watch_scroll_y(old_value, new_value)
+        if round(old_value) != round(new_value):
+            self._cancel_hover_show()
+            if not self._feedback_pinned:
+                self._hide_feedback_hover()
+
+    def watch_scroll_x(self, old_value: float, new_value: float) -> None:
+        super().watch_scroll_x(old_value, new_value)
+        if round(old_value) != round(new_value):
+            self._cancel_hover_show()
+            if not self._feedback_pinned:
+                self._hide_feedback_hover()
+
+    def _cancel_hover_show(self) -> None:
+        self._pending_hover = None
+        if self._hover_show_timer is not None:
+            self._hover_show_timer.stop()
+            self._hover_show_timer = None
+
+    def _schedule_hover_show(
+        self, insight: Insight | None, problem: Diagnostic | None, x: int, y: int,
+    ) -> None:
+        self._cancel_hover_show()
+        self._pending_hover = (self._syntax_revision, insight, problem, x, y)
+        self._hover_show_timer = self.set_timer(self._HOVER_SHOW_DELAY, self._hover_show)
+
+    def _hover_show(self) -> None:
+        self._hover_show_timer = None
+        pending, self._pending_hover = self._pending_hover, None
+        if pending is None or not self.is_mounted or not self.has_focus or self._feedback_pinned or self._selecting:
+            return
+        revision, insight, problem, x, y = pending
+        if self._dbt_feedback_revision != self._syntax_revision or revision != self._syntax_revision:
+            return
+        if self.app.mouse_over is not self:
+            return
+        popup = self._feedback_hover
+        if popup is None:
+            return
+        self._cancel_hover_leave()
+        if not ((popup.display and popup.insight == insight and popup.problem == problem)
+                or popup.show(insight, x, y, problem)):
+            self._hide_feedback_hover()
+        self.tooltip = Text(problem.message) if problem is not None and not popup.display else None
 
     def _cancel_hover_leave(self) -> None:
         if self._hover_leave_timer is not None:
             self._hover_leave_timer.stop()
             self._hover_leave_timer = None
 
-    def _schedule_hover_leave(self) -> None:
+    def _schedule_hover_leave(self, *, reset: bool = True) -> None:
         if not self._feedback_pinned and self._feedback_hover is not None and self._feedback_hover.display:
+            if not reset and self._hover_leave_timer is not None:
+                return
             self._cancel_hover_leave()
             self._hover_leave_timer = self.set_timer(0.22, self._hover_left)
 
-    def _hover_left(self) -> None:
-        self._hover_leave_timer = None
-        popup = self._feedback_hover
-        if popup is not None:
-            pointer = self.app.mouse_over
-            if pointer is popup or pointer is not None and popup in pointer.ancestors:
-                return
-        self.dismiss_feedback_hover()
-
-    def dismiss_feedback_hover(self) -> bool:
-        self._cancel_hover_leave()
+    def _hide_feedback_hover(self) -> bool:
         self._feedback_pinned = False
         popup = self._feedback_hover
         if popup is None or not popup.display:
@@ -405,6 +448,20 @@ class QueryTextArea(DraftTextArea):
         popup.insight = None
         popup.problem = None
         return True
+
+    def _hover_left(self) -> None:
+        self._hover_leave_timer = None
+        popup = self._feedback_hover
+        if popup is not None:
+            pointer = self.app.mouse_over
+            if pointer is popup or pointer is not None and popup in pointer.ancestors:
+                return
+        self._hide_feedback_hover()
+
+    def dismiss_feedback_hover(self) -> bool:
+        self._cancel_hover_leave()
+        self._cancel_hover_show()
+        return self._hide_feedback_hover()
 
     @property
     def scrollable_feedback(self) -> RelationHover | None:
@@ -932,6 +989,7 @@ class QueryTextArea(DraftTextArea):
                 or not popup.show(insight, *self.cursor_screen_offset, self.diagnostic_at_caret())):
             return False
         self._cancel_hover_leave()
+        self._cancel_hover_show()
         self._feedback_pinned = True
         self.tooltip = None
         return True
@@ -959,13 +1017,17 @@ class QueryTextArea(DraftTextArea):
             popup = self._feedback_hover
             problem = self._diagnostic_at(offset)
             if popup is not None and (problem is not None or insight is not None and insight.title):
-                self._cancel_hover_leave()
-                if not ((popup.display and popup.insight == insight and popup.problem == problem)
-                        or popup.show(insight, event.screen_x, event.screen_y, problem)):
-                    self.dismiss_feedback_hover()
-                self.tooltip = Text(problem.message) if problem is not None and not popup.display else None
+                if popup.display and popup.insight == insight and popup.problem == problem:
+                    self._cancel_hover_leave()
+                    self._cancel_hover_show()
+                else:
+                    if popup.display:
+                        self._schedule_hover_leave(reset=False)
+                    self._schedule_hover_show(insight, problem, event.screen_x, event.screen_y)
+                self.tooltip = None
                 return
             detail = self.dbt_detail(offset)
+        self._cancel_hover_show()
         self._schedule_hover_leave()
         if detail != (str(self.tooltip) if self.tooltip is not None else ''):
             self.tooltip = Text(detail) if detail else None

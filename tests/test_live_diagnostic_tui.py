@@ -12,7 +12,7 @@ from datapug.tui.app import DataPugApp
 from datapug.tui.diagnostic_style import supports_undercurl
 from datapug.tui.query_editor import RelationHover
 from datapug.tui.session import Session
-from tests.test_alias_navigation_tui import cell
+from tests.test_alias_navigation_tui import cell, wait_for_hover
 from tests.test_dbt_analysis import feedback_ready
 from tests.test_query_diagnostic_tui import pilot_test, rendered_at
 
@@ -51,7 +51,7 @@ async def test_typing_disconnected_alias_marks_only_x_and_explains_without_run(m
         assert '4:3' not in editor.render_line(0).render(app.console)
 
         await pilot.hover(editor, offset=cell(editor, x))
-        await pilot.pause()
+        await wait_for_hover(pilot, popup)
         assert popup.display and errors[0].message in popup._body.content.plain
         editor.move_cursor((0, x))
         await pilot.press('f9')

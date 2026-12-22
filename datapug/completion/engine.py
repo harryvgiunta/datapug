@@ -402,12 +402,13 @@ def _following_alias(document: str, end: int) -> tuple[str, int] | None:
 def _tables(document: str, context: Context, schema: SchemaContext, offers: _Offers, dialect: str,
             style: CompletionStyle = DEFAULT_COMPLETION_STYLE) -> None:
     qualifier = _parts(context.qualifier, dialect) if context.qualifier else ()
-    following_dot = _following(document, context.end).startswith(".")
-    following_alias = _following_alias(document, context.end)
+    stmt_doc = document[:context.statement_end] if context.statement_end >= context.end and context.statement_end else document
+    following_dot = _following(stmt_doc, context.end).startswith(".")
+    following_alias = _following_alias(stmt_doc, context.end)
     fresh = context.statement_relation_start is not None and dialect_name(dialect) == "postgres"
     alias_allowed = ((fresh or context.clause in {"from", "join"})
-                     and not _has_following_alias(document, context.end)
-                     and not _following(document, context.end).startswith((".", "(")))
+                     and not _has_following_alias(stmt_doc, context.end)
+                     and not _following(stmt_doc, context.end).startswith((".", "(")))
     as_kw = _kw("AS", style)
     on_kw = _kw("ON", style)
     for relation in context.ctes:
